@@ -49,14 +49,44 @@ public:
    /** @brief Own a native socket and close it when the owner is destroyed. */
    class Socket {
    public:
-      explicit Socket(NativeSocket socket = INVALID) noexcept : socket_(socket) {}
+      /**
+       * @brief Take ownership of a native socket, or construct an empty owner.
+       *
+       * @param socket Socket to own, or INVALID for an empty owner.
+       */
+      explicit Socket(NativeSocket socket = INVALID) noexcept
+         : socket_(socket) {}
+      /** @brief Close the owned socket if valid. */
       ~Socket();
-      Socket(Socket const&) = delete;
+      Socket(Socket const&)            = delete;
       Socket& operator=(Socket const&) = delete;
-      Socket(Socket&& other) noexcept : socket_(other.Release()) {}
+      /**
+       * @brief Transfer ownership from another socket owner.
+       *
+       * @param other Owner to move from; it becomes empty.
+       */
+      Socket(Socket&& other) noexcept
+         : socket_(other.Release()) {}
+      /**
+       * @brief Replace the owned socket with one transferred from another owner.
+       *
+       * @param other Owner to move from; it becomes empty unless assigned to itself.
+       *
+       * @return This owner.
+       */
       Socket& operator=(Socket&& other) noexcept;
 
+      /**
+       * @brief Borrow the native socket without transferring ownership.
+       *
+       * @return The owned socket, or INVALID if empty.
+       */
       [[nodiscard]] NativeSocket Get() const noexcept { return socket_; }
+      /**
+       * @brief Transfer ownership of the socket to the caller, leaving this owner empty.
+       *
+       * @return The released socket, or INVALID if empty.
+       */
       [[nodiscard]] NativeSocket Release() noexcept { return std::exchange(socket_, INVALID); }
 
    private:
