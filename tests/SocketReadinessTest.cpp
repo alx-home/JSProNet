@@ -25,10 +25,16 @@ SOFTWARE.
 #ifdef _WIN32
 #   include <winsock2.h>
 #   include <ws2tcpip.h>
+#   ifndef NDEBUG
+#      include <windows.h>
+#   endif
 #else
 #   include <arpa/inet.h>
 #   include <sys/socket.h>
 #   include <unistd.h>
+#   if !defined(NDEBUG) && (defined(__linux__) || defined(__APPLE__))
+#      include <pthread.h>
+#   endif
 #endif
 
 #include <jspronet/SocketPlatform.h>
@@ -38,6 +44,7 @@ SOFTWARE.
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <string_view>
 #include <thread>
 
 namespace {
@@ -265,6 +272,52 @@ TEST_CASE("A stopped pool can reject and destroy readiness on the poller thread"
    REQUIRE(PromiseCheck::DoneWithin(second));
    REQUIRE(second.Rejected());
 }
+
+#if !defined(NDEBUG) && (defined(_WIN32) || defined(__linux__) || defined(__APPLE__))
+TEST_CASE("Socket readiness poller has a debug thread name", "[transport]") {
+   Pool<true, 1>              pool{"thread name test"};
+   transport::SocketReadiness readiness{pool};
+   Datagram                   receiver;
+   Datagram                   sender;
+   std::atomic<bool>          named{false};
+
+   auto observer = WPromise<void>{[&]() -> Promise<void> {
+      try {
+         co_await readiness.Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
+      } catch (QueueStopped const&) {
+#ifdef _WIN32
+         PWSTR description = nullptr;
+         if (SUCCEEDED(GetThreadDescription(GetCurrentThread(), &description))) {
+            named = description && std::wstring_view{description} == L"SocketReadiness";
+            LocalFree(description);
+         }
+#else
+         std::array<char, 16> description{};
+         if (pthread_getname_np(pthread_self(), description.data(), description.size()) == 0) {
+            named = std::string_view{description.data()} == "SocketReadiness";
+         }
+#endif
+      }
+   }};
+
+   pool.Stop();
+   char const message = 'x';
+   REQUIRE(
+     sendto(
+       sender.socket_,
+       &message,
+       1,
+       0,
+       reinterpret_cast<sockaddr*>(&receiver.address_),
+       sizeof(receiver.address_)
+     )
+     == 1
+   );
+   REQUIRE(PromiseCheck::DoneWithin(observer));
+   REQUIRE(observer.Resolved());
+   REQUIRE(named);
+}
+#endif
 
 TEST_CASE(
   "Concurrent stop tolerates a stopped-pool continuation stopping the poller",

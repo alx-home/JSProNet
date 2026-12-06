@@ -46,12 +46,15 @@ public:
       : socket_(socket)
       , active_(active) {
       std::scoped_lock lock{socket_.mutex_};
+
       if (socket_.stopped_) {
          throw std::runtime_error("Socket is stopped");
       }
+
       if (active_) {
          throw std::logic_error("A socket operation is already in progress");
       }
+
       active_ = true;
    }
    /** @brief Release the reserved operation slot. */
@@ -98,11 +101,14 @@ void
 AsyncSocket::Stop() {
    {
       std::scoped_lock lock{mutex_};
+
       if (stopped_) {
          return;
       }
+
       stopped_ = true;
    }
+
    readiness_.Cancel(socket_);
 }
 

@@ -25,6 +25,14 @@ SOFTWARE.
 #include <jspronet/SocketPlatform.h>
 #include <jspronet/SocketReadiness.h>
 
+#ifndef NDEBUG
+#   if defined(_WIN32)
+#      include <windows.h>
+#   elif (defined(__linux__) || defined(__APPLE__))
+#      include <pthread.h>
+#   endif
+#endif
+
 #include <condition_variable>
 #include <exception>
 #include <iostream>
@@ -50,11 +58,32 @@ public:
    /** @brief Start the poller with shared state retained until its thread exits. */
    void Start() {
       thread_ = std::thread([self = shared_from_this()] {
+#ifndef NDEBUG
+#   if defined(_WIN32)
+         HRESULT const result{SetThreadDescription(GetCurrentThread(), L"SocketReadiness")};
+         if (FAILED(result)) {
+            std::cerr << "Failed to name socket readiness thread: " << result << std::endl;
+         }
+#   elif (defined(__linux__) || defined(__APPLE__))
+#      ifdef __APPLE__
+         int const result{pthread_setname_np("SocketReadiness")};
+#      else
+         int const result{pthread_setname_np(pthread_self(), "SocketReadiness")};
+#      endif
+
+         if (result != 0) {
+            std::cerr << "Failed to name socket readiness thread: "
+                      << std::error_code(result, std::generic_category()).message() << std::endl;
+         }
+#   endif
+#endif
+
          self->Run();
          {
             std::scoped_lock lock{self->mutex_};
             self->exited_ = true;
          }
+
          self->cv_.notify_all();
       });
    }

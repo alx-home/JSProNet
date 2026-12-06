@@ -37,7 +37,8 @@ WebSocketStream::WebSocketStream(UpgradeKey, std::shared_ptr<AsyncSocket> socket
 
 WPromise<std::shared_ptr<WebSocketStream>>
 WebSocketStream::Accept(std::shared_ptr<AsyncSocket> socket, HttpRequest request) {
-   return WPromise<std::shared_ptr<WebSocketStream>>{[socket = std::move(socket), request = std::move(request)]() mutable {
+   return WPromise<std::shared_ptr<WebSocketStream>>{[socket  = std::move(socket),
+                                                      request = std::move(request)]() mutable {
       return AcceptImpl(std::move(socket), std::move(request));
    }};
 }
@@ -48,13 +49,16 @@ WebSocketStream::AcceptImpl(std::shared_ptr<AsyncSocket> socket, HttpRequest req
    auto stream   = std::make_shared<WebSocketStream>(
      UpgradeKey{}, std::move(socket), std::move(request.remaining_)
    );
+
    co_await stream->socket_->Write(std::move(response));
    co_return stream;
 }
 
 WPromise<std::optional<std::string>>
 WebSocketStream::Read() {
-   return WPromise<std::optional<std::string>>{[self = shared_from_this()] { return ReadImpl(self); }};
+   return WPromise<std::optional<std::string>>{[self = shared_from_this()] {
+      return ReadImpl(self);
+   }};
 }
 
 Promise<std::optional<std::string>>
@@ -67,20 +71,24 @@ WebSocketStream::ReadImpl(std::shared_ptr<WebSocketStream> self) {
             co_return std::nullopt;
          }
       }
+
       if (input.empty()) {
          input = co_await self->socket_->Read();
          if (input.empty()) {
             co_return std::nullopt;
          }
       }
-      std::string control;
+
+      std::string control{};
       {
          std::scoped_lock lock{self->protocol_mutex_};
          for (auto& message : self->protocol_.Feed(std::span<char const>{input})) {
             self->received_.push_back(std::move(message));
          }
+
          control = self->protocol_.TakeOutput();
       }
+
       input.clear();
       if (!control.empty()) {
          co_await self->QueueFrame(std::move(control));
@@ -99,6 +107,7 @@ WebSocketStream::WriteText(std::string_view message) {
       protocol_.QueueText(message);
       frame = protocol_.TakeOutput();
    }
+
    return QueueFrame(std::move(frame));
 }
 
@@ -119,7 +128,7 @@ WebSocketStream::QueueFrame(std::string frame) {
       if (stopped_) {
          failure = std::make_exception_ptr(std::runtime_error("WebSocket is stopped"));
       } else if (
-        frame.size() > MAX_OUTPUT_BYTES || output_size_ > MAX_OUTPUT_BYTES - frame.size()
+        (frame.size() > MAX_OUTPUT_BYTES) || (output_size_ > (MAX_OUTPUT_BYTES - frame.size()))
       ) {
          failure =
            std::make_exception_ptr(std::runtime_error("WebSocket output queue limit exceeded"));
