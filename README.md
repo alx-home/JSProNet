@@ -197,7 +197,7 @@ Minimal request handler:
 Promise<void> Hello(std::shared_ptr<transport::AsyncSocket> socket) {
 	auto const request = co_await transport::HttpRequestReader::Read(socket);
 
-	transport::HttpResponse const response{.body = "Hello, " + request.target_ + "\n"};
+	transport::HttpResponse const response{.body_ = "Hello, " + request.target_ + "\n"};
 	co_await socket->Write(response.Serialize());
 }
 ```
@@ -231,9 +231,9 @@ Promise<void> Serve(std::shared_ptr<transport::AsyncSocket> socket) {
 
 	if (!request.upgrade_) {
 		transport::HttpResponse const response{
-			.status  = "200 OK",
-			.headers = {{"Content-Type", "text/plain"}, {"Connection", "close"}},
-			.body    = "Hello from JSProNet\n",
+			.status_  = "200 OK",
+			.headers_ = {{"Content-Type", "text/plain"}, {"Connection", "close"}},
+			.body_    = "Hello from JSProNet\n",
 		};
 		co_await socket->Write(response.Serialize());
 		co_return;
@@ -431,7 +431,7 @@ Promise<void> QuickCard(SocketReadiness& readiness, NativeSocket listener) {
 	// -------------------------------------------------------------------------
 	auto request = co_await HttpRequestReader::Read(socket);
 	if (!request.upgrade_) {
-		HttpResponse const response{.status = "404 Not Found", .body = "no route for " + request.target_};
+		HttpResponse const response{.status_ = "404 Not Found", .body_ = "no route for " + request.target_};
 		co_await socket->Write(response.Serialize());
 		co_return;
 	}
@@ -602,9 +602,9 @@ std::optional<std::string_view> Header(transport::HttpRequest const& request, st
 // A tiny router: GET /whoami answers with the caller's User-Agent.
 transport::HttpResponse Route(transport::HttpRequest const& request) {
 	if (request.method_ == "GET" && request.target_ == "/whoami") {
-		return {.body = std::string{Header(request, "user-agent").value_or("unknown")}};
+		return {.body_ = std::string{Header(request, "user-agent").value_or("unknown")}};
 	}
-	return {.status = "404 Not Found", .body = "no route for " + request.target_};
+	return {.status_ = "404 Not Found", .body_ = "no route for " + request.target_};
 }
 
 Promise<void> ServeRoutes(std::shared_ptr<transport::AsyncSocket> socket) {
@@ -615,7 +615,7 @@ Promise<void> ServeRoutes(std::shared_ptr<transport::AsyncSocket> socket) {
 
 ## Writing HTTP responses
 
-`HttpResponse` is an aggregate of `status` (default `"200 OK"`), `headers`, `body` and `include_content_length` (default `true`).
+`HttpResponse` is an aggregate of `status_` (default `"200 OK"`), `headers_`, `body_` and `include_content_length_` (default `true`).
 
 ```cpp
 #include <jspronet/HttpResponse.h>
@@ -624,16 +624,16 @@ Promise<void> ServeRoutes(std::shared_ptr<transport::AsyncSocket> socket) {
 
 std::string CreatedResponse() {
 	transport::HttpResponse const created{
-		.status  = "201 Created",
-		.headers = {{"Content-Type", "application/json"}, {"Location", "/items/42"}},
-		.body    = R"({"id":42})",
+		.status_  = "201 Created",
+		.headers_ = {{"Content-Type", "application/json"}, {"Location", "/items/42"}},
+		.body_    = R"({"id":42})",
 	};
 	return created.Serialize();
 }
 
 // A response without a body and without Content-Length.
 std::string NoContent() {
-	return transport::HttpResponse{.status = "204 No Content", .include_content_length = false}.Serialize();
+	return transport::HttpResponse{.status_ = "204 No Content", .include_content_length_ = false}.Serialize();
 }
 ```
 
@@ -652,8 +652,8 @@ and `NoContent()` returns `HTTP/1.1 204 No Content\r\n\r\n`.
 
 - Headers are written in order, followed by `Content-Length` with the body size in bytes (`"héllo"` counts 6), a blank line and the body.
 - Nothing else is added: no `Date`, `Server` or `Connection` header.
-- If you add your own `Content-Length`, set `include_content_length = false`; otherwise the header is sent twice.
-- `Serialize()` throws `std::invalid_argument`: `Invalid HTTP status line` for a CR or LF in `status`, and `Invalid HTTP response header` for an empty name, a `:` in a name, or a CR or LF in a name or value.
+- If you add your own `Content-Length`, set `include_content_length_ = false`; otherwise the header is sent twice.
+- `Serialize()` throws `std::invalid_argument`: `Invalid HTTP status line` for a CR or LF in `status_`, and `Invalid HTTP response header` for an empty name, a `:` in a name, or a CR or LF in a name or value.
 
 ## WebSocket streams
 

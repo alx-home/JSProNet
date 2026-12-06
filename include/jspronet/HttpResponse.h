@@ -31,10 +31,10 @@ SOFTWARE.
 namespace transport {
 
 struct HttpResponse {
-   std::string                                      status{"200 OK"};
-   std::vector<std::pair<std::string, std::string>> headers{};
-   std::string                                      body{};
-   bool                                             include_content_length{true};
+   std::string                                      status_{"200 OK"};
+   std::vector<std::pair<std::string, std::string>> headers_{};
+   std::string                                      body_{};
+   bool                                             include_content_length_{true};
 
    /** @brief Serialize an HTTP/1.1 response, counting body bytes rather than characters. */
    [[nodiscard]] std::string Serialize() const;

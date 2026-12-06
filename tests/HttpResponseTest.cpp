@@ -29,46 +29,46 @@ SOFTWARE.
 
 TEST_CASE("HTTP responses serialize headers and binary body lengths", "[transport]") {
    transport::HttpResponse response{
-     .status = "201 Created",
-     .headers = {{"Content-Type", "application/octet-stream"}, {"Location", "/item/42"}},
-     .body = std::string{"a\0b", 3}
+     .status_  = "201 Created",
+     .headers_ = {{"Content-Type", "application/octet-stream"}, {"Location", "/item/42"}},
+     .body_    = std::string{"a\0b", 3}
    };
    REQUIRE(
      response.Serialize()
      == "HTTP/1.1 201 Created\r\nContent-Type: application/octet-stream\r\n"
         "Location: /item/42\r\nContent-Length: 3\r\n\r\n"
-        + std::string{"a\0b", 3}
+          + std::string{"a\0b", 3}
    );
 
-   response.include_content_length = false;
+   response.include_content_length_ = false;
    REQUIRE(
      response.Serialize()
      == "HTTP/1.1 201 Created\r\nContent-Type: application/octet-stream\r\n"
         "Location: /item/42\r\n\r\n"
-        + std::string{"a\0b", 3}
+          + std::string{"a\0b", 3}
    );
 }
 
 TEST_CASE("HTTP responses reject status and header injection", "[transport]") {
    transport::HttpResponse response;
    SECTION("status with a newline") {
-      response.status = "200 OK\r\nInjected: value";
+      response.status_ = "200 OK\r\nInjected: value";
       REQUIRE_THROWS_WITH(response.Serialize(), "Invalid HTTP status line");
    }
    SECTION("empty header name") {
-      response.headers.emplace_back("", "value");
+      response.headers_.emplace_back("", "value");
       REQUIRE_THROWS_WITH(response.Serialize(), "Invalid HTTP response header");
    }
    SECTION("header name with a colon") {
-      response.headers.emplace_back("Name:Injected", "value");
+      response.headers_.emplace_back("Name:Injected", "value");
       REQUIRE_THROWS_WITH(response.Serialize(), "Invalid HTTP response header");
    }
    SECTION("header name with a newline") {
-      response.headers.emplace_back("Name\nInjected", "value");
+      response.headers_.emplace_back("Name\nInjected", "value");
       REQUIRE_THROWS_WITH(response.Serialize(), "Invalid HTTP response header");
    }
    SECTION("header value with a newline") {
-      response.headers.emplace_back("Name", "value\r\nInjected: value");
+      response.headers_.emplace_back("Name", "value\r\nInjected: value");
       REQUIRE_THROWS_WITH(response.Serialize(), "Invalid HTTP response header");
    }
 }

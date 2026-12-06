@@ -30,24 +30,28 @@ namespace transport {
 
 std::string
 HttpResponse::Serialize() const {
-   if (status.find_first_of("\r\n") != std::string::npos) {
+   if (status_.find_first_of("\r\n") != std::string::npos) {
       throw std::invalid_argument("Invalid HTTP status line");
    }
-   std::string result{"HTTP/1.1 " + status + "\r\n"};
-   for (auto const& [name, value] : headers) {
+
+   std::string result{"HTTP/1.1 " + status_ + "\r\n"};
+   for (auto const& [name, value] : headers_) {
       if (
-        name.empty() || name.find_first_of(":\r\n") != std::string::npos
-        || value.find_first_of("\r\n") != std::string::npos
+        name.empty() || (name.find_first_of(":\r\n") != std::string::npos)
+        || (value.find_first_of("\r\n") != std::string::npos)
       ) {
          throw std::invalid_argument("Invalid HTTP response header");
       }
+
       result += name + ": " + value + "\r\n";
    }
-   if (include_content_length) {
-      result += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+
+   if (include_content_length_) {
+      result += "Content-Length: " + std::to_string(body_.size()) + "\r\n";
    }
+
    result += "\r\n";
-   result += body;
+   result += body_;
    return result;
 }
 
