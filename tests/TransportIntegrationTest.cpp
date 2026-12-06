@@ -35,6 +35,7 @@ SOFTWARE.
 #endif
 
 #include <catch2/catch_test_macros.hpp>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <stdexcept>
@@ -196,6 +197,15 @@ public:
    }
 };
 
+template <typename T>
+bool DoneWithin(WPromise<T> const& promise) {
+   auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+   while (!promise.Done() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+   }
+   return promise.Done();
+}
+
 }  // namespace
 
 TEST_CASE("HTTP upgrade and WebSocket frames use asynchronous loopback sockets", "[transport]") {
@@ -322,4 +332,81 @@ TEST_CASE("Native socket owners transfer ownership and close on scope exit", "[t
    REQUIRE_THROWS_AS(unwind(), std::runtime_error);
    REQUIRE_FALSE(transport::SocketPlatform::Valid(replacement.Get()));
    REQUIRE(getsockname(original_native, reinterpret_cast<sockaddr*>(&address), &length) != 0);
+}
+
+TEST_CASE("WebSocket streams handle EOF and stopped socket operations", "[transport]") {
+   Pool<true, 2>              pool{"WebSocket shutdown"};
+   transport::SocketReadiness readiness{pool};
+   StreamPair                 pair;
+   auto socket = transport::AsyncSocket::Adopt(readiness, pair.server_.Release());
+   transport::HttpRequest request;
+   request.method_ = "GET";
+   request.major_ = 1;
+   request.minor_ = 1;
+   request.headers_ = {
+     {"Host", "localhost"},
+     {"Upgrade", "websocket"},
+     {"Connection", "Upgrade"},
+     {"Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="},
+     {"Sec-WebSocket-Version", "13"}
+   };
+   auto accepted = transport::WebSocketStream::Accept(socket, std::move(request));
+   if (!DoneWithin(accepted)) {
+      socket->Stop();
+      FAIL("WebSocket upgrade did not finish");
+   }
+   REQUIRE(accepted.Resolved());
+   auto stream = accepted.Value();
+
+   SECTION("EOF ends a read") {
+      std::array<char, 256> response{};
+      std::string received;
+      while (received.find("\r\n\r\n") == std::string::npos) {
+         auto const count = transport::SocketPlatform::Receive(pair.client_.value_, response);
+         REQUIRE(count > 0);
+         received.append(response.data(), static_cast<std::size_t>(count));
+      }
+      auto read = stream->Read();
+      {
+         SocketHandle client{.value_ = pair.client_.Release()};
+      }
+      if (!DoneWithin(read)) {
+         stream->Stop();
+         FAIL("WebSocket read did not finish after EOF");
+      }
+      REQUIRE(read.Resolved());
+      REQUIRE_FALSE(read.Value().has_value());
+   }
+   SECTION("stopping the stream rejects a pending read") {
+      auto read = stream->Read();
+      stream->Stop();
+      REQUIRE(DoneWithin(read));
+      REQUIRE(read.Rejected());
+      REQUIRE(stream->Stopped());
+   }
+   SECTION("socket write failure stops the stream") {
+      socket->Stop();
+      auto write = stream->WriteText("message");
+      REQUIRE(DoneWithin(write));
+      REQUIRE(write.Rejected());
+      REQUIRE(stream->Stopped());
+   }
+}
+
+TEST_CASE("HTTP reader rejects incomplete requests at EOF", "[transport]") {
+   Pool<true, 2>              pool{"HTTP EOF"};
+   transport::SocketReadiness readiness{pool};
+   StreamPair                 pair;
+   auto socket = transport::AsyncSocket::Adopt(readiness, pair.server_.Release());
+   auto read = transport::HttpRequestReader::Read(socket);
+   std::string const partial = "GET / HTTP/1.1\r\nHost:";
+   REQUIRE(transport::SocketPlatform::Send(pair.client_.value_, partial) == static_cast<int>(partial.size()));
+   {
+      SocketHandle client{.value_ = pair.client_.Release()};
+   }
+   if (!DoneWithin(read)) {
+      socket->Stop();
+      FAIL("HTTP reader did not finish after EOF");
+   }
+   REQUIRE(read.Rejected());
 }

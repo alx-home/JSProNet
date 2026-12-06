@@ -863,7 +863,7 @@ The remaining messages report internal failures: `HTTP parser made no progress` 
 
 ## Testing and coverage
 
-The tests use Catch2 v3 through CTest, in six executables: `socket_readiness_test`, `http_request_parser_test`, `http_request_reader_test`, `http_response_test`, `websocket_protocol_test` and `transport_integration_test`. The socket tests use real loopback TCP connections. Run them as shown in [Quick start](#quick-start).
+The tests use Catch2 v3 through CTest: `socket_readiness_test`, `http_request_parser_test`, `http_request_reader_test`, `http_response_test`, `websocket_protocol_test` and `transport_integration_test`. On Linux, `socket_fault_test` also checks error handling using linker-wrapped socket and WebSocket library calls. The socket tests use real loopback TCP connections. Run them as shown in [Quick start](#quick-start).
 
 Coverage runs in GitHub Actions on Ubuntu, with GCC 14, `--coverage` and gcovr:
 

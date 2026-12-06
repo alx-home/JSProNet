@@ -24,6 +24,7 @@ SOFTWARE.
 
 #include <jspronet/HttpRequestParser.h>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
 #include <string>
 
 TEST_CASE(
@@ -111,4 +112,24 @@ TEST_CASE("HTTP request parsing handles incomplete input and chunked trailers", 
    REQUIRE(parser.Complete());
    REQUIRE(parser.Request().method_ == "POST");
    REQUIRE(parser.Request().target_ == "/upload");
+}
+
+TEST_CASE("HTTP request parsing enforces trailer limits on names and values", "[transport]") {
+   std::string const prefix =
+     "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+
+   SECTION("oversized trailer name") {
+      transport::HttpRequestParser parser;
+      auto const request = prefix + std::string(8193, 'X') + ": value\r\n\r\n";
+      REQUIRE_THROWS_WITH(
+        parser.Feed(std::span<char const>{request}), "HTTP request trailers exceed the size limit"
+      );
+   }
+   SECTION("oversized trailer value") {
+      transport::HttpRequestParser parser;
+      auto const request = prefix + "X: " + std::string(8192, 'x') + "\r\n\r\n";
+      REQUIRE_THROWS_WITH(
+        parser.Feed(std::span<char const>{request}), "HTTP request trailers exceed the size limit"
+      );
+   }
 }

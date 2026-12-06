@@ -96,4 +96,14 @@ if(JSPRONET_BUILD_TESTS)
     transport_test(http_response_test HttpResponseTest)
     transport_test(websocket_protocol_test WebSocketProtocolTest)
     transport_test(transport_integration_test TransportIntegrationTest)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        transport_test(socket_fault_test SocketFaultTest)
+        target_link_libraries(socket_fault_test PRIVATE wslay)
+        target_link_options(socket_fault_test PRIVATE
+            -Wl,--wrap=socket -Wl,--wrap=bind -Wl,--wrap=setsockopt
+            -Wl,--wrap=listen -Wl,--wrap=getsockname -Wl,--wrap=connect
+            -Wl,--wrap=accept -Wl,--wrap=send -Wl,--wrap=recv -Wl,--wrap=poll
+            -Wl,--wrap=wslay_event_context_server_init -Wl,--wrap=wslay_event_recv
+            -Wl,--wrap=wslay_event_send -Wl,--wrap=wslay_event_queue_msg)
+    endif()
 endif()

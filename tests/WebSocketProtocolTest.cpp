@@ -99,6 +99,26 @@ TEST_CASE("WebSocket handshake rejects incomplete and invalid upgrades", "[trans
       request.headers_.erase(request.headers_.begin() + 1);
       REQUIRE_THROWS_WITH(transport::WebSocketHandshake::Accept(request), "Incomplete WebSocket upgrade");
    }
+   SECTION("missing host") {
+      request.headers_.erase(request.headers_.begin());
+      REQUIRE_THROWS_WITH(transport::WebSocketHandshake::Accept(request), "Incomplete WebSocket upgrade");
+   }
+   SECTION("missing version") {
+      request.headers_.pop_back();
+      REQUIRE_THROWS_WITH(transport::WebSocketHandshake::Accept(request), "Incomplete WebSocket upgrade");
+   }
+   SECTION("matching tokens in repeated headers") {
+      request.headers_.emplace_back("Connection", "close");
+      request.headers_.emplace_back("Upgrade", "h2c");
+      request.headers_[0].second = "\tserver.example.com ";
+      REQUIRE(transport::WebSocketHandshake::Accept(request).starts_with("HTTP/1.1 101 "));
+   }
+   SECTION("case-insensitive header names must match fully") {
+      request.headers_.emplace_back("hOst-extra", "ignored");
+      request.headers_[1].second = ", UPgrade, keep-alive";
+      request.headers_[2].second = " WebSocket\t";
+      REQUIRE(transport::WebSocketHandshake::Accept(request).starts_with("HTTP/1.1 101 "));
+   }
    SECTION("connection header lacks upgrade token") {
       request.headers_[1].second = "keep-alive, close";
       REQUIRE_THROWS_WITH(transport::WebSocketHandshake::Accept(request), "Incomplete WebSocket upgrade");
@@ -140,6 +160,16 @@ TEST_CASE("WebSocket handshake rejects incomplete and invalid upgrades", "[trans
       REQUIRE_THROWS_WITH(
         transport::WebSocketHandshake::Accept(request), "WebSocket upgrade requires HTTP/1.1 GET"
       );
+   }
+   SECTION("incorrect HTTP major version") {
+      request.major_ = 2;
+      REQUIRE_THROWS_WITH(
+        transport::WebSocketHandshake::Accept(request), "WebSocket upgrade requires HTTP/1.1 GET"
+      );
+   }
+   SECTION("invalid base64 padding") {
+      request.headers_[3].second = "dGhlIHNhbXBsZSBub25jZQ=A";
+      REQUIRE_THROWS_WITH(transport::WebSocketHandshake::Accept(request), "Invalid WebSocket key");
    }
 }
 
@@ -185,4 +215,18 @@ TEST_CASE("WebSocket framing rejects oversized client messages", "[transport]") 
    REQUIRE(protocol.Feed(std::span<char const>{header}).empty());
    REQUIRE_FALSE(protocol.WantsInput());
    REQUIRE(protocol.TakeOutput() == "\x88\x02\x03\xf1"s);
+}
+
+TEST_CASE("WebSocket framing accepts binary data and reports peer closure", "[transport]") {
+   transport::WebSocketProtocol protocol;
+   auto const binary = "\x82\x83\x01\x02\x03\x04\x01\xfd\x62"s;
+   auto const messages = protocol.Feed(std::span<char const>{binary});
+   REQUIRE(messages.size() == 1);
+   REQUIRE(messages[0] == "\x00\xff\x61"s);
+   REQUIRE(protocol.TakeOutput().empty());
+
+   auto const pong = "\x8a\x80\x01\x02\x03\x04"s;
+   REQUIRE(protocol.Feed(std::span<char const>{pong}).empty());
+   REQUIRE(protocol.WantsInput());
+   REQUIRE(protocol.TakeOutput().empty());
 }

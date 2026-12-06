@@ -215,6 +215,19 @@ TEST_CASE("Socket readiness cancels pending waits and stops", "[transport]") {
    REQUIRE(after_stop.Rejected());
 }
 
+TEST_CASE("Invalid socket adoption and nonblocking setup fail explicitly", "[transport]") {
+   Pool<true, 1>              pool{"invalid socket"};
+   transport::SocketReadiness readiness{pool};
+   REQUIRE_THROWS_AS(
+     transport::AsyncSocket::Adopt(readiness, transport::SocketPlatform::INVALID),
+     std::invalid_argument
+   );
+   REQUIRE_THROWS_AS(
+     transport::SocketPlatform::Nonblocking(transport::SocketPlatform::INVALID),
+     std::system_error
+   );
+}
+
 TEST_CASE("A stopped pool can reject and destroy readiness on the poller thread", "[transport]") {
    Pool<true, 1>     pool{"stopped completion pool"};
    auto              readiness = std::make_unique<transport::SocketReadiness>(pool);
