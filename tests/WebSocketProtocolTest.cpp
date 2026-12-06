@@ -1,0 +1,188 @@
+/*
+MIT License
+
+Copyright (c) 2026 Alexandre GARCIN
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#include <jspronet/WebSocketProtocol.h>
+#include <jspronet/HttpRequestParser.h>
+#include <jspronet/WebSocketHandshake.h>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
+#include <string>
+
+using namespace std::string_literals;
+
+TEST_CASE(
+  "WebSocket handshake validates the request and produces the RFC response",
+  "[transport]"
+) {
+   transport::HttpRequestParser parser;
+   auto const                   request =
+     "GET /chat HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: websocket\r\n"
+     "Connection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+     "Sec-WebSocket-Version: 13\r\n\r\n"s;
+   REQUIRE(parser.Feed(std::span<char const>{request}) == request.size());
+   REQUIRE(parser.Complete());
+   REQUIRE(
+     transport::WebSocketHandshake::Accept(parser.Request())
+     == "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+   );
+
+   auto invalid = parser.Request();
+   invalid.headers_.emplace_back("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+   REQUIRE_THROWS_AS(transport::WebSocketHandshake::Accept(invalid), std::runtime_error);
+   invalid                    = parser.Request();
+   invalid.headers_[3].second = "dGhlIHNhbXBsZSBub25jZR==";
+   REQUIRE_THROWS_AS(transport::WebSocketHandshake::Accept(invalid), std::runtime_error);
+   invalid         = parser.Request();
+   invalid.method_ = "POST";
+   REQUIRE_THROWS_AS(transport::WebSocketHandshake::Accept(invalid), std::runtime_error);
+}
+
+TEST_CASE("WebSocket framing handles fragmented input and control frames", "[transport]") {
+   transport::WebSocketProtocol protocol;
+   auto const                   hello = "\x81\x85\x01\x02\x03\x04\x69\x67\x6f\x68\x6e"s;
+   auto const                   first = protocol.Feed(std::span<char const>{hello}.first(4));
+   REQUIRE(first.empty());
+   auto const second = protocol.Feed(std::span<char const>{hello}.subspan(4));
+   REQUIRE(second.size() == 1);
+   REQUIRE(second[0] == "hello");
+
+   auto const ping = "\x89\x81\x01\x02\x03\x04\x71"s;
+   REQUIRE(protocol.Feed(std::span<char const>{ping}).empty());
+   REQUIRE(protocol.TakeOutput() == "\x8a\x01\x70"s);
+
+   protocol.QueueText("world");
+   REQUIRE(protocol.TakeOutput() == "\x81\x05world"s);
+   REQUIRE(protocol.WantsInput());
+
+   auto const close = "\x88\x82\x01\x02\x03\x04\x02\xea"s;
+   REQUIRE(protocol.Feed(std::span<char const>{close}).empty());
+   REQUIRE_FALSE(protocol.WantsInput());
+   REQUIRE(protocol.TakeOutput() == "\x88\x02\x03\xe8"s);
+}
+
+TEST_CASE("WebSocket handshake rejects incomplete and invalid upgrades", "[transport]") {
+   transport::HttpRequest request;
+   request.method_ = "GET";
+   request.major_  = 1;
+   request.minor_  = 1;
+   request.headers_ = {
+     {"Host", "server.example.com"},
+     {"Connection", "keep-alive, Upgrade"},
+     {"Upgrade", "websocket"},
+     {"Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="},
+     {"Sec-WebSocket-Version", "13"}
+   };
+
+   SECTION("missing required header") {
+      request.headers_.erase(request.headers_.begin() + 1);
+      REQUIRE_THROWS_WITH(transport::WebSocketHandshake::Accept(request), "Incomplete WebSocket upgrade");
+   }
+   SECTION("connection header lacks upgrade token") {
+      request.headers_[1].second = "keep-alive, close";
+      REQUIRE_THROWS_WITH(transport::WebSocketHandshake::Accept(request), "Incomplete WebSocket upgrade");
+   }
+   SECTION("upgrade header lacks websocket token") {
+      request.headers_[2].second = "h2c";
+      REQUIRE_THROWS_WITH(transport::WebSocketHandshake::Accept(request), "Incomplete WebSocket upgrade");
+   }
+   SECTION("empty host") {
+      request.headers_[0].second = " \t";
+      REQUIRE_THROWS_WITH(transport::WebSocketHandshake::Accept(request), "Invalid WebSocket Host header");
+   }
+   SECTION("duplicate host") {
+      request.headers_.emplace_back("host", "another.example.com");
+      REQUIRE_THROWS_WITH(transport::WebSocketHandshake::Accept(request), "Invalid WebSocket Host header");
+   }
+   SECTION("unsupported version") {
+      request.headers_[4].second = "12";
+      REQUIRE_THROWS_WITH(transport::WebSocketHandshake::Accept(request), "Invalid WebSocket version");
+   }
+   SECTION("duplicate version") {
+      request.headers_.emplace_back("sec-websocket-version", "13");
+      REQUIRE_THROWS_WITH(transport::WebSocketHandshake::Accept(request), "Invalid WebSocket version");
+   }
+   SECTION("invalid base64 key") {
+      request.headers_[3].second = "!GhlIHNhbXBsZSBub25jZQ==";
+      REQUIRE_THROWS_WITH(transport::WebSocketHandshake::Accept(request), "Invalid WebSocket key");
+   }
+   SECTION("invalid key length") {
+      request.headers_[3].second = "short";
+      REQUIRE_THROWS_WITH(transport::WebSocketHandshake::Accept(request), "Invalid WebSocket key");
+   }
+   SECTION("missing key") {
+      request.headers_.erase(request.headers_.begin() + 3);
+      REQUIRE_THROWS_WITH(transport::WebSocketHandshake::Accept(request), "Incomplete WebSocket upgrade");
+   }
+   SECTION("incorrect HTTP version") {
+      request.minor_ = 0;
+      REQUIRE_THROWS_WITH(
+        transport::WebSocketHandshake::Accept(request), "WebSocket upgrade requires HTTP/1.1 GET"
+      );
+   }
+}
+
+TEST_CASE("WebSocket framing refuses input and writes after close", "[transport]") {
+   transport::WebSocketProtocol protocol;
+   auto const close = "\x88\x80\x01\x02\x03\x04"s;
+   REQUIRE(protocol.Feed(std::span<char const>{close}).empty());
+   REQUIRE(protocol.TakeOutput() == "\x88\x00"s);
+   REQUIRE_FALSE(protocol.WantsInput());
+   REQUIRE_THROWS_AS(protocol.Feed(std::span<char const>{close}), std::logic_error);
+   REQUIRE_THROWS_AS(protocol.QueueText("late"), std::runtime_error);
+}
+
+TEST_CASE("WebSocket framing rejects unmasked client frames", "[transport]") {
+   transport::WebSocketProtocol protocol;
+   auto const                   invalid = "\x81\x01x"s;
+   (void)protocol.Feed(std::span<char const>{invalid});
+   REQUIRE_FALSE(protocol.WantsInput());
+   REQUIRE_FALSE(protocol.TakeOutput().empty());
+}
+
+TEST_CASE(
+  "WebSocket framing reassembles fragmented messages and rejects invalid text",
+  "[transport]"
+) {
+   transport::WebSocketProtocol protocol;
+   auto const                   fragments = "\x01\x82\x01\x02\x03\x04\x69\x67"
+                                            "\x80\x83\x01\x02\x03\x04\x6d\x6e\x6c"s;
+   auto const                   messages  = protocol.Feed(std::span<char const>{fragments});
+   REQUIRE(messages.size() == 1);
+   REQUIRE(messages[0] == "hello");
+
+   transport::WebSocketProtocol invalid;
+   auto const                   malformed = "\x81\x81\x01\x02\x03\x04\xfe"s;
+   REQUIRE(invalid.Feed(std::span<char const>{malformed}).empty());
+   REQUIRE_FALSE(invalid.WantsInput());
+   REQUIRE_FALSE(invalid.TakeOutput().empty());
+}
+
+TEST_CASE("WebSocket framing rejects oversized client messages", "[transport]") {
+   transport::WebSocketProtocol protocol;
+   auto const header = "\x82\xff\x00\x00\x00\x00\x01\x00\x00\x01\x01\x02\x03\x04\x01"s;
+   REQUIRE(protocol.Feed(std::span<char const>{header}).empty());
+   REQUIRE_FALSE(protocol.WantsInput());
+   REQUIRE(protocol.TakeOutput() == "\x88\x02\x03\xf1"s);
+}

@@ -1,0 +1,467 @@
+name: PR Tests
+
+on:
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-tests-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  COVERAGE_LINE_MIN: "75"
+  COVERAGE_BRANCH_MIN: "33"
+
+jobs:
+  jspronet-tests:
+    name: Build and run JSProNet tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gcc-14 g++-14 libssl-dev
+          python3 -m venv .venv
+          source .venv/bin/activate
+          python3 -m pip install --upgrade pip gcovr
+
+      - name: Configure Debug with coverage
+        run: >-
+          cmake
+          -S .
+          -B build
+          -G Ninja
+          -DCMAKE_C_COMPILER=gcc-14
+          -DCMAKE_CXX_COMPILER=g++-14
+          -DCMAKE_BUILD_TYPE=Debug
+          -DJSPRONET_BUILD_TESTS=ON
+          -DCMAKE_CXX_FLAGS="-O0 --coverage -fprofile-arcs -ftest-coverage"
+          -DCMAKE_EXE_LINKER_FLAGS="--coverage"
+          -DCMAKE_SHARED_LINKER_FLAGS="--coverage"
+
+      - name: Build tests
+        run: cmake --build build --config Debug
+
+      - name: Run tests
+        timeout-minutes: 1
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Generate Coverage report
+        id: coverage
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          mkdir -p coverage/html
+
+          gcovr \
+            --root . \
+            --merge-lines \
+            --exclude-unreachable-branches \
+            --exclude-throw-branches \
+            --exclude-noncode-lines \
+            --exclude-lines-by-pattern '\s*assert\s*\(' \
+            --object-directory build \
+            --filter 'include/.*' \
+            --filter 'src/.*' \
+            --exclude 'tests/.*' \
+            --exclude 'build/CMakeFiles/[0-9]' \
+            --exclude 'build/' \
+            --gcov-executable gcov-14 \
+            --gcov-ignore-errors=all \
+            --print-summary \
+            --html-block-ids \
+            --html-theme github.dark-blue \
+            --html-css .github/workflows/coverage.css \
+            --html=coverage/html/coverage.html \
+            --html-details=coverage/html/coverage-details.html \
+            --json coverage/coverage.json \
+            | tee coverage/summary.txt
+
+      - name: Upload coverage artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: jspronet-coverage
+          if-no-files-found: error
+          path: |
+            coverage/*
+
+      - name: Upload coverage to Codecov
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == false && !env.ACT }}
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          slug: alx-home/JSProNet
+          files: coverage/coverage.json
+          fail_ci_if_error: false
+
+  deploy-coverage:
+    name: Deploy PR Coverage to GitHub Pages
+    needs: jspronet-tests
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+      pull-requests: write
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      # Download the coverage HTML generated earlier
+      - name: Download coverage artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: jspronet-coverage
+          path: coverage
+
+      # Move into a PR-specific folder
+      - name: Prepare PR folder
+        run: |
+          set -euo pipefail
+          mkdir -p public/pr-${{ github.event.pull_request.number }}
+          cp -r coverage/html/* public/pr-${{ github.event.pull_request.number }}/
+
+      # Upload to GitHub Pages
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          path: public
+
+      # Deploy
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+
+      - name: Extract coverage values
+        id: coverage-values
+        run: |
+          set -euo pipefail
+          LINE=$(grep "lines:" coverage/summary.txt | awk '{print $2}')
+          FUNCTION=$(grep "functions:" coverage/summary.txt | awk '{print $2}')
+          BRANCH=$(grep "branches:" coverage/summary.txt | awk '{print $2}')
+          echo "line=$LINE" >> "$GITHUB_OUTPUT"
+          echo "function=$FUNCTION" >> "$GITHUB_OUTPUT"
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+
+      - name: Comment PR with coverage link
+        uses: marocchino/sticky-pull-request-comment@773744901bac0e8cbb5a0dc842800d45e9b2b405 # v2.9.4
+        with:
+          recreate: true
+          message: |
+            📊 **Coverage report for this PR**
+            👉 https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/pr-${{ github.event.pull_request.number }}/coverage.html
+
+            **Actual coverage**
+            - Line coverage: ${{ steps.coverage-values.outputs.line }}
+            - Function coverage: ${{ steps.coverage-values.outputs.function }}
+            - Branch coverage: ${{ steps.coverage-values.outputs.branch }}
+
+  enforce-coverage:
+    name: Enforce Coverage Thresholds
+    needs: jspronet-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y bc
+
+      - name: Download coverage artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: jspronet-coverage
+          path: coverage
+
+      - name: Check coverage thresholds
+        run: |
+          set -euo pipefail
+          LINE=$(grep "lines:" coverage/summary.txt | awk '{print $2}' | tr -d '%')
+          BRANCH=$(grep "branches:" coverage/summary.txt | awk '{print $2}' | tr -d '%')
+
+          echo "Detected line coverage:    $LINE%"
+          echo "Detected branch coverage:  $BRANCH%"
+          echo "Required line coverage:    $COVERAGE_LINE_MIN%"
+          echo "Required branch coverage:  $COVERAGE_BRANCH_MIN%"
+          echo ""
+
+          FAILED=0
+
+          if (( $(echo "$LINE < $COVERAGE_LINE_MIN" | bc -l) )); then
+            echo "❌ Line coverage too low: $LINE% < $COVERAGE_LINE_MIN%"
+            FAILED=1
+          else
+            echo "✅ Line coverage OK"
+          fi
+
+          if (( $(echo "$BRANCH < $COVERAGE_BRANCH_MIN" | bc -l) )); then
+            echo "❌ Branch coverage too low: $BRANCH% < $COVERAGE_BRANCH_MIN%"
+            FAILED=1
+          else
+            echo "✅ Branch coverage OK"
+          fi
+
+          if [ $FAILED -eq 1 ]; then
+            echo ""
+            echo "🚨 Coverage thresholds NOT met"
+            exit 1
+          fi
+
+          echo ""
+          echo "🎉 Coverage thresholds met successfully"
+
+  linux-release-gcc:
+    name: Linux Release with gcc-14
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gcc-14 g++-14 libssl-dev
+
+      - name: Configure Release
+        run: >-
+          cmake
+          -S .
+          -B build-release
+          -G Ninja
+          -DCMAKE_C_COMPILER=gcc-14
+          -DCMAKE_CXX_COMPILER=g++-14
+          -DCMAKE_BUILD_TYPE=Release
+          -DJSPRONET_BUILD_TESTS=OFF
+
+      - name: Build release library
+        run: cmake --build build-release --target JSProNet --config Release
+
+      - name: Collect release library artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+          find build-release -type f \( -name "*.a" -o -name "*.so" -o -name "*.dylib" \) -print0 | while IFS= read -r -d '' lib; do
+            cp "$lib" release-artifacts/
+          done
+          test -n "$(ls -A release-artifacts)"
+
+      - name: Upload release library artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: jspronet-release-linux-gcc
+          path: release-artifacts/
+
+  linux-release-clang:
+    name: Linux Release with clang
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang-20 libssl-dev
+
+      - name: Configure Release
+        run: >-
+          cmake
+          -S .
+          -B build-release
+          -G Ninja
+          -DCMAKE_C_COMPILER=clang-20
+          -DCMAKE_CXX_COMPILER=clang++-20
+          -DCMAKE_BUILD_TYPE=Release
+          -DJSPRONET_BUILD_TESTS=OFF
+
+      - name: Build release library
+        run: cmake --build build-release --target JSProNet --config Release
+
+      - name: Build and run tests with Clang
+        run: |
+          cmake -S . -B build-clang-test -G Ninja \
+            -DCMAKE_C_COMPILER=clang-20 \
+            -DCMAKE_CXX_COMPILER=clang++-20 \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DJSPRONET_BUILD_TESTS=ON
+          cmake --build build-clang-test
+          ctest --test-dir build-clang-test --output-on-failure
+
+      - name: Collect release library artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+          find build-release -type f \( -name "*.a" -o -name "*.so" -o -name "*.dylib" \) -print0 | while IFS= read -r -d '' lib; do
+            cp "$lib" release-artifacts/
+          done
+          test -n "$(ls -A release-artifacts)"
+
+      - name: Upload release library artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: jspronet-release-linux-clang
+          path: release-artifacts/
+
+  windows-release-clang-cl:
+    name: Windows Release with clang-cl
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Ninja and LLVM
+        run: |
+          choco install -y ninja
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          choco upgrade -y llvm --version=22.1.7 --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        shell: powershell
+
+      - name: Verify clang-cl
+        run: |
+          $version = & "$env:ProgramFiles\LLVM\bin\clang-cl.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version
+          if ($version[0] -notmatch '^clang version 22\.1\.7\b') {
+            throw "Expected clang-cl 22.1.7"
+          }
+        shell: powershell
+
+      - name: Configure Windows Release with clang-cl
+        run: |
+          cmake -S . -B build-windows -G Ninja ^
+            -DCMAKE_C_COMPILER="C:\Program Files\LLVM\bin\clang-cl.exe" ^
+            -DCMAKE_CXX_COMPILER="C:\Program Files\LLVM\bin\clang-cl.exe" ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DJSPRONET_BUILD_TESTS=OFF
+        shell: cmd
+
+      - name: Build Windows release library
+        run: cmake --build build-windows --config Release --target JSProNet
+        shell: cmd
+
+      - name: Collect Windows release artifacts
+        run: |
+          mkdir -p release-artifacts-windows
+          for /r build-windows %%f in (*.lib *.dll *.a *.so) do copy "%%f" release-artifacts-windows\
+          if not exist release-artifacts-windows\ ( exit 1 )
+        shell: cmd
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: jspronet-release-windows-clang-cl
+          path: release-artifacts-windows/
+
+  windows-release-msvc:
+    name: Windows Release with cl.exe (MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Ninja
+        run: choco install -y ninja
+        shell: powershell
+
+      - name: Configure Windows Release with cl.exe (Ninja + MSVC)
+        shell: cmd
+        run: |
+          rem find Visual Studio installation path
+          for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          if not defined VSINSTALL (
+            echo Visual Studio not found
+            exit /b 1
+          )
+          rem initialize MSVC environment for x64
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          rem configure with Ninja using MSVC toolchain
+          cmake -S . -B build-msvc -G "Ninja" ^
+            -DCMAKE_C_COMPILER=cl.exe ^
+            -DCMAKE_CXX_COMPILER=cl.exe ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DJSPRONET_BUILD_TESTS=OFF
+
+      - name: Build Windows release library
+        shell: cmd
+        run: |
+          rem locate Visual Studio again (same as above)
+          for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake --build build-msvc --config Release --target JSProNet
+
+      - name: Collect Windows release artifacts
+        run: |
+          mkdir -p release-artifacts-msvc
+          for /r build-msvc %%f in (*.lib *.dll *.a *.so) do copy "%%f" release-artifacts-msvc\
+          if not exist release-artifacts-msvc\ ( exit 1 )
+        shell: cmd
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: jspronet-release-windows-msvc
+          path: release-artifacts-msvc/

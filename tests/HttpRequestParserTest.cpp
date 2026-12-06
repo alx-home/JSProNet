@@ -1,0 +1,114 @@
+/*
+MIT License
+
+Copyright (c) 2026 Alexandre GARCIN
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#include <jspronet/HttpRequestParser.h>
+#include <catch2/catch_test_macros.hpp>
+#include <string>
+
+TEST_CASE(
+  "HTTP request parsing handles fragmented headers and preserves upgrade bytes",
+  "[transport]"
+) {
+   transport::HttpRequestParser parser;
+   std::string const            request =
+     "GET /?alive=1 HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n"
+     "Upgrade: websocket\r\nX-Empty:\r\nX-Test: first\r\nX-Test: second\r\n\r\n";
+
+   for (std::size_t i = 0; i < request.size(); ++i) {
+      REQUIRE(parser.Feed(std::span<char const>{request}.subspan(i, 1)) == 1);
+   }
+   REQUIRE(parser.Complete());
+   auto const& parsed = parser.Request();
+   REQUIRE(parsed.method_ == "GET");
+   REQUIRE(parsed.target_ == "/?alive=1");
+   REQUIRE(parsed.major_ == 1);
+   REQUIRE(parsed.minor_ == 1);
+   REQUIRE(parsed.upgrade_);
+   REQUIRE(parsed.headers_.size() == 6);
+   REQUIRE(parsed.headers_[3].first == "X-Empty");
+   REQUIRE(parsed.headers_[3].second.empty());
+   REQUIRE(parsed.headers_[5].second == "second");
+
+   transport::HttpRequestParser combined;
+   auto const                   input = request + "frame bytes";
+   REQUIRE(combined.Feed(std::span<char const>{input}) == request.size());
+   REQUIRE(combined.Complete());
+   REQUIRE_THROWS_AS(combined.Feed(std::span<char const>{input}), std::logic_error);
+}
+
+TEST_CASE("HTTP request parsing validates lengths and syntax", "[transport]") {
+   transport::HttpRequestParser body;
+   std::string const            message =
+     "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\ntestNEXT";
+   REQUIRE(body.Feed(std::span<char const>{message}) == message.size() - 4);
+   REQUIRE(body.Complete());
+   REQUIRE(body.Request().method_ == "POST");
+   REQUIRE_FALSE(body.Request().upgrade_);
+
+   transport::HttpRequestParser invalid;
+   std::string const            malformed = "GET / HTTP/1.1\r\nBad Header: x\r\n\r\n";
+   REQUIRE_THROWS_AS(invalid.Feed(std::span<char const>{malformed}), std::runtime_error);
+
+   transport::HttpRequestParser ambiguous;
+   std::string const            conflicting =
+     "POST / HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n";
+   REQUIRE_THROWS_AS(ambiguous.Feed(std::span<char const>{conflicting}), std::runtime_error);
+
+   transport::HttpRequestParser too_large;
+   std::string const            large_header = "GET / HTTP/1.1\r\nX: " + std::string(8192, 'x');
+   REQUIRE_THROWS_AS(too_large.Feed(std::span<char const>{large_header}), std::runtime_error);
+
+   transport::HttpRequestParser exact_header;
+   std::string const            prefix = "GET / HTTP/1.1\r\nX: ";
+   std::string const            suffix = "\r\n\r\n";
+   std::string const            header =
+     prefix + std::string(8192 - prefix.size() - suffix.size(), 'x') + suffix;
+   REQUIRE(exact_header.Feed(std::span<char const>{header}) == header.size());
+   REQUIRE(exact_header.Complete());
+
+   transport::HttpRequestParser large_body;
+   std::string const            large_message =
+     "POST / HTTP/1.1\r\nContent-Length: 1048577\r\n\r\n" + std::string(1048577, 'x');
+   REQUIRE_THROWS_AS(large_body.Feed(std::span<char const>{large_message}), std::runtime_error);
+
+   transport::HttpRequestParser large_trailer;
+   std::string const trailers = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: "
+                                + std::string(8192, 'x') + "\r\n\r\n";
+   REQUIRE_THROWS_AS(large_trailer.Feed(std::span<char const>{trailers}), std::runtime_error);
+}
+
+TEST_CASE("HTTP request parsing handles incomplete input and chunked trailers", "[transport]") {
+   transport::HttpRequestParser parser;
+   REQUIRE_THROWS_AS(parser.Request(), std::logic_error);
+   REQUIRE(parser.Feed(std::span<char const>{}) == 0);
+   REQUIRE_FALSE(parser.Complete());
+
+   std::string const request =
+     "POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+     "4\r\ntest\r\n0\r\nX-Checksum: ok\r\n\r\n";
+   REQUIRE(parser.Feed(std::span<char const>{request}) == request.size());
+   REQUIRE(parser.Complete());
+   REQUIRE(parser.Request().method_ == "POST");
+   REQUIRE(parser.Request().target_ == "/upload");
+}

@@ -1,0 +1,408 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+
+<svg
+   width="309.67331mm"
+   height="100.232063mm"
+   viewBox="-8 -8 309.67331 100.232064"
+   version="1.1"
+   id="svg1"
+   xml:space="preserve"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg"
+>
+  <title id="title1">alx-home JSProNet</title>
+  <defs id="defs1">
+    <style id="theme-colors" type="text/css"><![CDATA[
+      :root {
+        --logo-primary: #2a4053;
+        --logo-body: #171e24;
+        --logo-amber: #d8860c;
+        --logo-amber-soft: #c97708;
+        --logo-amber-hot: #f3a42e;
+        --logo-green: #26c93b;
+        --logo-green-hot: #3ee052;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --logo-primary: #175a66;
+          --logo-body: #addbf3;
+          --logo-amber: #d8860c;
+          --logo-amber-soft: #c97708;
+          --logo-amber-hot: #f7b548;
+          --logo-green: #26c93b;
+          --logo-green-hot: #5ef06f;
+        }
+      }
+
+      #path1,
+      #path2,
+      #path3 {
+        fill: var(--logo-primary) !important;
+      }
+
+      #globe-body {
+        fill: var(--logo-body) !important;
+      }
+
+      #signal-arcs {
+        stroke: var(--logo-body) !important;
+      }
+
+      #path6 {
+        fill: var(--logo-amber) !important;
+      }
+
+      #path7-9 {
+        fill: var(--logo-amber);
+      }
+
+      #path7-9-2 {
+        fill: var(--logo-green) !important;
+      }
+
+      #packet-request {
+        stroke: var(--logo-amber-hot) !important;
+        filter: drop-shadow(0 0 2.2px var(--logo-amber-hot));
+      }
+
+      #packet-response {
+        stroke: var(--logo-green-hot) !important;
+        filter: drop-shadow(0 0 2.2px var(--logo-green-hot));
+      }
+
+      /* One 3.6s cycle: pending -> request packet -> network -> response packet -> resolved. */
+
+      @keyframes waveOscillate {
+        0%,
+        100% {
+          transform: skewX(0deg) scaleX(1) scaleY(1);
+        }
+        25% {
+          transform: skewX(1.6deg) scaleX(1.01) scaleY(0.992);
+        }
+        50% {
+          transform: skewX(0deg) scaleX(0.996) scaleY(1.024);
+        }
+        75% {
+          transform: skewX(-1.6deg) scaleX(1.01) scaleY(0.992);
+        }
+      }
+
+      @keyframes wingDrift {
+        0%,
+        100% {
+          transform: translateX(0px);
+        }
+        50% {
+          transform: translateX(1.4px);
+        }
+      }
+
+      @keyframes pendingGlow {
+        0%,
+        30%,
+        100% {
+          fill: var(--logo-amber-soft);
+        }
+        5% {
+          fill: var(--logo-amber-hot);
+        }
+      }
+
+      @keyframes lightningFlash {
+        0%,
+        10%,
+        100% {
+          transform: scale(1) skewX(0deg);
+          opacity: 0.88;
+          filter: none;
+        }
+        2% {
+          transform: scale(1.14) skewX(-3deg);
+          opacity: 1;
+          filter: drop-shadow(0 0 4px rgba(255, 209, 102, 0.95));
+        }
+        4% {
+          transform: scale(0.98) skewX(2deg);
+          opacity: 0.92;
+          filter: none;
+        }
+        6% {
+          transform: scale(1.12) skewX(-2deg);
+          opacity: 1;
+          filter: drop-shadow(0 0 5px rgba(255, 209, 102, 1));
+        }
+      }
+
+      @keyframes requestTravel {
+        0%,
+        7% {
+          stroke-dashoffset: 0;
+          opacity: 0;
+        }
+        10% {
+          stroke-dashoffset: -10;
+          opacity: 1;
+        }
+        35% {
+          stroke-dashoffset: -90;
+          opacity: 1;
+        }
+        38%,
+        100% {
+          stroke-dashoffset: -100;
+          opacity: 0;
+        }
+      }
+
+      @keyframes signalPulse {
+        0%,
+        20%,
+        100% {
+          opacity: 0.5;
+        }
+        6% {
+          opacity: 1;
+        }
+      }
+
+      @keyframes globeSway {
+        0%,
+        100% {
+          transform: rotate(-6deg);
+        }
+        50% {
+          transform: rotate(6deg);
+        }
+      }
+
+      @keyframes responseTravel {
+        0%,
+        52% {
+          stroke-dashoffset: 0;
+          opacity: 0;
+        }
+        55% {
+          stroke-dashoffset: -10;
+          opacity: 1;
+        }
+        80% {
+          stroke-dashoffset: -90;
+          opacity: 1;
+        }
+        83%,
+        100% {
+          stroke-dashoffset: -100;
+          opacity: 0;
+        }
+      }
+
+      @keyframes badgePulse {
+        0%,
+        82%,
+        100% {
+          transform: scale(1);
+        }
+        86% {
+          transform: scale(1.08);
+        }
+        89% {
+          transform: scale(1.14);
+        }
+        92% {
+          transform: scale(1.06);
+        }
+        95% {
+          transform: scale(1.12);
+        }
+        98% {
+          transform: scale(1);
+        }
+      }
+
+      #link-group,
+      #path2,
+      #path3,
+      #path6,
+      #path7-9,
+      #path7-9-2 {
+        transform-box: fill-box;
+        transform-origin: center;
+      }
+
+      #link-group {
+        animation: waveOscillate 2.8s ease-in-out infinite;
+      }
+
+      #path2 {
+        animation: wingDrift 3.2s ease-in-out -0.9s infinite;
+      }
+
+      #path3 {
+        animation: wingDrift 3.2s ease-in-out -1.8s infinite;
+      }
+
+      #path7-9 {
+        animation: pendingGlow 3.6s ease-in-out infinite;
+      }
+
+      #path6 {
+        animation: lightningFlash 3.6s linear infinite;
+      }
+
+      #packet-request {
+        animation: requestTravel 3.6s linear infinite;
+      }
+
+      #signal-1 {
+        animation: signalPulse 3.6s ease-in-out 1.3s infinite both;
+      }
+
+      #signal-2 {
+        animation: signalPulse 3.6s ease-in-out 1.46s infinite both;
+      }
+
+      #signal-3 {
+        animation: signalPulse 3.6s ease-in-out 1.62s infinite both;
+      }
+
+      #globe {
+        transform-box: view-box;
+        transform-origin: 0 0;
+        animation: globeSway 3.6s ease-in-out infinite;
+      }
+
+      #packet-response {
+        animation: responseTravel 3.6s linear infinite;
+      }
+
+      #path7-9-2 {
+        animation: badgePulse 3.6s linear infinite;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        #link-group,
+        #path2,
+        #path3,
+        #path6,
+        #path7-9,
+        #path7-9-2,
+        #packet-request,
+        #packet-response,
+        #signal-1,
+        #signal-2,
+        #signal-3,
+        #globe {
+          animation: none !important;
+        }
+      }
+    ]]></style>
+
+    <!-- Globe grid: meridians and parallels are cut out of the solid hub. -->
+    <mask
+      id="globe-grid"
+      maskUnits="userSpaceOnUse"
+      x="-24"
+      y="-24"
+      width="48"
+      height="48"
+    >
+      <circle r="22.548534" style="fill:#ffffff" />
+      <g style="fill:none;stroke:#000000;stroke-width:2.4;stroke-linecap:round">
+        <circle r="17.6" />
+        <ellipse rx="8.2" ry="17.6" />
+        <path d="M 0,-17.6 V 17.6" />
+        <path d="M -17.6,0 H 17.6" />
+        <path d="M -15.25,-8.8 H 15.25" />
+        <path d="M -15.25,8.8 H 15.25" />
+      </g>
+    </mask>
+  </defs>
+
+  <g id="layer1" transform="translate(32.709214,-77.986117)">
+    <g id="link-group">
+      <!-- Shape path1: blue wave link between pending, network and resolved -->
+      <path
+        id="path1"
+        style="fill:#2a4053;fill-opacity:1"
+        d="m 171.37341,125.91342 -2.19315,1.10071 c -1.82214,0.91475 -4.92032,2.54031 -6.88485,3.61218 -7.31743,3.99267 -12.11424,5.98795 -16.80104,6.98821 -2.83878,0.60555 -7.79668,0.6092 -10.58334,0.007 -2.33969,-0.50541 -7.46823,-2.14849 -7.94732,-2.54609 -0.0348,-0.0289 -0.0622,-0.17244 -0.0951,-0.2496 a 22.548534,22.548534 0 0 1 0.016,0.66766 22.548534,22.548534 0 0 1 -1.01441,6.62388 c 0.89977,-0.4066 1.45563,0.22248 2.99775,0.73019 6.48652,2.1356 10.90878,2.79692 15.59388,2.33216 6.68757,-0.66341 12.39966,-2.79492 22.52111,-8.40362 1.8463,-1.02313 3.24683,-1.7789 3.437,-1.86035 a 27.912115,28.635235 0 0 1 -0.093,-1.33326 27.912115,28.635235 0 0 1 1.04645,-7.6693 z m -88.144494,1.81333 c -0.514429,0.94948 -0.749482,1.02653 -1.499133,1.11983 -4.396374,0.54717 -6.035717,0.84568 -9.552389,1.74046 -2.197863,0.55923 -6.900857,1.97023 -10.451042,3.13521 -9.7852,3.21096 -12.320432,3.85834 -16.76125,4.28243 -2.863,0.2734 -5.803702,0.0281 -9.006169,-0.75138 l -1.559078,-0.3793 a 17.390339,17.390339 0 0 1 0.0155,0.62476 17.390339,17.390339 0 0 1 -1.09089,5.93504 c 0.0328,-0.002 0.0676,-0.0184 0.0987,-0.006 1.518892,0.59365 5.578527,1.48046 7.940601,1.73478 5.909836,0.63631 11.330455,-0.42579 24.244515,-4.7501 3.482284,-1.16606 7.463012,-2.41998 8.845455,-2.78639 2.971994,-0.78771 7.135896,-1.57986 7.32255,-1.3932 0.02163,0.0216 0.06973,0.40264 0.102836,0.5395 a 22.548534,22.548534 0 0 1 -0.09147,-1.27847 22.548534,22.548534 0 0 1 1.441256,-7.76697 z"
+      />
+
+      <!-- Packet request: the pending request travelling into the network -->
+      <path
+        id="packet-request"
+        pathLength="100"
+        style="fill:none;stroke:#f3a42e;stroke-width:7.4;stroke-linecap:round;stroke-dasharray:0 200;stroke-dashoffset:-50"
+        d="M 35,140.4 C 40,142.2 46,141.6 52,140.4 S 70,134.9 82,132.5"
+      />
+
+      <!-- Packet response: the response travelling back to resolve the promise -->
+      <path
+        id="packet-response"
+        pathLength="100"
+        style="fill:none;stroke:#3ee052;stroke-width:7.4;stroke-linecap:round;stroke-dasharray:0 200;stroke-dashoffset:-50"
+        d="M 126.9,138.6 C 131,140.6 137,141.8 143,141.6 S 160,137.2 170.4,130.8"
+      />
+    </g>
+
+    <!-- Signal arcs: the hub broadcasting over the network -->
+    <g
+      id="signal-arcs"
+      style="fill:none;stroke:#171e24;stroke-width:5.6;stroke-linecap:round"
+    >
+      <path id="signal-1" d="M 78.3319,115.1771 A 33,33 0 0 1 130.3407,115.1771" />
+      <path id="signal-2" d="M 69.2698,108.097 A 44.5,44.5 0 0 1 139.4029,108.097" />
+      <path id="signal-3" d="M 60.2077,101.0169 A 56,56 0 0 1 148.4649,101.0169" />
+    </g>
+
+    <!-- Globe hub: solid body with a cut-out grid -->
+    <g transform="translate(104.33634,135.49387)">
+      <g id="globe">
+        <circle
+          id="globe-body"
+          style="fill:#171e24;fill-opacity:1;stroke:none"
+          r="22.548534"
+          mask="url(#globe-grid)"
+        />
+      </g>
+    </g>
+
+    <!-- Shape path3: blue right-side chevron -->
+    <path
+      id="path3"
+      style="fill:#2a4053;fill-opacity:1"
+      d="m 229.9947,152.90036 c -0.36717,-0.44439 -0.44382,-3.17381 -0.12481,-4.44482 0.10319,-0.41114 1.00946,-1.16546 2.73612,-2.27735 2.71315,-1.74715 5.45034,-3.52295 11.57765,-7.51119 2.03729,-1.32607 4.4671,-2.9031 5.39957,-3.50452 l 1.69539,-1.09349 -4.80335,-3.13071 c -2.64184,-1.7219 -7.13988,-4.619 -9.99564,-6.43801 -7.0383,-4.48313 -6.69328,-4.13648 -6.76035,-6.7923 -0.0569,-2.25305 0.21137,-2.99728 1.08037,-2.99728 0.24301,0 1.56788,0.69938 2.94417,1.55418 1.37629,0.8548 6.78859,4.17332 12.02734,7.37448 14.18315,8.66669 14.52565,8.88128 14.8744,9.31948 0.42125,0.5293 0.42549,1.64174 0.008,2.20836 -0.1819,0.24712 -1.28323,1.0212 -2.44739,1.72017 -1.16417,0.69897 -6.40292,3.89265 -11.64167,7.09707 -15.08616,9.22783 -15.30118,9.35542 -15.76569,9.35542 -0.24277,0 -0.6048,-0.19777 -0.80452,-0.43949 z"
+    />
+
+    <!-- Shape path2: blue left-side chevron -->
+    <path
+      id="path2"
+      style="fill:#2a4053;fill-opacity:1"
+      d="m -4.5246253,152.31797 c -2.3423105,-1.46205 -8.5439627,-5.25685 -14.5520797,-8.90445 -2.910417,-1.76695 -7.038966,-4.27472 -9.174555,-5.57284 -2.135588,-1.29811 -4.03267,-2.63132 -4.215738,-2.96269 -0.788151,-1.42663 -0.04434,-2.0632 8.230918,-7.04422 1.527968,-0.91971 4.564062,-2.77451 6.746875,-4.12178 10.5123802,-6.48843 14.7618328,-9.0013 15.2218405,-9.0013 0.2762337,0 0.6254957,0.2303 0.7761364,0.51177 0.346508,0.64746 0.35865,4.12715 0.01663,4.76622 -0.1414937,0.26438 -1.9571958,1.56365 -4.0348936,2.88725 -2.0776968,1.32361 -5.3006553,3.39142 -7.1621293,4.59514 -1.861474,1.20372 -4.866747,3.14108 -6.678384,4.30524 -1.811637,1.16417 -3.29494,2.19575 -3.29623,2.29241 -0.0013,0.0967 0.583835,0.53643 1.300277,0.97726 4.062489,2.49967 19.5188842,12.61899 19.7978932,12.96169 0.5053767,0.62076 0.4401557,4.39121 -0.08504,4.91641 -0.6070237,0.60702 -1.1203754,0.49941 -2.8915165,-0.60611 z"
+    />
+
+    <!-- Shape path7-9: amber pending node -->
+    <circle
+      id="path7-9"
+      style="fill:#d8860c;fill-opacity:1;fill-rule:evenodd;stroke:none;stroke-width:15.6952"
+      cx="17.554001"
+      cy="137.49886"
+      r="17.390339"
+    />
+
+    <!-- Shape path7-9-2: green resolved badge with check mark -->
+    <path
+      id="path7-9-2"
+      style="display:inline;fill:#26c93b;fill-opacity:1;fill-rule:evenodd;stroke:none;stroke-width:25.5157"
+      d="m 198.23895,104.94726 a 27.912115,28.635235 0 0 0 -27.91199,28.63546 27.912115,28.635235 0 0 0 27.91199,28.63546 27.912115,28.635235 0 0 0 27.91199,-28.63546 27.912115,28.635235 0 0 0 -27.91199,-28.63546 z m 10.59315,14.53813 c 0.60372,0.0387 1.42616,0.59012 2.76469,1.77354 1.58813,1.4041 2.02065,1.94165 2.02365,2.51354 0.003,0.54763 -0.73866,1.59396 -2.99982,4.23333 -1.65191,1.92825 -5.64516,6.60135 -8.87439,10.3849 -3.22925,3.78349 -6.01516,6.90751 -6.19084,6.94221 -0.17569,0.0347 -0.74124,-0.3225 -1.25625,-0.79375 -0.51502,-0.47126 -3.22753,-2.88086 -6.02806,-5.35471 -2.80051,-2.47386 -5.15805,-4.75723 -5.23895,-5.07411 -0.1901,-0.74423 -0.0269,-1.00605 1.92908,-3.10059 1.24214,-1.33008 1.804,-1.74718 2.35541,-1.74718 0.68178,0 2.33978,1.33351 6.47661,5.20899 l 0.93844,0.87901 6.46989,-7.58196 c 3.55839,-4.17019 6.62692,-7.74293 6.81922,-7.93905 0.174,-0.17746 0.35681,-0.28954 0.56534,-0.3297 0.0782,-0.0151 0.15974,-0.02 0.24598,-0.0145 z"
+    />
+
+    <!-- Shape path6: lightning accent on the pending node -->
+    <path
+      id="path6"
+      style="fill:#d8860c;fill-opacity:1"
+      d="m 26.455211,121.08996 c -0.0912,-0.0912 0.0191,-0.59726 0.2452,-1.12448 0.226099,-0.52722 1.063189,-2.56592 1.860179,-4.53046 0.79699,-1.96453 1.50982,-3.71245 1.58406,-3.88428 0.1017,-0.23537 -0.70875,-0.27488 -3.286649,-0.16023 -2.32592,0.10344 -3.47835,0.0604 -3.59875,-0.13441 -0.14939,-0.24171 9.650899,-12.975905 11.700719,-15.203555 1.41847,-1.54153 1.18799,-0.26695 -0.87409,4.833915 -1.12553,2.78414 -2.00546,5.09923 -1.95542,5.14465 0.05,0.0454 1.57928,-0.1357 3.39829,-0.40248 3.23462,-0.47441 3.94153,-0.41011 3.62562,0.32976 -0.0819,0.19168 -1.91336,2.56329 -4.07003,5.27025 -2.15667,2.70695 -4.81419,6.06536 -5.90559,7.46311 -1.86958,2.39436 -2.325729,2.79602 -2.723539,2.39821 z"
+    />
+  </g>
+</svg>

@@ -1,0 +1,279 @@
+/*
+MIT License
+
+Copyright (c) 2026 Alexandre GARCIN
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#ifdef _WIN32
+#   include <winsock2.h>
+#   include <ws2tcpip.h>
+#else
+#   include <arpa/inet.h>
+#   include <sys/socket.h>
+#   include <unistd.h>
+#endif
+
+#include <jspronet/SocketPlatform.h>
+#include <jspronet/SocketReadiness.h>
+#include <jspronet/AsyncSocket.h>
+#include <catch2/catch_test_macros.hpp>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <thread>
+
+namespace {
+
+class Datagram {
+public:
+   transport::NativeSocket socket_;
+   sockaddr_in             address_{};
+
+   Datagram()
+      : socket_(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)) {
+#ifdef _WIN32
+      REQUIRE(socket_ != INVALID_SOCKET);
+#else
+      REQUIRE(socket_ >= 0);
+#endif
+      address_.sin_family      = AF_INET;
+      address_.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      REQUIRE(bind(socket_, reinterpret_cast<sockaddr*>(&address_), sizeof(address_)) == 0);
+#ifdef _WIN32
+      int length = sizeof(address_);
+#else
+      socklen_t length = sizeof(address_);
+#endif
+      REQUIRE(getsockname(socket_, reinterpret_cast<sockaddr*>(&address_), &length) == 0);
+   }
+   ~Datagram() {
+      if (socket_ == transport::SocketPlatform::INVALID) {
+         return;
+      }
+#ifdef _WIN32
+      closesocket(socket_);
+#else
+      close(socket_);
+#endif
+   }
+};
+
+class PromiseCheck {
+public:
+   template <class T>
+   static bool DoneWithin(WPromise<T> const& promise) {
+      auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (!promise.Done() && std::chrono::steady_clock::now() < deadline) {
+         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+
+      return promise.Done();
+   }
+};
+
+}  // namespace
+
+TEST_CASE("Asynchronous socket reads, writes and cancels", "[transport]") {
+   Pool<true, 2>              pool{"socket operation test"};
+   transport::SocketReadiness readiness{pool};
+   Datagram                   receiver;
+   Datagram                   sender;
+   REQUIRE(
+     connect(
+       sender.socket_, reinterpret_cast<sockaddr*>(&receiver.address_), sizeof(receiver.address_)
+     )
+     == 0
+   );
+   REQUIRE(
+     connect(
+       receiver.socket_, reinterpret_cast<sockaddr*>(&sender.address_), sizeof(sender.address_)
+     )
+     == 0
+   );
+
+   auto socket      = transport::AsyncSocket::Adopt(readiness, receiver.socket_);
+   receiver.socket_ = transport::SocketPlatform::INVALID;
+   auto input       = socket->Read();
+   auto duplicate   = socket->Read();
+   REQUIRE(PromiseCheck::DoneWithin(duplicate));
+   REQUIRE(duplicate.Rejected());
+   REQUIRE(send(sender.socket_, "hello", 5, 0) == 5);
+   REQUIRE(PromiseCheck::DoneWithin(input));
+   REQUIRE(input.Resolved());
+   REQUIRE(input.Value() == "hello");
+
+   auto output = socket->Write("world");
+   REQUIRE(PromiseCheck::DoneWithin(output));
+   REQUIRE(output.Resolved());
+   std::array<char, 5> buffer{};
+   REQUIRE(recv(sender.socket_, buffer.data(), static_cast<int>(buffer.size()), 0) == 5);
+   REQUIRE(std::string(buffer.begin(), buffer.end()) == "world");
+
+   auto pending = socket->Read();
+   socket->Stop();
+   REQUIRE(PromiseCheck::DoneWithin(pending));
+   REQUIRE(pending.Rejected());
+   auto after_stop = socket->Read();
+   REQUIRE(PromiseCheck::DoneWithin(after_stop));
+   REQUIRE(after_stop.Rejected());
+}
+
+TEST_CASE("Socket readiness resolves without blocking pool workers", "[transport]") {
+   Pool<true, 1>              pool{"socket readiness test"};
+   transport::SocketReadiness readiness{pool};
+   Datagram                   receiver;
+   Datagram                   sender;
+
+   std::atomic<bool> resumed{false};
+   std::atomic<bool> resumed_on_pool{false};
+   auto              readable = WPromise<void>{[&]() -> Promise<void> {
+      co_await readiness.Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
+      resumed_on_pool = std::this_thread::get_id() == pool.ThreadIds()[0];
+      resumed         = true;
+   }};
+   auto writable = readiness.Wait(sender.socket_, transport::SocketReadiness::Event::WRITE);
+   REQUIRE(PromiseCheck::DoneWithin(writable));
+   REQUIRE(writable.Resolved());
+   REQUIRE_FALSE(readable.Done());
+
+   char const message = 'x';
+   REQUIRE(
+     sendto(
+       sender.socket_,
+       &message,
+       1,
+       0,
+       reinterpret_cast<sockaddr*>(&receiver.address_),
+       sizeof(receiver.address_)
+     )
+     == 1
+   );
+   REQUIRE(PromiseCheck::DoneWithin(readable));
+   REQUIRE(readable.Resolved());
+   REQUIRE(resumed);
+   REQUIRE(resumed_on_pool);
+   readiness.Cancel(receiver.socket_);
+   readiness.Cancel(sender.socket_);
+}
+
+TEST_CASE("Repeated cancellation releases the socket before it is closed", "[transport]") {
+   Pool<true, 10>             pool{"socket readiness test"};
+   transport::SocketReadiness readiness{pool};
+   for (int i = 0; i < 50; ++i) {
+      Datagram receiver;
+      auto     wait = readiness.Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
+      readiness.Cancel(receiver.socket_);
+      REQUIRE(PromiseCheck::DoneWithin(wait));
+      REQUIRE(wait.Rejected());
+   }
+}
+
+TEST_CASE("Socket readiness cancels pending waits and stops", "[transport]") {
+   Pool<true, 10>             pool{"socket readiness test"};
+   transport::SocketReadiness readiness{pool};
+   Datagram                   receiver;
+
+#ifdef _WIN32
+   auto invalid = readiness.Wait(INVALID_SOCKET, transport::SocketReadiness::Event::READ);
+#else
+   auto invalid = readiness.Wait(-2, transport::SocketReadiness::Event::READ);
+#endif
+   REQUIRE(invalid.Rejected());
+
+   auto invalid_event =
+     readiness.Wait(receiver.socket_, static_cast<transport::SocketReadiness::Event>(-1));
+   REQUIRE(invalid_event.Rejected());
+
+   auto cancelled = readiness.Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
+   readiness.Cancel(receiver.socket_);
+   REQUIRE(PromiseCheck::DoneWithin(cancelled));
+   REQUIRE(cancelled.Rejected());
+
+   auto stopped = readiness.Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
+   readiness.Stop();
+   REQUIRE(PromiseCheck::DoneWithin(stopped));
+   REQUIRE(stopped.Rejected());
+   auto after_stop = readiness.Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
+   REQUIRE(after_stop.Rejected());
+}
+
+TEST_CASE("A stopped pool can reject and destroy readiness on the poller thread", "[transport]") {
+   Pool<true, 1>     pool{"stopped completion pool"};
+   auto              readiness = std::make_unique<transport::SocketReadiness>(pool);
+   Datagram          receiver;
+   Datagram          sender;
+   std::atomic<bool> cancelled{false};
+
+   auto second   = readiness->Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
+   auto observer = WPromise<void>{[&]() -> Promise<void> {
+      try {
+         co_await readiness->Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
+      } catch (QueueStopped const&) {
+         readiness->Cancel(receiver.socket_);
+         readiness.reset();
+         cancelled = true;
+      }
+   }};
+
+   pool.Stop();
+   char const message = 'x';
+   REQUIRE(
+     sendto(
+       sender.socket_,
+       &message,
+       1,
+       0,
+       reinterpret_cast<sockaddr*>(&receiver.address_),
+       sizeof(receiver.address_)
+     )
+     == 1
+   );
+   REQUIRE(PromiseCheck::DoneWithin(observer));
+   REQUIRE(observer.Resolved());
+   REQUIRE(cancelled);
+   REQUIRE(PromiseCheck::DoneWithin(second));
+   REQUIRE(second.Rejected());
+}
+
+TEST_CASE(
+  "Concurrent stop tolerates a stopped-pool continuation stopping the poller",
+  "[transport]"
+) {
+   Pool<true, 1>              pool{"stopped completion pool"};
+   transport::SocketReadiness readiness{pool};
+   Datagram                   receiver;
+   std::atomic<bool>          continued{false};
+
+   auto observer = WPromise<void>{[&]() -> Promise<void> {
+      try {
+         co_await readiness.Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
+      } catch (QueueStopped const&) {
+         readiness.Stop();
+         continued = true;
+      }
+   }};
+
+   pool.Stop();
+   std::jthread stopper{[&] { readiness.Stop(); }};
+   REQUIRE(PromiseCheck::DoneWithin(observer));
+   REQUIRE(observer.Resolved());
+   REQUIRE(continued);
+}

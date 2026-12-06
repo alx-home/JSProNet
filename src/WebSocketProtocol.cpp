@@ -1,0 +1,269 @@
+/*
+MIT License
+
+Copyright (c) 2026 Alexandre GARCIN
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#include <jspronet/WebSocketProtocol.h>
+#include "WslayCompat.h"
+#include <wslay/wslay.h>
+
+#include <algorithm>
+#include <exception>
+#include <limits>
+#include <stdexcept>
+#include <utility>
+
+namespace transport {
+
+class WebSocketProtocol::Impl {
+public:
+   /** @brief Create the server-side framing context. */
+   Impl() {
+      wslay_event_callbacks callbacks{};
+      callbacks.recv_callback        = Receive;
+      callbacks.send_callback        = Send;
+      callbacks.on_msg_recv_callback = Message;
+
+      int const result = wslay_event_context_server_init(&context_, &callbacks, this);
+      if (result != 0) {
+         throw std::runtime_error(
+           "Unable to initialize WebSocket framing: " + std::to_string(result)
+         );
+      }
+
+      wslay_event_config_set_max_recv_msg_length(context_, 16 * 1024 * 1024);
+   }
+
+   /** @brief Free the wslay context. */
+   ~Impl() { wslay_event_context_free(context_); }
+
+   /**
+    * @brief Feed input and return complete application messages.
+    *
+    * @param input Bytes received from the client.
+    *
+    * @return Complete messages.
+    */
+   std::vector<std::string> Feed(std::span<char const> input) {
+      if (!WantsInput()) {
+         throw std::logic_error("WebSocket is not accepting input");
+      }
+
+      input_ = input;
+
+      int const result = wslay_event_recv(context_);
+      input_           = {};
+
+      if (callback_error_) {
+         std::rethrow_exception(callback_error_);
+      }
+
+      if (result != 0) {
+         throw std::runtime_error("WebSocket receive failed: " + std::to_string(result));
+      }
+
+      return std::exchange(messages_, {});
+   }
+
+   /**
+    * @brief Queue a UTF-8 text message.
+    * @param message Message to send.
+    */
+   void QueueText(std::string_view message) {
+      wslay_event_msg const item{
+        .opcode     = WSLAY_TEXT_FRAME,
+        .msg        = reinterpret_cast<std::uint8_t const*>(message.data()),
+        .msg_length = message.size()
+      };
+
+      int const result = wslay_event_queue_msg(context_, &item);
+      if (result != 0) {
+         throw std::runtime_error("WebSocket queue failed: " + std::to_string(result));
+      }
+   }
+
+   /** @brief Produce and return queued frames. */
+   std::string TakeOutput() {
+      int const result = wslay_event_send(context_);
+
+      if (callback_error_) {
+         std::rethrow_exception(callback_error_);
+      }
+
+      if (result != 0) {
+         throw std::runtime_error("WebSocket send failed: " + std::to_string(result));
+      }
+
+      return std::exchange(output_, {});
+   }
+
+   /** @brief Return whether the peer may send more frames. */
+   bool WantsInput() const { return wslay_event_want_read(context_) != 0; }
+
+private:
+   /**
+    * @brief Supply available bytes to wslay.
+    *
+    * @param context wslay context.
+    * @param buffer Destination supplied by wslay.
+    * @param length Destination capacity.
+    * @param flags wslay receive flags.
+    * @param user_data Callback state.
+    *
+    * @return Bytes copied, or -1 when input is exhausted.
+    */
+   static ssize_t Receive(
+     wslay_event_context_ptr context,
+     std::uint8_t*           buffer,
+     std::size_t             length,
+     int                     flags,
+     void*                   user_data
+   ) noexcept {
+      (void)flags;
+      auto& self = *static_cast<Impl*>(user_data);
+
+      if (self.input_.empty()) {
+         wslay_event_set_error(context, WSLAY_ERR_WOULDBLOCK);
+         return -1;
+      }
+
+      auto const count = std::min(
+        {length, self.input_.size(), static_cast<std::size_t>(std::numeric_limits<ssize_t>::max())}
+      );
+
+      auto output = std::as_writable_bytes(std::span{buffer, count});
+      std::ranges::copy(std::as_bytes(self.input_.first(count)), output.begin());
+
+      self.input_ = self.input_.subspan(count);
+      return static_cast<ssize_t>(count);
+   }
+
+   /**
+    * @brief Accumulate bytes emitted by wslay.
+    *
+    * @param context wslay context.
+    * @param data Frame bytes.
+    * @param length Number of bytes.
+    * @param flags wslay send flags.
+    * @param user_data Callback state.
+    *
+    * @return Bytes copied, or -1 on allocation failure.
+    */
+   static ssize_t Send(
+     wslay_event_context_ptr context,
+     std::uint8_t const*     data,
+     std::size_t             length,
+     [[maybe_unused]] int    flags,
+     void*                   user_data
+   ) noexcept {
+      auto& self = *static_cast<Impl*>(user_data);
+
+      try {
+         auto const old_size = self.output_.size();
+         auto const count =
+           std::min(length, static_cast<std::size_t>(std::numeric_limits<ssize_t>::max()));
+
+         if (count > self.output_.max_size() - old_size) {
+            throw std::length_error("WebSocket output is too large");
+         }
+
+         self.output_.resize(old_size + count);
+
+         auto output = std::as_writable_bytes(std::span{self.output_}).subspan(old_size);
+         std::ranges::copy(std::as_bytes(std::span{data, count}), output.begin());
+
+         return static_cast<ssize_t>(count);
+      } catch (...) {
+         self.callback_error_ = std::current_exception();
+         wslay_event_set_error(context, WSLAY_ERR_CALLBACK_FAILURE);
+         return -1;
+      }
+   }
+
+   /**
+    * @brief Capture completed application messages.
+    *
+    * @param context wslay context.
+    * @param message Completed message supplied by wslay.
+    * @param user_data Callback state.
+    */
+   static void Message(
+     [[maybe_unused]] wslay_event_context_ptr context,
+     wslay_event_on_msg_recv_arg const*       message,
+     void*                                    user_data
+   ) noexcept {
+      auto& self = *static_cast<Impl*>(user_data);
+
+      if (message->opcode != WSLAY_TEXT_FRAME && message->opcode != WSLAY_BINARY_FRAME) {
+         return;
+      }
+
+      try {
+         std::string value(message->msg_length, '\0');
+         auto        output = std::as_writable_bytes(std::span{value});
+         std::ranges::copy(
+           std::as_bytes(std::span{message->msg, message->msg_length}), output.begin()
+         );
+
+         self.messages_.push_back(std::move(value));
+      } catch (...) {
+         self.callback_error_ = std::current_exception();
+      }
+   }
+
+   wslay_event_context_ptr  context_{};
+   std::span<char const>    input_{};
+   std::vector<std::string> messages_{};
+   std::string              output_{};
+   std::exception_ptr       callback_error_{};
+};
+
+WebSocketProtocol::WebSocketProtocol()
+   : impl_(std::make_unique<Impl>()) {}
+
+WebSocketProtocol::~WebSocketProtocol() = default;
+
+WebSocketProtocol::WebSocketProtocol(WebSocketProtocol&&) noexcept = default;
+
+WebSocketProtocol& WebSocketProtocol::operator=(WebSocketProtocol&&) noexcept = default;
+
+std::vector<std::string>
+WebSocketProtocol::Feed(std::span<char const> input) {
+   return impl_->Feed(input);
+}
+
+void
+WebSocketProtocol::QueueText(std::string_view message) {
+   impl_->QueueText(message);
+}
+
+std::string
+WebSocketProtocol::TakeOutput() {
+   return impl_->TakeOutput();
+}
+
+bool
+WebSocketProtocol::WantsInput() const {
+   return impl_->WantsInput();
+}
+
+}  // namespace transport

@@ -1,0 +1,325 @@
+/*
+MIT License
+
+Copyright (c) 2026 Alexandre GARCIN
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#include <jspronet/SocketPlatform.h>
+#include <jspronet/AsyncSocket.h>
+#include <jspronet/HttpRequestReader.h>
+#include <jspronet/WebSocketStream.h>
+
+#ifdef _WIN32
+#   include <ws2tcpip.h>
+#else
+#   include <arpa/inet.h>
+#   include <sys/socket.h>
+#endif
+
+#include <catch2/catch_test_macros.hpp>
+#include <chrono>
+#include <cstdint>
+#include <stdexcept>
+#include <thread>
+
+namespace {
+
+class SocketHandle {
+public:
+   /** @brief Close the owned socket, if any. */
+   ~SocketHandle() {
+      if (transport::SocketPlatform::Valid(value_)) {
+         transport::SocketPlatform::Close(value_);
+      }
+   }
+   /** @brief Transfer socket ownership to the caller. */
+   transport::NativeSocket Release() {
+      return std::exchange(value_, transport::SocketPlatform::INVALID);
+   }
+   transport::NativeSocket value_{transport::SocketPlatform::INVALID};
+};
+
+class StreamPair {
+public:
+   /** @brief Create connected loopback TCP sockets. */
+   StreamPair() {
+      listener_.value_ = transport::SocketPlatform::Listen(0);
+      REQUIRE(transport::SocketPlatform::Valid(listener_.value_));
+      sockaddr_in address{};
+#ifdef _WIN32
+      int length = sizeof(address);
+#else
+      socklen_t length = sizeof(address);
+#endif
+      REQUIRE(getsockname(listener_.value_, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+      address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      client_.value_          = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      REQUIRE(transport::SocketPlatform::Valid(client_.value_));
+      REQUIRE(connect(client_.value_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      server_.value_ = transport::SocketPlatform::Accept(listener_.value_);
+      REQUIRE(transport::SocketPlatform::Valid(server_.value_));
+   }
+   SocketHandle listener_;
+   SocketHandle client_;
+   SocketHandle server_;
+};
+
+class IntegrationFlow {
+public:
+   /**
+    * @brief Parse, upgrade, receive and reply using the actual asynchronous socket.
+    * @param socket Server side of the loopback connection.
+    * @return Promise completed when the reply is sent.
+    */
+   static Promise<void> Server(std::shared_ptr<transport::AsyncSocket> socket) {
+      auto request = co_await transport::HttpRequestReader::Read(socket);
+      auto stream  = co_await transport::WebSocketStream::Accept(socket, std::move(request));
+      if ((co_await stream->Read()) != "hello" || (co_await stream->Read()) != "") {
+         throw std::runtime_error("Unexpected WebSocket messages");
+      }
+      co_await stream->WriteText("world");
+      if ((co_await stream->Read()).has_value()) {
+         throw std::runtime_error("Expected WebSocket close");
+      }
+   }
+
+   /**
+    * @brief Send an upgrade and frame together, then verify the response and reply.
+    * @param socket Client side of the loopback connection.
+    * @return Promise completed when the expected response is received.
+    */
+   static Promise<void> Client(std::shared_ptr<transport::AsyncSocket> socket) {
+      using namespace std::string_literals;
+      auto const request = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+                           "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                           "Sec-WebSocket-Version: 13\r\n\r\n"s
+                           + "\x81\x85\x01\x02\x03\x04\x69\x67\x6f\x68\x6e"
+                             "\x81\x80\x01\x02\x03\x04"s;
+      auto const expected =
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"s
+        + "\x81\x05world"s;
+      co_await socket->Write(request);
+      std::string input;
+      while (input.size() < expected.size()) {
+         auto data = co_await socket->Read();
+         if (data.empty()) {
+            throw std::runtime_error("EOF during response");
+         }
+         input += data;
+      }
+      if (input != expected) {
+         throw std::runtime_error("Unexpected WebSocket response");
+      }
+      for (auto const& [sent, reply] :
+           {std::pair{"\x89\x81\x01\x02\x03\x04\x79"s, "\x8a\x01x"s},
+            std::pair{"\x88\x80\x01\x02\x03\x04"s, "\x88\x00"s}}) {
+         co_await socket->Write(sent);
+         std::string control;
+         while (control.size() < reply.size()) {
+            auto data = co_await socket->Read();
+            if (data.empty()) {
+               throw std::runtime_error("EOF before control reply");
+            }
+            control += data;
+         }
+         if (control != reply) {
+            throw std::runtime_error("Unexpected WebSocket control reply");
+         }
+      }
+   }
+};
+
+class QueueLimitFlow {
+public:
+   static Promise<void> Server(std::shared_ptr<transport::AsyncSocket> socket) {
+      transport::HttpRequest request;
+      request.method_ = "GET";
+      request.major_  = 1;
+      request.minor_  = 1;
+      request.headers_ = {
+        {"Host", "localhost"},
+        {"Upgrade", "websocket"},
+        {"Connection", "Upgrade"},
+        {"Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="},
+        {"Sec-WebSocket-Version", "13"}
+      };
+
+      auto stream = co_await transport::WebSocketStream::Accept(socket, std::move(request));
+      bool rejected_limit = false;
+      try {
+         co_await stream->WriteText(std::string(2 * 1024 * 1024, 'x'));
+      } catch (std::runtime_error const& error) {
+         if (std::string_view{error.what()} != "WebSocket output queue limit exceeded") {
+            throw;
+         }
+         rejected_limit = true;
+      }
+      if (!rejected_limit || stream->Stopped()) {
+         throw std::runtime_error("Output limit did not preserve the stream");
+      }
+
+      co_await stream->WriteText("ok");
+      stream->Stop();
+      stream->Stop();
+
+      bool rejected_stopped = false;
+      try {
+         co_await stream->WriteText("late");
+      } catch (std::runtime_error const& error) {
+         if (std::string_view{error.what()} != "WebSocket is stopped") {
+            throw;
+         }
+         rejected_stopped = true;
+      }
+      if (!rejected_stopped || !stream->Stopped()) {
+         throw std::runtime_error("Stopped stream accepted a write");
+      }
+   }
+};
+
+}  // namespace
+
+TEST_CASE("HTTP upgrade and WebSocket frames use asynchronous loopback sockets", "[transport]") {
+   Pool<true, 2>              pool{"transport integration"};
+   transport::SocketReadiness readiness{pool};
+   StreamPair                 pair;
+   auto       server     = transport::AsyncSocket::Adopt(readiness, pair.server_.Release());
+   auto       client     = transport::AsyncSocket::Adopt(readiness, pair.client_.Release());
+   auto       server_job = WPromise<void>{[server] { return IntegrationFlow::Server(server); }};
+   auto       client_job = WPromise<void>{[client] { return IntegrationFlow::Client(client); }};
+   auto const deadline   = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+   while ((!server_job.Done() || !client_job.Done())
+          && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+   }
+   bool const server_done = server_job.Done();
+   bool const client_done = client_job.Done();
+   server->Stop();
+   client->Stop();
+   auto const cleanup_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+   while ((!server_job.Done() || !client_job.Done())
+          && std::chrono::steady_clock::now() < cleanup_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+   }
+   REQUIRE(server_done);
+   REQUIRE(client_done);
+   REQUIRE(server_job.Resolved());
+   REQUIRE(client_job.Resolved());
+}
+
+TEST_CASE("A restarted listener can bind while its old connections linger", "[transport]") {
+   transport::SocketPlatform platform;
+   std::uint16_t             port{};
+   {
+      StreamPair  pair;
+      sockaddr_in address{};
+#ifdef _WIN32
+      int length = sizeof(address);
+#else
+      socklen_t length = sizeof(address);
+#endif
+      REQUIRE(
+        getsockname(pair.listener_.value_, reinterpret_cast<sockaddr*>(&address), &length) == 0
+      );
+      port = ntohs(address.sin_port);
+
+      // The server closes first, so its side of the connection lingers in TIME_WAIT.
+      {
+         transport::SocketPlatform::Socket server{pair.server_.Release()};
+      }
+      char byte{};
+      REQUIRE(transport::SocketPlatform::Receive(pair.client_.value_, {&byte, 1}) == 0);
+   }
+
+   SocketHandle listener;
+   REQUIRE_NOTHROW(listener.value_ = transport::SocketPlatform::Listen(port));
+   REQUIRE(transport::SocketPlatform::Valid(listener.value_));
+}
+
+TEST_CASE("WebSocket output limit rejects large messages without closing the stream", "[transport]") {
+   Pool<true, 2>              pool{"WebSocket output limit"};
+   transport::SocketReadiness readiness{pool};
+   StreamPair                 pair;
+   auto socket = transport::AsyncSocket::Adopt(readiness, pair.server_.Release());
+   auto job = WPromise<void>{[socket] { return QueueLimitFlow::Server(socket); }};
+
+   auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+   while (!job.Done() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+   }
+   bool const done = job.Done();
+   socket->Stop();
+   REQUIRE(done);
+   REQUIRE(job.Resolved());
+}
+
+TEST_CASE("TCP listeners reject duplicate binds and report empty accepts", "[transport]") {
+   transport::SocketPlatform platform;
+   SocketHandle listener{.value_ = transport::SocketPlatform::Listen(0)};
+   sockaddr_in address{};
+#ifdef _WIN32
+   int length = sizeof(address);
+#else
+   socklen_t length = sizeof(address);
+#endif
+   REQUIRE(getsockname(listener.value_, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+   REQUIRE(transport::SocketPlatform::Accept(listener.value_) == transport::SocketPlatform::INVALID);
+   REQUIRE_THROWS_AS(
+     transport::SocketPlatform::Socket{transport::SocketPlatform::Listen(ntohs(address.sin_port))},
+     std::system_error
+   );
+   REQUIRE_THROWS_AS(
+     transport::SocketPlatform::Accept(transport::SocketPlatform::INVALID), std::system_error
+   );
+}
+
+TEST_CASE("Native socket owners transfer ownership and close on scope exit", "[transport]") {
+   using Socket = transport::SocketPlatform::Socket;
+   transport::SocketPlatform platform;
+   Socket original{transport::SocketPlatform::Listen(0)};
+   auto const original_native = original.Get();
+   Socket moved{std::move(original)};
+   REQUIRE_FALSE(transport::SocketPlatform::Valid(original.Get()));
+   REQUIRE(moved.Get() == original_native);
+
+   Socket replacement{transport::SocketPlatform::Listen(0)};
+   auto const replaced_native = replacement.Get();
+   replacement = std::move(moved);
+   REQUIRE_FALSE(transport::SocketPlatform::Valid(moved.Get()));
+   REQUIRE(replacement.Get() == original_native);
+
+   sockaddr_in address{};
+#ifdef _WIN32
+   int length = sizeof(address);
+#else
+   socklen_t length = sizeof(address);
+#endif
+   REQUIRE(getsockname(replaced_native, reinterpret_cast<sockaddr*>(&address), &length) != 0);
+
+   auto unwind = [&] {
+      Socket owner{replacement.Release()};
+      throw std::runtime_error("scope exit");
+   };
+   REQUIRE_THROWS_AS(unwind(), std::runtime_error);
+   REQUIRE_FALSE(transport::SocketPlatform::Valid(replacement.Get()));
+   REQUIRE(getsockname(original_native, reinterpret_cast<sockaddr*>(&address), &length) != 0);
+}

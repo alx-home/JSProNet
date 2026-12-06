@@ -1,0 +1,224 @@
+/*
+MIT License
+
+Copyright (c) 2026 Alexandre GARCIN
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#include <jspronet/WebSocketStream.h>
+#include <jspronet/WebSocketHandshake.h>
+
+#include <cassert>
+#include <stdexcept>
+#include <utility>
+
+namespace transport {
+
+WebSocketStream::WebSocketStream(UpgradeKey, std::shared_ptr<AsyncSocket> socket, std::string input)
+   : socket_(std::move(socket))
+   , initial_input_(std::move(input)) {}
+
+WPromise<std::shared_ptr<WebSocketStream>>
+WebSocketStream::Accept(std::shared_ptr<AsyncSocket> socket, HttpRequest request) {
+   return WPromise<std::shared_ptr<WebSocketStream>>{[socket = std::move(socket), request = std::move(request)]() mutable {
+      return AcceptImpl(std::move(socket), std::move(request));
+   }};
+}
+
+Promise<std::shared_ptr<WebSocketStream>>
+WebSocketStream::AcceptImpl(std::shared_ptr<AsyncSocket> socket, HttpRequest request) {
+   auto response = WebSocketHandshake::Accept(request);
+   auto stream   = std::make_shared<WebSocketStream>(
+     UpgradeKey{}, std::move(socket), std::move(request.remaining_)
+   );
+   co_await stream->socket_->Write(std::move(response));
+   co_return stream;
+}
+
+WPromise<std::optional<std::string>>
+WebSocketStream::Read() {
+   return WPromise<std::optional<std::string>>{[self = shared_from_this()] { return ReadImpl(self); }};
+}
+
+Promise<std::optional<std::string>>
+WebSocketStream::ReadImpl(std::shared_ptr<WebSocketStream> self) {
+   auto input = std::exchange(self->initial_input_, {});
+   while (self->received_.empty()) {
+      {
+         std::scoped_lock lock{self->protocol_mutex_};
+         if (!self->protocol_.WantsInput()) {
+            co_return std::nullopt;
+         }
+      }
+      if (input.empty()) {
+         input = co_await self->socket_->Read();
+         if (input.empty()) {
+            co_return std::nullopt;
+         }
+      }
+      std::string control;
+      {
+         std::scoped_lock lock{self->protocol_mutex_};
+         for (auto& message : self->protocol_.Feed(std::span<char const>{input})) {
+            self->received_.push_back(std::move(message));
+         }
+         control = self->protocol_.TakeOutput();
+      }
+      input.clear();
+      if (!control.empty()) {
+         co_await self->QueueFrame(std::move(control));
+      }
+   }
+   auto message = std::move(self->received_.front());
+   self->received_.pop_front();
+   co_return std::optional<std::string>{std::move(message)};
+}
+
+WPromise<void>
+WebSocketStream::WriteText(std::string_view message) {
+   std::string frame;
+   {
+      std::scoped_lock lock{protocol_mutex_};
+      protocol_.QueueText(message);
+      frame = protocol_.TakeOutput();
+   }
+   return QueueFrame(std::move(frame));
+}
+
+WPromise<void>
+WebSocketStream::QueueFrame(std::string frame) {
+   auto [promise, resolve, reject] = Promise<void>::Create();
+   if (frame.empty()) {
+      (*resolve)();
+      return std::move(promise);
+   }
+
+   std::exception_ptr failure{};
+   bool               start_writing{false};
+   {
+      std::scoped_lock      lock{output_mutex_};
+      constexpr std::size_t MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
+
+      if (stopped_) {
+         failure = std::make_exception_ptr(std::runtime_error("WebSocket is stopped"));
+      } else if (
+        frame.size() > MAX_OUTPUT_BYTES || output_size_ > MAX_OUTPUT_BYTES - frame.size()
+      ) {
+         failure =
+           std::make_exception_ptr(std::runtime_error("WebSocket output queue limit exceeded"));
+      } else {
+         output_size_ += frame.size();
+         output_.push_back(
+           OutputFrame{
+             .data_ = std::move(frame), .resolve_ = std::move(resolve), .reject_ = std::move(reject)
+           }
+         );
+
+         if (!writing_) {
+            writing_      = true;
+            start_writing = true;
+         }
+      }
+   }
+
+   if (failure) {
+      (*reject)(failure);
+   } else if (start_writing) {
+      SendNext();
+   }
+
+   return std::move(promise);
+}
+
+void
+WebSocketStream::FinishFrame(std::size_t size) {
+   std::scoped_lock lock{output_mutex_};
+   assert(size <= output_size_);
+   output_size_ -= size;
+}
+
+void
+WebSocketStream::SendNext() {
+   OutputFrame frame{};
+   {
+      std::scoped_lock lock{output_mutex_};
+      if (stopped_ || output_.empty()) {
+         writing_ = false;
+         return;
+      }
+
+      frame = std::move(output_.front());
+      output_.pop_front();
+   }
+
+   auto const size = frame.data_.size();
+   try {
+      auto write = socket_->Write(std::move(frame.data_));
+      auto completion{std::move(write)
+                        .Then([self = shared_from_this(), size, resolve = frame.resolve_] {
+                           self->FinishFrame(size);
+                           (*resolve)();
+                           self->SendNext();
+                        })
+                        .Catch([self = shared_from_this(),
+                                size,
+                                reject = frame.reject_](std::exception_ptr const& error) {
+                           self->FinishFrame(size);
+                           self->Stop();
+                           (*reject)(error);
+                        })};
+
+      std::move(completion).Detach();
+   } catch (...) {
+      auto const error = std::current_exception();
+      FinishFrame(size);
+      Stop();
+      (*frame.reject_)(error);
+   }
+}
+
+void
+WebSocketStream::Stop() {
+   std::deque<OutputFrame> pending;
+   {
+      std::scoped_lock lock{output_mutex_};
+      if (stopped_) {
+         return;
+      }
+
+      stopped_ = true;
+      pending.swap(output_);
+      for (auto const& frame : pending) {
+         assert(frame.data_.size() <= output_size_);
+         output_size_ -= frame.data_.size();
+      }
+
+      writing_ = false;
+   }
+
+   auto const error = std::make_exception_ptr(std::runtime_error("WebSocket is stopped"));
+   for (auto& frame : pending) {
+      (*frame.reject_)(error);
+   }
+
+   socket_->Stop();
+}
+
+}  // namespace transport

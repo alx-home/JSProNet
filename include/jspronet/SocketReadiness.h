@@ -1,0 +1,101 @@
+/*
+MIT License
+
+Copyright (c) 2026 Alexandre GARCIN
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#pragma once
+
+#include "NativeSocket.h"
+
+#include <promise/promise.h>
+#include <utils/Pool.h>
+
+#include <functional>
+#include <memory>
+#include <utility>
+
+namespace transport {
+
+class SocketReadiness {
+public:
+   enum class Event { READ, WRITE };
+
+   /**
+    * @brief Start the shared readiness poller.
+    *
+    * @tparam SIZE Number of worker threads in the completion pool.
+    *
+    * @param pool Pool used to dispatch completions; it must outlive this object and remain running.
+    */
+   template <std::size_t SIZE>
+   explicit SocketReadiness(Pool<true, SIZE>& pool)
+      : SocketReadiness([&pool](std::function<void()> completion) {
+         pool.Dispatch(std::move(completion));
+      }) {}
+   /** @brief Stop and join the poller. Pending continuations must also finish before pool teardown.
+    */
+   ~SocketReadiness();
+
+   /** @brief Readiness services cannot be copied. */
+   SocketReadiness(SocketReadiness const&) = delete;
+   /** @brief Readiness services cannot be copy-assigned. */
+   SocketReadiness& operator=(SocketReadiness const&) = delete;
+
+   /**
+    * @brief Wait for a socket to become readable or writable without blocking a pool worker.
+    *
+    * @param socket Native socket that must remain valid until cancellation or completion.
+    * @param event Read or write readiness to observe.
+    *
+    * @return A promise resolved on readiness or rejected on cancellation or error.
+    *
+    * @note Readiness is a hint; the subsequent I/O operation can still return would-block.
+    */
+   [[nodiscard]] WPromise<void> Wait(NativeSocket socket, Event event);
+   /**
+    * @brief Cancel pending waits and retire the poll snapshot containing the socket.
+    *
+    * @param socket Socket whose pending waits should be rejected.
+    *
+    * @note Already-completed waits cannot be undone. Coordinate their continuations before close.
+    */
+   void Cancel(NativeSocket socket);
+   /**
+    * @brief Stop the poller and dispatch rejection of pending waits.
+    *
+    * @note Callers must await pending continuations before destroying their dependencies.
+    */
+   void Stop();
+
+private:
+   using CompletionDispatcher = std::function<void(std::function<void()>)>;
+   /**
+    * @brief Construct the poller with a completion dispatcher.
+    *
+    * @param dispatcher Schedules completion work on the pool.
+    */
+   explicit SocketReadiness(CompletionDispatcher dispatcher);
+   class Impl;
+   std::shared_ptr<Impl> impl_;
+};
+
+}  // namespace transport

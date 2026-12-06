@@ -1,0 +1,301 @@
+/*
+MIT License
+
+Copyright (c) 2026 Alexandre GARCIN
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#include <jspronet/SocketPlatform.h>
+#include <algorithm>
+#include <array>
+#include <climits>
+
+#ifdef _WIN32
+#   include <ws2tcpip.h>
+#else
+#   include <arpa/inet.h>
+#   include <fcntl.h>
+#   include <sys/socket.h>
+#   include <unistd.h>
+#endif
+
+#include <iostream>
+#include <system_error>
+#include <cstdint>
+
+namespace transport {
+
+SocketPlatform::Runtime::Runtime() {
+#ifdef _WIN32
+   WSADATA   data{};
+   int const error = WSAStartup(MAKEWORD(2, 2), &data);
+
+   if (error != 0) {
+      throw std::system_error(error, std::system_category(), "WSAStartup");
+   }
+#endif
+}
+
+SocketPlatform::Runtime::~Runtime() {
+#ifdef _WIN32
+   WSACleanup();
+#endif
+}
+
+SocketPlatform::Socket::~Socket() {
+   if (Valid(socket_)) {
+      Close(socket_);
+   }
+}
+
+SocketPlatform::Socket&
+SocketPlatform::Socket::operator=(Socket&& other) noexcept {
+   if (this != &other) {
+      if (Valid(socket_)) {
+         Close(socket_);
+      }
+
+      socket_ = other.Release();
+   }
+
+   return *this;
+}
+
+void
+SocketPlatform::Close(NativeSocket socket) {
+#ifdef _WIN32
+   closesocket(socket);
+#else
+   close(socket);
+#endif
+}
+
+int
+SocketPlatform::Receive(NativeSocket socket, std::span<char> data) {
+   auto const length = static_cast<int>(std::min(data.size(), std::size_t{INT_MAX}));
+   return static_cast<int>(recv(socket, data.data(), length, 0));
+}
+
+int
+SocketPlatform::Send(NativeSocket socket, std::span<char const> data) {
+   auto const length = static_cast<int>(std::min(data.size(), std::size_t{INT_MAX}));
+#ifdef _WIN32
+   return send(socket, data.data(), length, 0);
+#else
+   return static_cast<int>(send(socket, data.data(), length, MSG_NOSIGNAL));
+#endif
+}
+
+int
+SocketPlatform::LastError() {
+#ifdef _WIN32
+   return WSAGetLastError();
+#else
+   return errno;
+#endif
+}
+
+bool
+SocketPlatform::Interrupted(int error) {
+#ifdef _WIN32
+   return error == WSAEINTR;
+#else
+   return error == EINTR;
+#endif
+}
+
+bool
+SocketPlatform::Valid(NativeSocket socket) {
+#ifdef _WIN32
+   return socket != INVALID;
+#else
+   return socket >= 0;
+#endif
+}
+
+bool
+SocketPlatform::WouldBlock(int error) {
+#ifdef _WIN32
+   return error == WSAEWOULDBLOCK;
+#else
+   return error == EAGAIN || error == EWOULDBLOCK;
+#endif
+}
+
+void
+SocketPlatform::Nonblocking(NativeSocket socket) {
+#ifdef _WIN32
+   u_long enabled = 1;
+   if (ioctlsocket(socket, FIONBIO, &enabled) != 0) {
+      throw std::system_error(LastError(), std::system_category(), "ioctlsocket");
+   }
+#else
+   int const flags = fcntl(socket, F_GETFL);
+   if (flags == -1 || fcntl(socket, F_SETFL, flags | O_NONBLOCK) == -1) {
+      throw std::system_error(LastError(), std::system_category(), "fcntl");
+   }
+#endif
+}
+
+NativeSocket
+SocketPlatform::Listen(std::uint16_t port) {
+   Socket listener{static_cast<NativeSocket>(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP))};
+   if (!Valid(listener.Get())) {
+      throw std::system_error(LastError(), std::system_category(), "TCP listener socket");
+   }
+
+#ifndef _WIN32
+   // POSIX refuses to rebind a port while its previous connections linger in TIME_WAIT.
+   // Windows allows it by default, and its SO_REUSEADDR would let other sockets take the port.
+   int const reuse = 1;
+   if (setsockopt(listener.Get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) != 0) {
+      throw std::system_error(LastError(), std::system_category(), "TCP listener reuse address");
+   }
+#endif
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_ANY);
+   address.sin_port        = htons(port);
+
+   if (bind(listener.Get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+      throw std::system_error(LastError(), std::system_category(), "TCP listener bind");
+   }
+
+   if (listen(listener.Get(), SOMAXCONN) != 0) {
+      throw std::system_error(LastError(), std::system_category(), "TCP listener listen");
+   }
+
+   Nonblocking(listener.Get());
+   return listener.Release();
+}
+
+NativeSocket
+SocketPlatform::Accept(NativeSocket listener) {
+   for (;;) {
+      auto const client{static_cast<NativeSocket>(accept(listener, nullptr, nullptr))};
+      if (Valid(client)) {
+         return client;
+      }
+
+      int const error = LastError();
+      if (Interrupted(error)) {
+         continue;
+      }
+
+#ifdef _WIN32
+      if (error == WSAECONNABORTED || error == WSAECONNRESET) {
+         continue;
+      }
+#else
+      if (error == ECONNABORTED || error == ECONNRESET) {
+         continue;
+      }
+#endif
+
+      if (WouldBlock(error)) {
+         return INVALID;
+      }
+
+      throw std::system_error(error, std::system_category(), "TCP accept");
+   }
+}
+
+SocketPlatform::SocketPlatform() {
+   wake_read_.socket_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+
+   if (wake_read_.socket_ == INVALID) {
+      throw std::system_error(LastError(), std::system_category(), "wake socket");
+   }
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   if (bind(wake_read_.socket_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+      throw std::system_error(LastError(), std::system_category(), "wake bind");
+   }
+
+#ifdef _WIN32
+   int length = sizeof(address);
+#else
+   socklen_t length = sizeof(address);
+#endif
+
+   if (getsockname(wake_read_.socket_, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
+      throw std::system_error(LastError(), std::system_category(), "wake address");
+   }
+
+   wake_write_.socket_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+   if (wake_write_.socket_ == INVALID) {
+      throw std::system_error(LastError(), std::system_category(), "wake socket");
+   }
+
+   if (connect(wake_write_.socket_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+      throw std::system_error(LastError(), std::system_category(), "wake connect");
+   }
+
+   Nonblocking(wake_read_.socket_);
+   Nonblocking(wake_write_.socket_);
+}
+
+int
+SocketPlatform::Poll(std::span<PollDescriptor> descriptors) const {
+#ifdef _WIN32
+   return WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), 1000);
+#else
+   return poll(descriptors.data(), descriptors.size(), 1000);
+#endif
+}
+
+void
+SocketPlatform::Wake() const {
+   char byte = 0;
+
+   if (send(wake_write_.socket_, &byte, 1, 0) < 0) {
+      auto const error = LastError();
+      if (!WouldBlock(error)) {
+         std::cerr << "Socket readiness wake failed: " << error << std::endl;
+      }
+   }
+}
+
+void
+SocketPlatform::DrainWake() const {
+   std::array<char, 256> buffer{};
+
+   for (int i = 0; i < 256; ++i) {
+      if (recv(wake_read_.socket_, buffer.data(), static_cast<int>(buffer.size()), 0) >= 0) {
+         continue;
+      }
+
+      int const error = LastError();
+      if (Interrupted(error)) {
+         continue;
+      }
+
+      if (!WouldBlock(error)) {
+         throw std::system_error(error, std::system_category(), "socket readiness wake receive");
+      }
+
+      break;
+   }
+}
+
+}  // namespace transport

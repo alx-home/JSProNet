@@ -1,0 +1,88 @@
+/*
+MIT License
+
+Copyright (c) 2026 Alexandre GARCIN
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#pragma once
+
+#include "AsyncSocket.h"
+#include "HttpRequestParser.h"
+#include "WebSocketProtocol.h"
+
+#include <atomic>
+#include <deque>
+#include <optional>
+
+namespace transport {
+
+/** @brief Server-side WebSocket over a Promise socket, with one reader and bounded writes. */
+class WebSocketStream : public std::enable_shared_from_this<WebSocketStream> {
+   struct UpgradeKey {
+      explicit UpgradeKey() = default;
+   };
+
+public:
+   /** @brief Construct an upgraded stream; only Accept can supply the key. */
+   WebSocketStream(UpgradeKey, std::shared_ptr<AsyncSocket> socket, std::string input);
+   /** @brief Validate and write the upgrade, keeping already-received frame bytes for Read. */
+   static WPromise<std::shared_ptr<WebSocketStream>>
+   Accept(std::shared_ptr<AsyncSocket> socket, HttpRequest request);
+   /** @brief Read one complete message, or nullopt on peer close. Use one reader at a time. */
+   WPromise<std::optional<std::string>> Read();
+   /** @brief Queue a UTF-8 message and resolve only after writing it to the socket. */
+   WPromise<void> WriteText(std::string_view message);
+   /** @brief Cancel reads and reject queued writes. Safe to call repeatedly. */
+   void Stop();
+   /** @brief Return whether local shutdown has started. */
+   bool Stopped() const noexcept { return stopped_.load(); }
+
+private:
+   /** @brief Send the opening handshake before exposing the stream to the caller. */
+   static Promise<std::shared_ptr<WebSocketStream>>
+   AcceptImpl(std::shared_ptr<AsyncSocket> socket, HttpRequest request);
+   /** @brief Keep the stream alive while waiting for messages and writing control frames. */
+   static Promise<std::optional<std::string>> ReadImpl(std::shared_ptr<WebSocketStream> self);
+   /** @brief Reserve output capacity and serialize frame writes. */
+   WPromise<void> QueueFrame(std::string frame);
+   /** @brief Release the capacity reserved by the active write. */
+   void FinishFrame(std::size_t size);
+   /** @brief Write the next queued frame and settle its producer's promise. */
+   void SendNext();
+
+   struct OutputFrame {
+      std::string                             data_{};
+      std::shared_ptr<promise::Resolve<void>> resolve_{};
+      std::shared_ptr<promise::Reject>        reject_{};
+   };
+   std::shared_ptr<AsyncSocket> socket_;
+   WebSocketProtocol            protocol_{};
+   std::mutex                   protocol_mutex_{};
+   std::string                  initial_input_;
+   std::deque<std::string>      received_{};
+   std::mutex                   output_mutex_{};
+   std::deque<OutputFrame>      output_{};
+   std::size_t                  output_size_{};
+   bool                         writing_{};
+   std::atomic<bool>            stopped_{};
+};
+
+}  // namespace transport

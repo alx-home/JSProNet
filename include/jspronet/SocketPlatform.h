@@ -1,0 +1,188 @@
+/*
+MIT License
+
+Copyright (c) 2026 Alexandre GARCIN
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#pragma once
+
+#include "NativeSocket.h"
+#include <span>
+#include <utility>
+
+#ifdef _WIN32
+#   include <winsock2.h>
+#else
+#   include <poll.h>
+#endif
+
+namespace transport {
+
+class SocketPlatform {
+public:
+#ifdef _WIN32
+   using PollDescriptor                  = WSAPOLLFD;
+   static constexpr NativeSocket INVALID = INVALID_SOCKET;
+#else
+   using PollDescriptor                  = pollfd;
+   static constexpr NativeSocket INVALID = -1;
+#endif
+
+   /** @brief Own a native socket and close it when the owner is destroyed. */
+   class Socket {
+   public:
+      explicit Socket(NativeSocket socket = INVALID) noexcept : socket_(socket) {}
+      ~Socket();
+      Socket(Socket const&) = delete;
+      Socket& operator=(Socket const&) = delete;
+      Socket(Socket&& other) noexcept : socket_(other.Release()) {}
+      Socket& operator=(Socket&& other) noexcept;
+
+      [[nodiscard]] NativeSocket Get() const noexcept { return socket_; }
+      [[nodiscard]] NativeSocket Release() noexcept { return std::exchange(socket_, INVALID); }
+
+   private:
+      friend class SocketPlatform;
+      NativeSocket socket_{INVALID};
+   };
+
+   /** @brief Initialize the socket runtime and the nonblocking poll wakeup sockets. */
+   SocketPlatform();
+   /** @brief Platform resources cannot be copied. */
+   SocketPlatform(SocketPlatform const&) = delete;
+   /** @brief Platform resources cannot be copy-assigned. */
+   SocketPlatform& operator=(SocketPlatform const&) = delete;
+
+   /** @brief Return the socket monitored for poll wakeups. */
+   [[nodiscard]] NativeSocket WakeSocket() const { return wake_read_.socket_; }
+   /**
+    * @brief Poll the descriptors for readiness with a bounded timeout.
+    *
+    * @param descriptors Descriptors to poll; their returned event flags are updated in place.
+    *
+    * @return The native poll result, or a negative value on failure.
+    */
+   [[nodiscard]] int Poll(std::span<PollDescriptor> descriptors) const;
+
+   /** @brief Signal the poller to refresh its snapshot. Wake errors are logged. */
+   void Wake() const;
+   /** @brief Drain wakeup messages; throws on an unexpected receive error. */
+   void DrainWake() const;
+
+   /** @brief Return the current thread's last native socket error. */
+   [[nodiscard]] static int LastError();
+   /**
+    * @brief Check whether an error indicates an interrupted socket operation.
+    *
+    * @param error Native socket error code.
+    *
+    * @return True if the operation was interrupted.
+    */
+   [[nodiscard]] static bool Interrupted(int error);
+   /**
+    * @brief Check whether a native socket handle is valid.
+    *
+    * @param socket Native socket handle.
+    *
+    * @return True if the handle is not an invalid sentinel.
+    */
+   [[nodiscard]] static bool Valid(NativeSocket socket);
+   /**
+    * @brief Check whether an error indicates that an operation would block.
+    *
+    * @param error Native socket error code.
+    *
+    * @return True if the operation would block.
+    */
+   [[nodiscard]] static bool WouldBlock(int error);
+
+   /**
+    * @brief Set a socket nonblocking.
+    *
+    * @param socket Native socket to configure.
+    *
+    * @throws std::system_error if the operation fails.
+    */
+   static void Nonblocking(NativeSocket socket);
+   /**
+    * @brief Create and bind a nonblocking IPv4 TCP listener on all interfaces.
+    *
+    * On POSIX systems the listener sets SO_REUSEADDR, so a restarted server can bind while
+    * connections from its previous run linger in TIME_WAIT.
+    *
+    * @param port Local port to bind, or 0 for an ephemeral port.
+    *
+    * @return Bound listener socket.
+    *
+    * @throws std::system_error if creation, binding, or listening fails.
+    */
+   [[nodiscard]] static NativeSocket Listen(std::uint16_t port);
+   /**
+    * @brief Accept one nonblocking connection.
+    *
+    * @param listener Listening socket.
+    *
+    * @return Accepted socket, or INVALID when no connection is waiting.
+    *
+    * @throws std::system_error if accept fails for an unexpected reason.
+    */
+   [[nodiscard]] static NativeSocket Accept(NativeSocket listener);
+   /**
+    * @brief Close a native socket.
+    *
+    * @param socket Native socket to close.
+    */
+   static void Close(NativeSocket socket);
+
+   /**
+    * @brief Receive bytes into a caller-owned buffer.
+    *
+    * @param socket Native socket.
+    * @param data Writable buffer.
+    *
+    * @return Number of bytes received, zero on stream EOF, or a negative value on error.
+    */
+   [[nodiscard]] static int Receive(NativeSocket socket, std::span<char> data);
+   /**
+    * @brief Send bytes from a caller-owned buffer without raising SIGPIPE.
+    *
+    * @param socket Native socket.
+    * @param data Bytes to send.
+    *
+    * @return Number of bytes sent, or a negative value on error.
+    */
+   [[nodiscard]] static int Send(NativeSocket socket, std::span<char const> data);
+
+private:
+   class Runtime {
+   public:
+      /** @brief Initialize the native socket runtime. */
+      Runtime();
+      /** @brief Release the native socket runtime. */
+      ~Runtime();
+   };
+
+   Runtime runtime_;
+   Socket  wake_read_;
+   Socket  wake_write_;
+};
+
+}  // namespace transport

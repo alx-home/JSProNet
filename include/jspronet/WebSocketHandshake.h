@@ -1,0 +1,65 @@
+/*
+MIT License
+
+Copyright (c) 2026 Alexandre GARCIN
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#pragma once
+
+#include "HttpRequestParser.h"
+
+#include <array>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace transport {
+
+class WebSocketHandshake {
+public:
+   /**
+    * @brief Validate an HTTP request and create its WebSocket upgrade response.
+    *
+    * @param request Parsed HTTP request.
+    *
+    * @return HTTP 101 response bytes.
+    *
+    * @throws std::runtime_error if the handshake is invalid or hashing fails.
+    */
+   [[nodiscard]] static std::string Accept(HttpRequest const& request);
+
+private:
+   /** @brief Compare two ASCII strings ignoring case. */
+   [[nodiscard]] static bool EqualAscii(std::string_view left, std::string_view right);
+   /** @brief Strip HTTP optional whitespace from both ends of a value. */
+   [[nodiscard]] static std::string_view Trim(std::string_view value);
+   /** @brief Find an ASCII case-insensitive token in a comma-separated header. */
+   [[nodiscard]] static bool HasToken(std::string_view value, std::string_view token);
+   /** @brief Validate the base64 encoding of a 16-byte client key. */
+   [[nodiscard]] static bool ValidKey(std::string_view key);
+   /** @brief Compute the SHA-1 digest required by RFC 6455. */
+   [[nodiscard]] static std::array<std::uint8_t, 20> Digest(std::string_view input);
+   /** @brief Encode bytes in standard padded base64. */
+   [[nodiscard]] static std::string Base64(std::span<std::uint8_t const> bytes);
+};
+
+}  // namespace transport

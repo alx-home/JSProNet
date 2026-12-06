@@ -1,0 +1,892 @@
+<p align="center">
+    <a style="text-decoration: none; display: inline-block;" href="https://github.com/alx-home/JSProNet/actions/workflows/build.yml">
+        <img alt="Build" src="https://github.com/alx-home/JSProNet/actions/workflows/build.yml/badge.svg">
+    </a>
+    <a style="text-decoration: none; display: inline-block;" href="https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d">
+        <img alt="Quality Gate Status" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=alert_status&token=sqb_c5f4175af29ef610e24e7d897433e3a97b633a72">
+    </a>
+</p>
+<p align="center">
+    <a style="text-decoration: none; display: inline-block;" href="https://codecov.io/gh/alx-home/JSProNet">
+        <img alt="codecov" src="https://codecov.io/gh/alx-home/JSProNet/graph/badge.svg">
+    </a>
+    <a style="text-decoration: none; display: inline-block;" href="https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d">
+        <img alt="Coverage" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=coverage&token=sqb_c5f4175af29ef610e24e7d897433e3a97b633a72">
+    </a>
+    <a style="text-decoration: none; display: inline-block;" href="https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d">
+        <img alt="Duplicated Lines (%)" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=duplicated_lines_density&token=sqb_c5f4175af29ef610e24e7d897433e3a97b633a72">
+    </a>
+    <a style="text-decoration: none; display: inline-block;" href="https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d">
+        <img alt="Security Hotspots" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=security_hotspots&token=sqb_c5f4175af29ef610e24e7d897433e3a97b633a72">
+    </a>
+    <a style="text-decoration: none; display: inline-block;" href="https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d">
+        <img alt="Security Issues" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=software_quality_security_issues&token=sqb_c5f4175af29ef610e24e7d897433e3a97b633a72">
+    </a>
+    <a style="text-decoration: none; display: inline-block;" href="https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d">
+        <img alt="Reliability Rating" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=software_quality_reliability_rating&token=sqb_c5f4175af29ef610e24e7d897433e3a97b633a72">
+    </a>
+</p>
+
+<p align="center">
+	<img src=".github/logo.svg" alt="alx-home JSProNet logo" width="560">
+</p>
+
+<h1 align="center">alx-home JSProNet</h1>
+
+<p align="center">
+<strong>Cross‑platform HTTP and WebSocket server library for modern c++23 — powered by JSProCpp promises, coroutine‑native, and Boost‑free.</strong>
+</p>
+
+<p align="center">
+Wait on sockets with one shared poller, read requests with <code>co_await</code>, answer with <code>HttpResponse</code>, and upgrade to a <code>WebSocketStream</code> — built on llhttp and wslay instead of Boost.
+</p>
+
+---
+
+## Why this library exists
+
+Boost.Asio and Boost.Beast can do almost anything, but they are large, and combining their executors and strands with your own threads makes multithreaded code and clean shutdown hard to get right.  
+JavaScript servers, on the other hand, read like a story: await a request, write a response, await the next message.
+
+This library brings that experience to C++ on top of [JSProCpp](https://github.com/alx-home/JSProCpp) promises:
+
+- **Promise‑native I/O** (every accept wait, read, write and upgrade is a `WPromise` you can `co_await` or chain)
+- **One poller thread** (`SocketReadiness` waits on every socket with `poll` or `WSAPoll`; your `Pool` runs the continuations)
+- **Small dependencies** ([llhttp](https://github.com/nodejs/llhttp) for HTTP/1.1, [wslay](https://github.com/tatsuhiro-t/wslay) for WebSocket frames, the operating system for SHA‑1 — no Boost)
+- **Bounded by default** (header, body and message size limits, 2 MiB of WebSocket output backpressure)
+- **Deterministic shutdown** (`Stop()` rejects pending work, so every coroutine unwinds)
+- **Socket‑free building blocks** (the parser, handshake and framing work on plain bytes, so they are easy to test)
+
+If you can write a JSProCpp coroutine, you can write a JSProNet server.
+
+
+## At a glance
+
+| Capability | What you get |
+| --- | --- |
+| Promise-based sockets | `AsyncSocket::Read`, `Write`, `Stop`, with one read and one write in flight |
+| Shared readiness poller | `SocketReadiness::Wait(socket, Event::READ)` or `Event::WRITE`, `Cancel`, `Stop` |
+| Listening | `SocketPlatform::Listen`, `Accept`, `Valid`, `Close` |
+| HTTP/1.1 requests | `HttpRequestReader::Read` → `HttpRequest` (method, target, version, headers, upgrade flag, leftover bytes) |
+| HTTP responses | `HttpResponse{...}.Serialize()` with a byte-accurate `Content-Length` |
+| WebSocket server streams | `WebSocketStream::Accept`, `Read`, `WriteText`, `Stop`, `Stopped` |
+| Socket-free protocol pieces | `HttpRequestParser`, `WebSocketHandshake::Accept`, `WebSocketProtocol` |
+| Platforms | Windows (Winsock 2, `WSAPoll`, BCrypt) and Linux (`poll`, OpenSSL libcrypto), IPv4 |
+
+## Contents
+
+- [Thread safety](#thread-safety)
+- [Requirements](#requirements)
+- [Install instructions](#install-instructions)
+- [Quick start](#quick-start)
+- [Basic usage](#basic-usage)
+- [Quick Card](#quick-card)
+- [Socket readiness and the completion pool](#socket-readiness-and-the-completion-pool)
+- [Listening and accepting](#listening-and-accepting)
+- [`AsyncSocket`](#asyncsocket)
+- [Reading HTTP requests](#reading-http-requests)
+- [Writing HTTP responses](#writing-http-responses)
+- [WebSocket streams](#websocket-streams)
+- [Socket-free building blocks](#socket-free-building-blocks)
+- [Limits](#limits)
+- [Lifetime and shutdown](#lifetime-and-shutdown)
+- [Error reference](#error-reference)
+- [Scope and non-goals](#scope-and-non-goals)
+- [Testing and coverage](#testing-and-coverage)
+- [Build](#build)
+- [License](#license)
+
+
+## Thread safety
+
+Every asynchronous call returns a JSProCpp `WPromise`, and completions run on the `Pool` given to `SocketReadiness`.
+
+| Type | Thread safety |
+| --- | --- |
+| `SocketReadiness` | `Wait`, `Cancel` and `Stop` from any thread. Waits complete on a pool worker. |
+| `AsyncSocket` | `Read`, `Write` and `Stop` from any thread. One `Read` and one `Write` may be in flight at the same time; a second concurrent call of the same kind rejects with `std::logic_error`. |
+| `HttpRequestReader` | Keeps no state between calls. While it runs, it is the socket's reader. |
+| `WebSocketStream` | `WriteText`, `Stop` and `Stopped` from any thread. `Read` is not guarded: keep a single reader. |
+| `HttpRequestParser`, `WebSocketProtocol` | Not synchronized: one instance per connection, with calls serialized by its owner (`WebSocketStream` does this for you). |
+| `HttpResponse`, `WebSocketHandshake`, `SocketPlatform` static functions | Plain values and functions without shared state. |
+
+> ⚠️ Note: a coroutine resumes on whichever pool worker completes its wait, so it may continue on a different thread after every `co_await`. Avoid `thread_local` state in handlers.
+
+> ⚠️ Note: avoid blocking pool workers, for example with `WaitDone()` inside a handler. Each blocked worker is one thread fewer to run completions, and blocking all of them stalls the server.
+
+
+## Requirements
+
+- `C++23` compiler: GCC 14+ or Clang 20 on Linux, MSVC or clang-cl on Windows (the CI toolchains). GCC 13 and Clang 18 cannot build it. Clang-cl must also be compatible with the installed MSVC STL; CI uses LLVM 22.1.7.
+- `CMake 3.20+`.
+- Windows or Linux. Other POSIX systems are untested.
+- On Linux, OpenSSL's crypto library and headers (`libssl-dev` on Debian and Ubuntu) for the handshake's SHA-1. Windows uses the built-in BCrypt API.
+- `Git` access if CMake needs to fetch **JSProCpp**, **llhttp**, **wslay** or, for the tests, **Catch2**.
+
+## Install instructions
+
+Choose one of the following installation methods.
+
+#### Option 1: CMake (`FetchContent`)
+
+Add `JSProNet` directly to your CMake project:
+
+- If `alx-home::jsprocpp` is not available, `JSProNet` fetches JSProCpp at a pinned commit, which in turn fetches `build_tools` and `cpp_utils` when they are missing.
+- llhttp (`release/v9.3.0`) and wslay (`release-1.1.1`) are always fetched and built as static libraries.
+
+```cmake
+include(FetchContent)
+
+FetchContent_Declare(
+	jspronet
+	GIT_REPOSITORY https://github.com/alx-home/JSProNet.git
+	GIT_TAG master
+)
+
+FetchContent_MakeAvailable(jspronet)
+
+target_link_libraries(your_target PRIVATE alx-home::jspronet)
+```
+
+Pin `GIT_TAG` to a commit hash or a tag for reproducible builds.
+
+#### Option 2: Git submodule
+
+```powershell
+git submodule add https://github.com/alx-home/JSProNet.git submodules/JSProNet
+```
+
+```cmake
+add_subdirectory(submodules/JSProNet)
+
+target_link_libraries(your_target PRIVATE alx-home::jspronet)
+```
+
+> ⚠️ Note: `JSProNet` declares its target with `win32_library` from alx-home [build_tools](https://github.com/alx-home/build_tools). When `JSProNet` fetches JSProCpp, that helper comes with it. If your project provides `alx-home::jsprocpp` without build_tools (for example through `find_package`), make `win32_library` available before adding `JSProNet`.
+
+### Usage examples
+
+- [Basic usage](#basic-usage) below is a complete HTTP and WebSocket echo server.
+- The [loopback integration test](tests/TransportIntegrationTest.cpp) drives an HTTP upgrade and WebSocket frames over real TCP sockets.
+
+### Useful cache variables
+
+- `JSPRONET_BUILD_TESTS` builds the Catch2 tests. It exists only when `JSProNet` is the top-level project, where it defaults to `BUILD_TESTING` (`ON` unless you turn it off). As a subproject, the tests are not built unless you set it to `ON`.
+- `JSPROCPP_FETCH_BUILD_TOOLS`, `JSPROCPP_BUILD_TOOLS_GIT_REPOSITORY`, `JSPROCPP_BUILD_TOOLS_GIT_TAG`, `JSPROCPP_FETCH_CPP_UTILS`, `JSPROCPP_CPP_UTILS_GIT_REPOSITORY` and `JSPROCPP_CPP_UTILS_GIT_TAG` apply when `JSProNet` fetches JSProCpp (see the [JSProCpp README](https://github.com/alx-home/JSProCpp#useful-cache-variables)).
+- CMake's `FETCHCONTENT_SOURCE_DIR_<NAME>` variables point a dependency at a local checkout for offline or mirrored builds: `JSPROCPP`, `LLHTTP`, `WSLAY` and `CATCH2`, plus JSProCpp's `ALX_HOME_BUILD_TOOLS` and `ALX_HOME_CPP_UTILS`. A local llhttp checkout needs the release layout (a `release/*` branch, which contains the generated C sources).
+
+## Quick start
+
+Build and test from this folder. On Windows, run the commands from a Visual Studio Developer PowerShell so that Ninja finds the compiler. On Linux, if the default compiler is older than the ones in [Requirements](#requirements), add `-DCMAKE_CXX_COMPILER=g++-14` (or `clang++-20`) to the first command.
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+Minimal request handler:
+
+```cpp
+#include <jspronet/HttpRequestReader.h>
+#include <jspronet/HttpResponse.h>
+
+#include <memory>
+
+// Answer one HTTP request on an accepted connection.
+Promise<void> Hello(std::shared_ptr<transport::AsyncSocket> socket) {
+	auto const request = co_await transport::HttpRequestReader::Read(socket);
+
+	transport::HttpResponse const response{.body = "Hello, " + request.target_ + "\n"};
+	co_await socket->Write(response.Serialize());
+}
+```
+
+A request for `/world` gets `HTTP/1.1 200 OK` with `Content-Length: 14` and the body `Hello, /world`.
+
+## Basic usage
+
+A complete server: plain HTTP requests get a text response, WebSocket upgrades become an echo session, and pressing Enter shuts everything down cleanly.
+
+```cpp
+#include <jspronet/AsyncSocket.h>
+#include <jspronet/HttpRequestReader.h>
+#include <jspronet/HttpResponse.h>
+#include <jspronet/SocketPlatform.h>
+#include <jspronet/SocketReadiness.h>
+#include <jspronet/WebSocketStream.h>
+
+#include <chrono>
+#include <exception>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <utility>
+#include <vector>
+
+// One connection: a plain request gets a response, an upgrade becomes a WebSocket echo.
+Promise<void> Serve(std::shared_ptr<transport::AsyncSocket> socket) {
+	auto request = co_await transport::HttpRequestReader::Read(socket);
+
+	if (!request.upgrade_) {
+		transport::HttpResponse const response{
+			.status  = "200 OK",
+			.headers = {{"Content-Type", "text/plain"}, {"Connection", "close"}},
+			.body    = "Hello from JSProNet\n",
+		};
+		co_await socket->Write(response.Serialize());
+		co_return;
+	}
+
+	auto stream = co_await transport::WebSocketStream::Accept(socket, std::move(request));
+	while (auto message = co_await stream->Read()) {
+		co_await stream->WriteText("echo: " + *message);
+	}
+}
+
+// Tracks open sockets so that shutdown can stop them and wait for their sessions.
+class Sessions {
+public:
+	void Start(std::shared_ptr<transport::AsyncSocket> socket) {
+		{
+			std::scoped_lock lock{mutex_};
+			std::erase_if(sockets_, [](auto const& weak) { return weak.expired(); });
+			sockets_.push_back(socket);
+		}
+
+		WPromise<void>{[socket] { return Serve(socket); }}
+			.Catch([](std::exception_ptr const& error) {
+				try {
+					std::rethrow_exception(error);
+				} catch (std::exception const& e) {
+					std::cerr << "session ended: " << e.what() << std::endl;
+				}
+			})
+			.Detach();
+	}
+
+	void StopAll() {
+		std::scoped_lock lock{mutex_};
+		for (auto const& weak : sockets_) {
+			if (auto socket = weak.lock()) {
+				socket->Stop();
+			}
+		}
+	}
+
+	void WaitAll() {
+		for (;;) {
+			{
+				std::scoped_lock lock{mutex_};
+				std::erase_if(sockets_, [](auto const& weak) { return weak.expired(); });
+				if (sockets_.empty()) {
+					return;
+				}
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+	}
+
+private:
+	std::mutex                                         mutex_;
+	std::vector<std::weak_ptr<transport::AsyncSocket>> sockets_;
+};
+
+// Waits on the poller for pending connections, then starts one session per accepted socket.
+Promise<void> AcceptLoop(
+	transport::SocketReadiness& readiness,
+	transport::NativeSocket     listener,
+	Sessions&                   sessions
+) {
+	for (;;) {
+		co_await readiness.Wait(listener, transport::SocketReadiness::Event::READ);
+
+		for (;;) {
+			transport::SocketPlatform::Socket native{transport::SocketPlatform::Accept(listener)};
+			if (!transport::SocketPlatform::Valid(native.Get())) {
+				break;  // nothing left to accept: wait again
+			}
+
+			auto socket = transport::AsyncSocket::Adopt(readiness, native.Get());
+			(void)native.Release();  // AsyncSocket owns it after Adopt succeeds
+			sessions.Start(std::move(socket));
+		}
+	}
+}
+
+// Shut down while the listener, sessions, readiness service and pool still exist.
+struct ServerShutdown {
+	transport::SocketReadiness& readiness;
+	Sessions&                   sessions;
+	WPromise<void>&             accept;
+
+	~ServerShutdown() {
+		readiness.Stop();
+		while (!accept.Done()) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		sessions.StopAll();
+		sessions.WaitAll();
+	}
+};
+
+int main() {
+	Pool<true, 4>              pool{"jspronet"};  // runs every promise continuation
+	transport::SocketReadiness readiness{pool};   // poller thread; also starts Winsock on Windows
+	Sessions                   sessions{};
+
+	transport::SocketPlatform::Socket listener{transport::SocketPlatform::Listen(8080)};
+	WPromise<void> accept{[&] { return AcceptLoop(readiness, listener.Get(), sessions); }};
+	ServerShutdown shutdown{readiness, sessions, accept};
+
+	std::cout << "Serving http:// and ws:// on port 8080, press Enter to stop" << std::endl;
+	std::cin.get();
+
+}  // shutdown runs first, then the listener closes; readiness and pool outlive the sockets
+```
+
+Try it with curl:
+
+```text
+$ curl -i http://127.0.0.1:8080/
+HTTP/1.1 200 OK
+Content-Type: text/plain
+Connection: close
+Content-Length: 20
+
+Hello from JSProNet
+```
+
+and with a WebSocket client, for example in a browser console or Node.js 22+ (both provide `WebSocket` globally):
+
+```js
+const ws = new WebSocket("ws://127.0.0.1:8080/");
+ws.onopen = () => ws.send("hi");
+ws.onmessage = (event) => {
+	console.log(event.data); // echo: hi
+	ws.close();
+};
+```
+
+Notes:
+
+- The pool runs every continuation. `SocketReadiness` owns the poller thread and, on Windows, starts Winsock, so create it before calling `Listen`.
+- `Serve` and `AcceptLoop` are JSProCpp coroutines. Start one by wrapping the call, as in `WPromise<void>{[socket] { return Serve(socket); }}` or `MakePromise(Serve, socket)`, which you can also `co_await` from another coroutine. Never `co_await` the `Promise<void>` returned by a direct call such as `Serve(socket)`: JSProCpp does not support it, and Debug builds stop on the assertion `self.resolver_`. Specify the `WPromise` result type explicitly for Clang.
+- `SocketPlatform::Socket` owns the listener and accepted handles. `Adopt` takes ownership only on success, after which `Release()` transfers the accepted handle to it.
+- `ServerShutdown` runs automatically on scope exit, including exception unwinding. It stops the poller and waits for the accept loop before stopping and waiting for sessions, so no session can be added after shutdown starts draining them. See [Lifetime and shutdown](#lifetime-and-shutdown).
+
+## Quick Card
+
+```cpp
+#include <jspronet/AsyncSocket.h>
+#include <jspronet/HttpRequestParser.h>
+#include <jspronet/HttpRequestReader.h>
+#include <jspronet/HttpResponse.h>
+#include <jspronet/SocketPlatform.h>
+#include <jspronet/SocketReadiness.h>
+#include <jspronet/WebSocketHandshake.h>
+#include <jspronet/WebSocketProtocol.h>
+#include <jspronet/WebSocketStream.h>
+
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+
+using namespace transport;
+
+// -----------------------------------------------------------------------------
+// Setup, in this order (Basic usage shows a complete program)
+// - Pool<true, 4> pool{"net"};                     runs every promise continuation
+// - SocketReadiness readiness{pool};               one poller thread; starts Winsock on Windows
+// - SocketPlatform::Socket listener{SocketPlatform::Listen(8080)};  RAII listener
+// -----------------------------------------------------------------------------
+
+Promise<void> QuickCard(SocketReadiness& readiness, NativeSocket listener) {
+	// -------------------------------------------------------------------------
+	// Accept: wait until the listener is readable, then accept
+	// - Accept returns SocketPlatform::INVALID when no connection is waiting
+	// - Adopt sets the socket nonblocking and owns it only if it succeeds
+	// -------------------------------------------------------------------------
+	co_await readiness.Wait(listener, SocketReadiness::Event::READ);
+	SocketPlatform::Socket native{SocketPlatform::Accept(listener)};
+	if (!SocketPlatform::Valid(native.Get())) {
+		co_return;
+	}
+
+	auto socket = AsyncSocket::Adopt(readiness, native.Get());
+	(void)native.Release();
+
+	// -------------------------------------------------------------------------
+	// Raw bytes: one Read and one Write may be in flight at a time
+	// - co_await socket->Read()          up to 16 KiB, or "" at EOF
+	// - co_await socket->Write("bytes")  resolves once every byte is sent
+	// -------------------------------------------------------------------------
+
+	// -------------------------------------------------------------------------
+	// HTTP: read one request, answer with a serialized response
+	// - request.upgrade_ is true for Upgrade and CONNECT requests
+	// - request.remaining_ keeps the bytes received after the request
+	// -------------------------------------------------------------------------
+	auto request = co_await HttpRequestReader::Read(socket);
+	if (!request.upgrade_) {
+		HttpResponse const response{.status = "404 Not Found", .body = "no route for " + request.target_};
+		co_await socket->Write(response.Serialize());
+		co_return;
+	}
+
+	// -------------------------------------------------------------------------
+	// WebSocket: validate the upgrade, then exchange whole messages
+	// - Read resolves with std::nullopt once the peer closes
+	// - WriteText resolves after the frame is written to the socket
+	// -------------------------------------------------------------------------
+	auto stream = co_await WebSocketStream::Accept(socket, std::move(request));
+	co_await stream->WriteText("welcome");
+	while (auto message = co_await stream->Read()) {
+		co_await stream->WriteText(*message);
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Shutdown: use a scope-bound guard as in Basic usage
+// Every Stop() is idempotent and rejects the pending promises:
+// - readiness.Stop()  pending waits reject, later waits reject immediately
+// - stream.Stop()     queued writes and a pending Read reject; no close frame
+// - socket.Stop()     pending and later Read and Write calls reject
+// - the listener's Socket owner closes it when it goes out of scope
+// -----------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
+// Socket-free pieces: bytes in, bytes out
+// - HttpRequestParser   incremental HTTP/1.1 request parser (llhttp)
+// - WebSocketHandshake  validates an upgrade and builds the 101 response
+// - WebSocketProtocol   decodes client frames and encodes server frames (wslay)
+// -----------------------------------------------------------------------------
+std::string Offline(std::string_view received) {
+	HttpRequestParser parser;
+	auto const used = parser.Feed(received);  // bytes that belong to the request
+	auto reply = WebSocketHandshake::Accept(parser.Request());
+
+	WebSocketProtocol protocol;
+	for (auto const& message : protocol.Feed(received.substr(used))) {
+		protocol.QueueText("echo: " + message);
+	}
+	return reply + protocol.TakeOutput();  // the 101 response, then the echo frames
+}
+```
+
+## Socket readiness and the completion pool
+
+`SocketReadiness` runs one poller thread for every socket (`poll` on Linux, `WSAPoll` on Windows) and completes waits on the `Pool<true, N>` passed to its constructor.
+
+```cpp
+#include <jspronet/SocketReadiness.h>
+
+#include <exception>
+#include <iostream>
+
+// Readiness waits are ordinary JSProCpp promises: chain them, or co_await them in a coroutine.
+WPromise<void> LogWhenReadable(transport::SocketReadiness& readiness, transport::NativeSocket socket) {
+	return readiness.Wait(socket, transport::SocketReadiness::Event::READ)
+		.Then([] { std::cout << "readable" << std::endl; })
+		.Catch([](std::exception_ptr const&) { std::cout << "cancelled" << std::endl; });
+}
+```
+
+- `Wait(socket, Event::READ)` or `Event::WRITE` resolves when the socket is ready, and also on an error or hang-up so that the next read or write reports it. A handle that the poller finds closed or invalid rejects with `Invalid polled socket`.
+- Readiness is a hint: the next read or write can still report that it would block. `AsyncSocket` then waits again.
+- `Cancel(socket)` rejects the socket's pending waits with `Socket readiness wait cancelled` and returns once the poller no longer watches the socket, so it can then be closed. `AsyncSocket::Stop` calls it for you.
+- `Stop()` rejects pending waits with `Socket readiness wait cancelled` and joins the poller thread; later waits reject at once with `Socket readiness poller is stopped`. It is idempotent, and the destructor calls it.
+- Keep the pool running until the readiness service is stopped. If the pool stops first, the service logs `Socket readiness completion failed: ...` and rejects waits with the pool's error instead.
+
+## Listening and accepting
+
+- `SocketPlatform::Listen(port)` creates a nonblocking IPv4 TCP listener on all interfaces with a `SOMAXCONN` backlog. On POSIX it sets `SO_REUSEADDR`, so a restarted server can bind while connections from its previous run linger in `TIME_WAIT`. Windows does not need that, and its `SO_REUSEADDR` would let other sockets take the port.
+- `Accept(listener)` returns the next connection, or `SocketPlatform::INVALID` when none is waiting. It retries interrupted calls and skips connections that were aborted or reset before being accepted. After each `Event::READ` wait, accept until it returns `INVALID`.
+- Wrap native handles in `SocketPlatform::Socket`: its destructor closes the handle, `Get()` borrows it, and `Release()` transfers ownership. It is movable but not copyable.
+- Port `0` binds an ephemeral port. `JSProNet` does not report the port, so ask the operating system:
+
+```cpp
+#include <jspronet/SocketPlatform.h>
+
+#include <cstdint>
+#include <stdexcept>
+
+#ifndef _WIN32
+#	include <arpa/inet.h>
+#	include <sys/socket.h>
+#endif
+
+// Returns the port the operating system picked for SocketPlatform::Listen(0).
+std::uint16_t BoundPort(transport::NativeSocket listener) {
+	sockaddr_in address{};
+#ifdef _WIN32
+	int length = sizeof(address);
+#else
+	socklen_t length = sizeof(address);
+#endif
+	if (getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
+		throw std::runtime_error("getsockname failed");
+	}
+	return ntohs(address.sin_port);
+}
+```
+
+## `AsyncSocket`
+
+`AsyncSocket::Adopt(readiness, native)` sets an accepted socket nonblocking and returns a `std::shared_ptr<AsyncSocket>` that owns it. It throws `std::invalid_argument` for an invalid handle and `std::system_error` if the socket cannot be made nonblocking; ownership moves only on success.
+
+- `Read()` resolves with the bytes available, up to 16 KiB per call, or with an empty string at EOF.
+- `Write(bytes)` resolves once every byte is sent. On Linux, sends use `MSG_NOSIGNAL`, so a closed peer is an error rather than a `SIGPIPE`.
+- One `Read` and one `Write` may be in flight at the same time. A second concurrent call of the same kind rejects with `A socket operation is already in progress`.
+- `Stop()` cancels pending waits and makes later calls reject with `Socket is stopped`. The handle is closed when the last `std::shared_ptr` is released.
+
+```cpp
+#include <jspronet/AsyncSocket.h>
+
+#include <memory>
+#include <string>
+#include <utility>
+
+// Echo raw bytes until the peer closes its side of the connection.
+Promise<void> EchoBytes(std::shared_ptr<transport::AsyncSocket> socket) {
+	for (;;) {
+		auto bytes = co_await socket->Read();
+		if (bytes.empty()) {
+			co_return;  // EOF
+		}
+		co_await socket->Write(std::move(bytes));
+	}
+}
+```
+
+## Reading HTTP requests
+
+`HttpRequestReader::Read(socket)` reads until one request is complete and resolves with an `HttpRequest`:
+
+| Field | Contents |
+| --- | --- |
+| `method_` | Method, for example `"GET"` |
+| `target_` | Request target exactly as sent, for example `"/search?q=a%20b"` (no decoding) |
+| `major_`, `minor_` | HTTP version: `1` and `1`, or `1` and `0` |
+| `upgrade_` | `true` for a request with `Upgrade` and `Connection: Upgrade`, and for `CONNECT`. It does not prove a WebSocket request: `WebSocketStream::Accept` validates the handshake |
+| `headers_` | `std::vector<std::pair<std::string, std::string>>` in arrival order, names in their original case, duplicates kept. Leading whitespace is removed from values; trailing whitespace is kept |
+| `remaining_` | Bytes received after the request: pipelined requests or the first WebSocket frames |
+
+- `Read` rejects with `EOF before HTTP request was complete` when the peer closes early, and with the parser's error for a malformed or oversized request (see [Error reference](#error-reference)).
+- Request bodies are size-checked and discarded.
+- Each `Read` parses from the socket again and never sees an earlier request's `remaining_`. On keep-alive connections, either close when `remaining_` is not empty or parse it with `HttpRequestParser` first.
+
+```cpp
+#include <jspronet/HttpRequestReader.h>
+#include <jspronet/HttpResponse.h>
+
+#include <algorithm>
+#include <cctype>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+
+// Header names are case-insensitive, but HttpRequest keeps them as received.
+std::optional<std::string_view> Header(transport::HttpRequest const& request, std::string_view name) {
+	auto const same = [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); };
+	for (auto const& [key, value] : request.headers_) {
+		if (std::ranges::equal(key, name, same)) {
+			return value;
+		}
+	}
+	return std::nullopt;
+}
+
+// A tiny router: GET /whoami answers with the caller's User-Agent.
+transport::HttpResponse Route(transport::HttpRequest const& request) {
+	if (request.method_ == "GET" && request.target_ == "/whoami") {
+		return {.body = std::string{Header(request, "user-agent").value_or("unknown")}};
+	}
+	return {.status = "404 Not Found", .body = "no route for " + request.target_};
+}
+
+Promise<void> ServeRoutes(std::shared_ptr<transport::AsyncSocket> socket) {
+	auto const request = co_await transport::HttpRequestReader::Read(socket);
+	co_await socket->Write(Route(request).Serialize());
+}
+```
+
+## Writing HTTP responses
+
+`HttpResponse` is an aggregate of `status` (default `"200 OK"`), `headers`, `body` and `include_content_length` (default `true`).
+
+```cpp
+#include <jspronet/HttpResponse.h>
+
+#include <string>
+
+std::string CreatedResponse() {
+	transport::HttpResponse const created{
+		.status  = "201 Created",
+		.headers = {{"Content-Type", "application/json"}, {"Location", "/items/42"}},
+		.body    = R"({"id":42})",
+	};
+	return created.Serialize();
+}
+
+// A response without a body and without Content-Length.
+std::string NoContent() {
+	return transport::HttpResponse{.status = "204 No Content", .include_content_length = false}.Serialize();
+}
+```
+
+`CreatedResponse()` returns these bytes, each line ending with `\r\n`:
+
+```text
+HTTP/1.1 201 Created
+Content-Type: application/json
+Location: /items/42
+Content-Length: 9
+
+{"id":42}
+```
+
+and `NoContent()` returns `HTTP/1.1 204 No Content\r\n\r\n`.
+
+- Headers are written in order, followed by `Content-Length` with the body size in bytes (`"héllo"` counts 6), a blank line and the body.
+- Nothing else is added: no `Date`, `Server` or `Connection` header.
+- If you add your own `Content-Length`, set `include_content_length = false`; otherwise the header is sent twice.
+- `Serialize()` throws `std::invalid_argument`: `Invalid HTTP status line` for a CR or LF in `status`, and `Invalid HTTP response header` for an empty name, a `:` in a name, or a CR or LF in a name or value.
+
+## WebSocket streams
+
+`WebSocketStream::Accept(socket, std::move(request))` validates the upgrade, writes the `101 Switching Protocols` response and resolves with a `std::shared_ptr<WebSocketStream>`. Frames that arrived with the upgrade (`request.remaining_`) are kept for the first `Read`. An invalid handshake rejects before anything is written, so you can still answer with an HTTP error.
+
+- `Read()` resolves with the next complete message (text or binary, fragments reassembled, empty messages included), or with `std::nullopt` once the peer closes. Pings are answered, and a close frame is echoed, before `Read` resolves. Keep a single reader.
+- `WriteText(text)` sends one text frame and resolves once it is written. Calls from one thread are sent in call order; concurrent calls from several threads each send a whole frame, in no particular order.
+- Queued and in-flight output is limited to 2 MiB. A `WriteText` beyond that rejects with `WebSocket output queue limit exceeded` and the stream stays open, so you can drop messages for a slow client or `Stop()` it.
+- Once the peer has closed, `WriteText` throws `std::runtime_error` (`WebSocket queue failed: -302`) instead of returning a promise. Inside a coroutine, `co_await` sees an ordinary exception; elsewhere, wrap the call in `try` as `Broadcast` does below.
+- `Stop()` rejects queued writes with `WebSocket is stopped`, cancels a pending `Read` and stops the socket. Later writes reject with `WebSocket is stopped`, and later reads with `Socket is stopped`. No close frame is sent; the connection closes when the last owner releases the socket. A failed write stops the stream the same way.
+- Client protocol errors close the connection with the matching code (1002 for an unmasked frame, 1007 for invalid UTF-8 text, 1009 for a message over 16 MiB), and `Read` resolves with `std::nullopt`.
+- `WriteText` does not validate UTF-8: pass valid UTF-8, because clients reject invalid text frames.
+- The handshake ignores `Origin`, `Sec-WebSocket-Protocol` and `Sec-WebSocket-Extensions`. To refuse cross-site browser connections, check `Origin` before calling `Accept`.
+
+```cpp
+#include <jspronet/HttpRequestReader.h>
+#include <jspronet/WebSocketStream.h>
+
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+// Relays every message to every connected member.
+class Chat {
+public:
+	void Join(std::shared_ptr<transport::WebSocketStream> const& stream) {
+		std::scoped_lock lock{mutex_};
+		members_.push_back(stream);
+	}
+
+	void Broadcast(std::string const& text) {
+		std::vector<std::shared_ptr<transport::WebSocketStream>> members;
+		{
+			std::scoped_lock lock{mutex_};
+			std::erase_if(members_, [](auto const& weak) { return weak.expired(); });
+			for (auto const& weak : members_) {
+				if (auto member = weak.lock()) {
+					members.push_back(std::move(member));
+				}
+			}
+		}
+
+		for (auto const& member : members) {
+			try {
+				member->WriteText(text)
+					.Catch([member](std::exception_ptr const&) { member->Stop(); })  // too slow: drop it
+					.Detach();
+			} catch (std::exception const&) {
+				member->Stop();  // the client already closed
+			}
+		}
+	}
+
+private:
+	std::mutex                                             mutex_;
+	std::vector<std::weak_ptr<transport::WebSocketStream>> members_;
+};
+
+// Every connection joins the same chat, which must outlive the sessions.
+Promise<void> ServeChat(Chat& chat, std::shared_ptr<transport::AsyncSocket> socket) {
+	auto request = co_await transport::HttpRequestReader::Read(socket);
+	auto stream  = co_await transport::WebSocketStream::Accept(socket, std::move(request));
+	chat.Join(stream);
+	while (auto message = co_await stream->Read()) {
+		chat.Broadcast(*message);
+	}
+}
+```
+
+## Socket-free building blocks
+
+`HttpRequestParser`, `WebSocketHandshake` and `WebSocketProtocol` turn bytes into values and values into bytes. The socket classes are built from them, and you can use them directly with another transport or in unit tests:
+
+```cpp
+#include <jspronet/HttpRequestParser.h>
+#include <jspronet/WebSocketHandshake.h>
+#include <jspronet/WebSocketProtocol.h>
+
+#include <iostream>
+#include <string_view>
+
+int main() {
+	using namespace std::string_view_literals;
+
+	// An upgrade request immediately followed by a masked text frame carrying "Hello".
+	auto const received =
+		"GET /chat HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+		"\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58"sv;
+
+	transport::HttpRequestParser parser;
+	auto const consumed = parser.Feed(received);
+	auto const& request = parser.Request();
+	std::cout << "parsed " << consumed << " of " << received.size() << " bytes: ";
+	std::cout << request.method_ << ' ' << request.target_ << (request.upgrade_ ? " (upgrade)" : "") << '\n';
+
+	std::cout << transport::WebSocketHandshake::Accept(request);
+
+	transport::WebSocketProtocol protocol;
+	for (auto const& message : protocol.Feed(received.substr(consumed))) {
+		std::cout << "received: " << message << '\n';
+		protocol.QueueText(message + " back");
+	}
+	std::cout << "reply frame: " << protocol.TakeOutput().size() << " bytes\n";
+}
+```
+
+Output:
+
+```text
+parsed 152 of 163 bytes: GET /chat (upgrade)
+HTTP/1.1 101 Switching Protocols
+Upgrade: websocket
+Connection: Upgrade
+Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+
+received: Hello
+reply frame: 12 bytes
+```
+
+- `HttpRequestParser::Feed` returns how many bytes belong to the request; the rest is for the next request or protocol. Feed bytes as they arrive until `Complete()` is true. `Request()` throws `std::logic_error` before that, and so does feeding a complete parser.
+- Pass a `std::string` or a `std::string_view`: a string literal converts to a span that includes its terminating NUL byte.
+- `WebSocketHandshake::Accept(request)` returns the `101` response or throws `std::runtime_error`. It needs an HTTP/1.1 `GET` with one non-empty `Host`, `Upgrade: websocket`, `Connection: Upgrade`, `Sec-WebSocket-Version: 13` and a valid `Sec-WebSocket-Key`. Header names and tokens are case-insensitive.
+- `WebSocketProtocol::Feed` returns complete messages, `QueueText` frames a text message, and `TakeOutput` returns the bytes to send, including automatic pongs and close replies. `WantsInput()` becomes `false` after a close.
+
+## Limits
+
+| Limit | Value | When exceeded |
+| --- | --- | --- |
+| Request line and headers | 8 KiB (8192 bytes) | `HTTP request headers exceed the size limit` |
+| Request body (discarded) | 1 MiB (1048576 bytes) | `HTTP request body exceeds the size limit` |
+| Chunked trailers | 8 KiB | `HTTP request trailers exceed the size limit` |
+| `AsyncSocket::Read` | 16 KiB per call | The rest comes with the next `Read` |
+| Incoming WebSocket message | 16 MiB | Close code 1009, then `Read` resolves with `std::nullopt` |
+| Outgoing WebSocket queue | 2 MiB queued and in flight | `WriteText` rejects with `WebSocket output queue limit exceeded` |
+
+These limits are compile-time constants.
+
+## Lifetime and shutdown
+
+The pool outlives the readiness service, which outlives every socket, stream and pending operation:
+
+1. Create the `Pool`, then `SocketReadiness`, then listeners and sockets.
+2. To shut down, call `readiness.Stop()` first. Pending waits reject and later waits fail at once, so the accept loop and the sessions unwind.
+3. Wait until the accept loop is `Done()`, so it cannot add any more sessions.
+4. `Stop()` the sockets or streams that are still open, wait until every session has released its socket, then let the listener's `SocketPlatform::Socket` owner close it.
+5. Let the objects go out of scope in reverse order.
+
+[Basic usage](#basic-usage) puts these steps in a scope-bound shutdown guard. Two more rules:
+
+- Destroying an unfinished `WPromise` that was not detached waits for it to finish. Keep such handles until `Done()`, as `main` does with `accept`, or `Detach()` them.
+- `AsyncSocket` and `WebSocketStream` keep themselves alive while operations are pending, but they do not keep `SocketReadiness` alive.
+
+## Error reference
+
+Errors arrive as promise rejections, except where the table says *throws*.
+
+| Message | Type | Raised when |
+| --- | --- | --- |
+| `Socket readiness wait cancelled` | `std::runtime_error` | A pending wait is cancelled by `Cancel`, `Stop`, or by stopping its socket or stream |
+| `Socket readiness poller is stopped` | `std::runtime_error` | `Wait` after `SocketReadiness::Stop` |
+| `Invalid socket` | `std::invalid_argument` | `Wait` with an invalid handle; `AsyncSocket::Adopt` *throws* it |
+| `Invalid socket readiness event` | `std::invalid_argument` | `Wait` with a value other than `Event::READ` or `Event::WRITE` |
+| `Invalid polled socket` | `std::runtime_error` | The poller found the handle closed or invalid |
+| `socket readiness poll: ...`, `socket readiness wake receive: ...` | `std::system_error` | `poll` or `WSAPoll` failed, or the poller could not drain its internal wake socket; every pending wait rejects and the poller stops |
+| `Socket is stopped` | `std::runtime_error` | `AsyncSocket::Read` or `Write` after `Stop` |
+| `A socket operation is already in progress` | `std::logic_error` | A second concurrent `Read`, or `Write`, on one socket |
+| `socket receive: ...`, `socket send: ...` | `std::system_error` | The operating system reported a socket error |
+| `Socket send made no progress` | `std::runtime_error` | A send returned 0 |
+| `EOF before HTTP request was complete` | `std::runtime_error` | `HttpRequestReader::Read` reached EOF |
+| `Invalid HTTP request: HPE_...` | `std::runtime_error` | Malformed request, with llhttp's error name (for example `HPE_INVALID_METHOD`) |
+| `HTTP request headers exceed the size limit` | `std::runtime_error` | See [Limits](#limits); the same for `body` and `trailers` |
+| `HTTP request is incomplete` | `std::logic_error` | `HttpRequestParser::Request` *throws* it before completion |
+| `HTTP request is already complete` | `std::logic_error` | `HttpRequestParser::Feed` *throws* it after completion |
+| `WebSocket upgrade requires HTTP/1.1 GET` | `std::runtime_error` | Handshake with another method or version |
+| `Incomplete WebSocket upgrade` | `std::runtime_error` | Handshake without `Host`, `Upgrade: websocket`, `Connection: Upgrade`, version or key |
+| `Invalid WebSocket Host header` | `std::runtime_error` | Empty or repeated `Host` |
+| `Invalid WebSocket version` | `std::runtime_error` | Version other than 13, or repeated |
+| `Invalid WebSocket key` | `std::runtime_error` | Key that is not the base64 of 16 bytes, or repeated |
+| `WebSocket output queue limit exceeded` | `std::runtime_error` | `WriteText` beyond 2 MiB of pending output |
+| `WebSocket is stopped` | `std::runtime_error` | `WriteText` after `Stop`, or a queued write when the stream stops |
+| `WebSocket queue failed: -302` | `std::runtime_error` | `WriteText` *throws* it after the close handshake |
+| `WebSocket is not accepting input` | `std::logic_error` | `WebSocketProtocol::Feed` *throws* it after a close |
+| `Invalid HTTP status line`, `Invalid HTTP response header` | `std::invalid_argument` | `HttpResponse::Serialize` *throws* them |
+| `TCP listener socket`, `TCP listener reuse address`, `TCP listener bind`, `TCP listener listen`, `TCP accept` | `std::system_error` | `SocketPlatform::Listen` and `Accept` *throw* them, followed by the system message |
+| `ioctlsocket: ...`, `fcntl: ...` | `std::system_error` | A socket cannot be made non-blocking: `Listen`, `AsyncSocket::Adopt` (for example with a closed handle) and the `SocketReadiness` constructor *throw* them |
+| `WSAStartup: ...`, `wake socket: ...`, `wake bind: ...`, `wake address: ...`, `wake connect: ...` | `std::system_error` | The `SocketReadiness` constructor *throws* them when Winsock or the poller's internal wake sockets cannot start |
+
+The remaining messages report internal failures: `HTTP parser made no progress` (llhttp), `Unable to initialize WebSocket framing: ...`, `WebSocket receive failed: ...`, `WebSocket send failed: ...` and `WebSocket output is too large` (wslay), `Unable to open SHA-1 provider: ...` and `SHA-1 failed` (SHA-1), and `socket readiness wake receive: ...` (the poller's wake socket).
+
+`SocketReadiness` also writes three messages to `std::cerr`: `Socket readiness wake failed: ...` when waking the poller fails (nothing is rejected), `Socket readiness completion failed: ...` when the completion dispatcher throws `QueueStopped` (the wait is rejected with that exception), and the message of the poller failure that stopped it (the `socket readiness poll` and `socket readiness wake receive` row above).
+
+## Scope and non-goals
+
+`JSProNet` is a transport, not a web framework:
+
+- Server side only: no HTTP or WebSocket client.
+- HTTP/1.x without TLS and without HTTP/2. Put a reverse proxy in front for `https://` and `wss://`.
+- No routing, URL decoding, query parsing, cookies or compression: `target_` and `headers_` are raw.
+- Request bodies are size-checked and discarded; there is no API to read them.
+- No keep-alive management: the application decides when to close a connection and whether to read another request.
+- WebSocket output is text only: no binary messages, no application pings, no extensions such as permessage-deflate, no subprotocol negotiation, and no close frame on `Stop()`.
+- IPv4 only, always bound to all interfaces.
+
+## Testing and coverage
+
+The tests use Catch2 v3 through CTest, in six executables: `socket_readiness_test`, `http_request_parser_test`, `http_request_reader_test`, `http_response_test`, `websocket_protocol_test` and `transport_integration_test`. The socket tests use real loopback TCP connections. Run them as shown in [Quick start](#quick-start).
+
+Coverage runs in GitHub Actions on Ubuntu, with GCC 14, `--coverage` and gcovr:
+
+- `build.yml` runs on pushes to `master`, on tags and on demand. It builds and tests with coverage, uploads the report to [Codecov](https://codecov.io/gh/alx-home/JSProNet) and [SonarQube](https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d), and builds Release libraries with GCC 14, Clang 20, clang-cl and MSVC.
+- `pr-tests.yml` runs on pull requests to `master` and on demand: the same tests and Release builds, and a check that fails below 75 % line or 33 % branch coverage. For pull requests from this repository (not from forks), it also uploads to Codecov and publishes an HTML coverage report to GitHub Pages, linked in a pull request comment.
+
+The Linux jobs also run locally with [act](https://github.com/nektos/act) and Docker. For example, the pull request tests and the coverage check:
+
+```powershell
+act workflow_dispatch -W .github/workflows/pr-tests.yml -j enforce-coverage -P ubuntu-24.04=catthehacker/ubuntu:act-24.04 -P ubuntu-latest=catthehacker/ubuntu:act-24.04 --artifact-server-path "$env:TEMP\act-artifacts"
+```
+
+Under act, the Windows jobs are skipped and nothing is uploaded to Codecov. The SonarQube scan in `build.yml` needs the `SONAR_TOKEN` and `SONAR_HOST_URL` secrets, for example from act's `--secret-file`.
+
+## Build
+
+From this folder, to build only the library:
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DJSPRONET_BUILD_TESTS=OFF
+cmake --build build --target JSProNet
+```
+
+## License
+
+`JSProNet` is released under the [MIT License](LICENSE).

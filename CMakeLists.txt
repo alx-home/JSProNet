@@ -1,0 +1,99 @@
+cmake_minimum_required(VERSION 3.20)
+project(JSProNet LANGUAGES C CXX)
+
+include(FetchContent)
+if(NOT TARGET alx-home::jsprocpp)
+    FetchContent_Declare(jsprocpp
+        GIT_REPOSITORY https://github.com/alx-home/JSProCpp.git
+        GIT_TAG 4f6803ec1c4f8f3922cefe972791f7043e6ab3ad)
+    FetchContent_MakeAvailable(jsprocpp)
+endif()
+
+FetchContent_Declare(llhttp
+    GIT_REPOSITORY https://github.com/nodejs/llhttp.git
+    GIT_TAG release/v9.3.0 GIT_SHALLOW TRUE SOURCE_SUBDIR unused)
+FetchContent_Declare(wslay
+    GIT_REPOSITORY https://github.com/tatsuhiro-t/wslay.git
+    GIT_TAG release-1.1.1 GIT_SHALLOW TRUE SOURCE_SUBDIR unused)
+FetchContent_MakeAvailable(llhttp wslay)
+
+add_library(llhttp STATIC
+    "${llhttp_SOURCE_DIR}/src/api.c"
+    "${llhttp_SOURCE_DIR}/src/http.c"
+    "${llhttp_SOURCE_DIR}/src/llhttp.c")
+target_include_directories(llhttp SYSTEM PUBLIC "${llhttp_SOURCE_DIR}/include")
+
+add_library(wslay STATIC
+    "${wslay_SOURCE_DIR}/lib/wslay_event.c"
+    "${wslay_SOURCE_DIR}/lib/wslay_frame.c"
+    "${wslay_SOURCE_DIR}/lib/wslay_net.c"
+    "${wslay_SOURCE_DIR}/lib/wslay_queue.c"
+    "${wslay_SOURCE_DIR}/lib/wslay_stack.c")
+target_include_directories(wslay SYSTEM PUBLIC "${wslay_SOURCE_DIR}/lib/includes")
+target_compile_definitions(wslay PUBLIC WSLAY_VERSION="1.1.1")
+if(CMAKE_C_BYTE_ORDER STREQUAL "BIG_ENDIAN")
+    target_compile_definitions(wslay PRIVATE WORDS_BIGENDIAN)
+endif()
+if(WIN32)
+    target_compile_definitions(wslay PRIVATE HAVE_WINSOCK2_H)
+    target_link_libraries(wslay PRIVATE ws2_32)
+else()
+    target_compile_definitions(wslay PRIVATE HAVE_ARPA_INET_H HAVE_NETINET_IN_H)
+endif()
+if(MSVC)
+    target_compile_options(wslay PRIVATE "/FI${CMAKE_CURRENT_SOURCE_DIR}/src/WslayCompat.h")
+endif()
+
+win32_library(TARGET_NAME JSProNet
+    STATIC
+    FILES
+        src/AsyncSocket.cpp
+        src/SocketPlatform.cpp
+        src/SocketReadiness.cpp
+        src/HttpRequestParser.cpp
+        src/HttpRequestReader.cpp
+        src/HttpResponse.cpp
+        src/WebSocketHandshake.cpp
+        src/WebSocketProtocol.cpp
+        src/WebSocketStream.cpp
+)
+add_library(alx-home::jspronet ALIAS JSProNet)
+target_compile_features(JSProNet PUBLIC cxx_std_23)
+target_include_directories(JSProNet PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(JSProNet PUBLIC alx-home::jsprocpp PRIVATE llhttp wslay)
+if(WIN32)
+    target_compile_definitions(JSProNet PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(JSProNet PRIVATE ws2_32 bcrypt)
+else()
+    find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+    target_link_libraries(JSProNet PRIVATE OpenSSL::Crypto)
+endif()
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    include(CTest)
+    option(JSPRONET_BUILD_TESTS "Build transport tests" ${BUILD_TESTING})
+endif()
+if(JSPRONET_BUILD_TESTS)
+    if(NOT TARGET Catch2::Catch2WithMain)
+        FetchContent_Declare(Catch2
+            GIT_REPOSITORY https://github.com/catchorg/Catch2.git
+            GIT_TAG v3.5.2 GIT_SHALLOW TRUE)
+        FetchContent_MakeAvailable(Catch2)
+        list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
+    endif()
+    include(Catch)
+    function(transport_test target source)
+        add_executable(${target} tests/${source}.cpp)
+        target_link_libraries(${target} PRIVATE JSProNet Catch2::Catch2WithMain)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 22)
+            target_compile_definitions(${target} PRIVATE CATCH_CONFIG_NO_COUNTER)
+        endif()
+        catch_discover_tests(${target} TEST_PREFIX "${target}::")
+    endfunction()
+    transport_test(socket_readiness_test SocketReadinessTest)
+    transport_test(http_request_parser_test HttpRequestParserTest)
+    transport_test(http_request_reader_test HttpRequestReaderTest)
+    transport_test(http_response_test HttpResponseTest)
+    transport_test(websocket_protocol_test WebSocketProtocolTest)
+    transport_test(transport_integration_test TransportIntegrationTest)
+endif()
