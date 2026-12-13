@@ -34,6 +34,9 @@ SOFTWARE.
 
 namespace transport {
 
+/**
+ * @brief Validates an HTTP upgrade request and builds the matching WebSocket handshake response.
+ */
 class WebSocketHandshake {
 public:
    /**
@@ -48,6 +51,35 @@ public:
    [[nodiscard]] static std::string Accept(HttpRequest const& request);
 
 private:
+   /** @brief Header requirements collected while scanning an upgrade request. */
+   struct Upgrade {
+      /** @brief Whether a `Connection: upgrade` token was seen. */
+      bool connection{};
+      /** @brief Whether an `Upgrade: websocket` token was seen. */
+      bool upgrade{};
+      /** @brief Whether a non-empty `Host` header was seen. */
+      bool host{};
+      /** @brief Whether `Sec-WebSocket-Version: 13` was seen. */
+      bool version{};
+      /** @brief Value of `Sec-WebSocket-Key`, empty until seen. */
+      std::string_view key{};
+   };
+
+   /** @brief Reject anything that is not an HTTP/1.1 GET. */
+   static void RequireUpgradeRequest(HttpRequest const& request);
+   /** @brief Record one request header into `upgrade`. */
+   static void RecordUpgradeHeader(Upgrade& upgrade, std::string_view name, std::string_view rawValue);
+   /** @brief Record a `Host` header. */
+   static void RecordHost(Upgrade& upgrade, std::string_view value);
+   /** @brief Record a `Sec-WebSocket-Version` header. */
+   static void RecordVersion(Upgrade& upgrade, std::string_view value);
+   /** @brief Record a `Sec-WebSocket-Key` header. */
+   static void RecordKey(Upgrade& upgrade, std::string_view value);
+   /** @brief Reject a request that misses a required upgrade header. */
+   static void RequireCompleteUpgrade(Upgrade const& upgrade);
+   /** @brief Build the HTTP 101 response for a validated key. */
+   [[nodiscard]] static std::string AcceptResponse(std::string_view key);
+
    /** @brief Compare two ASCII strings ignoring case. */
    [[nodiscard]] static bool EqualAscii(std::string_view left, std::string_view right);
    /** @brief Strip HTTP optional whitespace from both ends of a value. */

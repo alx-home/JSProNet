@@ -35,9 +35,18 @@ SOFTWARE.
 
 namespace transport {
 
+/**
+ * @brief Shared poller that completes socket reads and writes through a promise pool.
+ */
 class SocketReadiness {
 public:
-   enum class Event { READ, WRITE };
+   /** @brief Direction a socket is being waited on for. */
+   enum class Event {
+      /** @brief The socket can be read without blocking. */
+      READ,
+      /** @brief The socket can be written without blocking. */
+      WRITE,
+   };
 
    /**
     * @brief Start the shared readiness poller.

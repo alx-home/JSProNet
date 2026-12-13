@@ -32,7 +32,8 @@ namespace transport {
 
 WPromise<HttpRequest>
 HttpRequestReader::Read(std::shared_ptr<AsyncSocket> socket) {
-   return WPromise<HttpRequest>{[socket = std::move(socket)] { return ReadImpl(socket); }};
+   auto task = [socket = std::move(socket)] { return ReadImpl(socket); };
+   return WPromise<HttpRequest>{std::move(task)};
 }
 
 Promise<HttpRequest>

@@ -155,7 +155,8 @@ public:
       auto const revision = ++revision_;
       platform_.Wake();
       if (std::this_thread::get_id() != reactor_id_) {
-         cv_.wait(lock, [&] { return observed_revision_ >= revision || finished_; });
+         auto const processed = [&] { return observed_revision_ >= revision || finished_; };
+         cv_.wait(lock, processed);
       }
       lock.unlock();
 
@@ -186,12 +187,22 @@ public:
          }
       }
 
+      if (on_reactor) {
+         // A reactor cannot join itself: the owner reports the failure on its next Stop().
+         return;
+      }
+
       if (joiner.joinable()) {
          joiner.join();
-      } else if (!on_reactor) {
+      } else {
          std::unique_lock lock{mutex_};
-         cv_.wait(lock, [&] { return exited_; });
+         auto const       exited = [&] { return exited_; };
+         cv_.wait(lock, exited);
       }
+
+      // Reported here rather than from the reactor thread: printing `what()` from the reactor
+      // races with the owner releasing the very same exception object once its wait completes.
+      ReportStoredFailure();
    }
 
 private:
@@ -241,86 +252,177 @@ private:
       }
    }
 
-   /** @brief Poll registered sockets until stopped or a fatal polling error occurs. */
-   void Run() {
-      std::exception_ptr failure{};
+   /** @brief Outcome of one reactor cycle. */
+   enum class CycleOutcome {
+      /** @brief Sockets were polled, ready waiters must be completed. */
+      READY,
+      /** @brief The interrupt was spurious, poll again immediately. */
+      RETRY,
+      /** @brief The reactor must shut down. */
+      STOP,
+   };
+
+   /** @brief Descriptors and ids collected for one poll cycle. */
+   struct Cycle {
+      /** @brief Descriptors handed to `poll`, the wake socket first. */
+      std::vector<SocketPlatform::PollDescriptor> descriptors{};
+      /** @brief Pending waiter ids, aligned with `descriptors[1..]`. */
+      std::vector<std::uint64_t> ids{};
+      /** @brief Whether the reactor was asked to stop. */
+      bool stop{};
+   };
+
+   /** @brief Record the reactor thread. */
+   void MarkReactor() {
+      std::scoped_lock lock{mutex_};
+      reactor_id_ = std::this_thread::get_id();
+   }
+
+   /**
+    * @brief Collect the descriptors to poll for the next cycle.
+    *
+    * Publishes the current revision before blocking in `poll`, which is what `Wake()` waits for.
+    *
+    * @return The cycle, flagged `stop` when shutdown was requested.
+    */
+   Cycle NextCycle() {
+      Cycle cycle{};
+      std::scoped_lock lock{mutex_};
+
+      // Publish the revision *before* the stop check: a waiter must observe that this cycle has
+      // started even when it is the cycle that shuts the reactor down.
+      observed_revision_ = revision_;
+      cv_.notify_all();
+
+      if (stopped_) {
+         cycle.stop = true;
+         return cycle;
+      }
+
+      cycle.descriptors.push_back({.fd = platform_.WakeSocket(), .events = POLLIN, .revents = 0});
+      for (auto const& [id, waiter] : pending_) {
+         cycle.descriptors.push_back(
+           {.fd      = waiter.socket_,
+            .events  = static_cast<short>(waiter.event_ == Event::READ ? POLLIN : POLLOUT),
+            .revents = 0}
+         );
+         cycle.ids.push_back(id);
+      }
+
+      return cycle;
+   }
+
+   /**
+    * @brief Poll once and report a fatal error, if any.
+    *
+    * @param cycle Descriptors to poll.
+    * @param failure Receives the failure to report on shutdown.
+    *
+    * @return The cycle outcome.
+    */
+   CycleOutcome PollOnce(Cycle& cycle, std::exception_ptr& failure) {
+      if (platform_.Poll(cycle.descriptors) < 0) {
+         return PollFailure(failure);
+      }
+
+      return DrainWake(cycle, failure);
+   }
+
+   /**
+    * @brief Translate a negative poll result.
+    *
+    * @param failure Receives the failure to report on shutdown.
+    *
+    * @return `RETRY` for a spurious interrupt, `STOP` otherwise.
+    */
+   static CycleOutcome PollFailure(std::exception_ptr& failure) {
+      int const error = SocketPlatform::LastError();
+      if (SocketPlatform::Interrupted(error)) {
+         return CycleOutcome::RETRY;
+      }
+
+      failure = std::make_exception_ptr(
+        std::system_error(error, std::system_category(), "socket readiness poll")
+      );
+      return CycleOutcome::STOP;
+   }
+
+   /**
+    * @brief Clear the wake socket when it is readable.
+    *
+    * @param cycle Polled descriptors.
+    * @param failure Receives the failure to report on shutdown.
+    *
+    * @return `READY` when the cycle can continue, `STOP` when draining failed.
+    */
+   CycleOutcome DrainWake(Cycle const& cycle, std::exception_ptr& failure) {
+      if (!cycle.descriptors.front().revents) {
+         return CycleOutcome::READY;
+      }
+
+      try {
+         platform_.DrainWake();
+         return CycleOutcome::READY;
+      } catch (std::system_error const&) {
+         failure = std::current_exception();
+         return CycleOutcome::STOP;
+      }
+   }
+
+   /**
+    * @brief Remove and complete every waiter the poll reported as ready.
+    *
+    * @param cycle Polled descriptors.
+    */
+   void CompleteReady(Cycle const& cycle) {
+      std::vector<std::pair<Waiter, std::exception_ptr>> ready{};
       {
          std::scoped_lock lock{mutex_};
-         reactor_id_ = std::this_thread::get_id();
-      }
-
-      for (;;) {
-         std::vector<SocketPlatform::PollDescriptor> descriptors{};
-         std::vector<std::uint64_t>                  ids{};
-
-         {
-            std::scoped_lock lock{mutex_};
-            observed_revision_ = revision_;
-            cv_.notify_all();
-            if (stopped_) {
-               break;
+         for (std::size_t i = 0; i < cycle.ids.size(); ++i) {
+            auto const events = cycle.descriptors[i + 1].revents;
+            if (events) {
+               TakeReady(cycle.ids[i], events, ready);
             }
-
-            descriptors.push_back({.fd = platform_.WakeSocket(), .events = POLLIN, .revents = 0});
-            for (auto const& [id, waiter] : pending_) {
-               descriptors.push_back(
-                 {.fd      = waiter.socket_,
-                  .events  = static_cast<short>(waiter.event_ == Event::READ ? POLLIN : POLLOUT),
-                  .revents = 0}
-               );
-               ids.push_back(id);
-            }
-         }
-
-         int const result = platform_.Poll(descriptors);
-         if (result < 0) {
-            int const error = SocketPlatform::LastError();
-            if (SocketPlatform::Interrupted(error)) {
-               continue;
-            }
-
-            failure = std::make_exception_ptr(
-              std::system_error(error, std::system_category(), "socket readiness poll")
-            );
-            break;
-         }
-
-         if (descriptors.front().revents) {
-            try {
-               platform_.DrainWake();
-            } catch (std::system_error const&) {
-               failure = std::current_exception();
-               break;
-            }
-         }
-
-         std::vector<std::pair<Waiter, std::exception_ptr>> ready{};
-         {
-            std::scoped_lock lock{mutex_};
-            for (std::size_t i = 0; i < ids.size(); ++i) {
-               auto const events = descriptors[i + 1].revents;
-               if (!events) {
-                  continue;
-               }
-
-               auto it = pending_.find(ids[i]);
-               if (it != pending_.end()) {
-                  std::exception_ptr error;
-                  if (events & POLLNVAL) {
-                     error = std::make_exception_ptr(std::runtime_error("Invalid polled socket"));
-                  }
-
-                  ready.emplace_back(std::move(it->second), std::move(error));
-                  pending_.erase(it);
-               }
-            }
-         }
-
-         for (auto& [waiter, error] : ready) {
-            Complete(std::move(waiter), std::move(error));
          }
       }
 
+      for (auto& [waiter, error] : ready) {
+         Complete(std::move(waiter), std::move(error));
+      }
+   }
+
+   /**
+    * @brief Move one pending waiter out of the registry, with the error its events imply.
+    *
+    * @param id Waiter id.
+    * @param events Reported poll events.
+    * @param ready Destination list.
+    */
+   void TakeReady(
+     std::uint64_t                                       id,
+     short                                               events,
+     std::vector<std::pair<Waiter, std::exception_ptr>>& ready
+   ) {
+      auto const it = pending_.find(id);
+      if (it == pending_.end()) {
+         return;
+      }
+
+      std::exception_ptr error;
+      if (events & POLLNVAL) {
+         error = std::make_exception_ptr(std::runtime_error("Invalid polled socket"));
+      }
+
+      ready.emplace_back(std::move(it->second), std::move(error));
+      pending_.erase(it);
+   }
+
+   /**
+    * @brief Mark the reactor stopped and fail whatever was still pending.
+    *
+    * @param failure Failure to report to the remaining waiters and on the console.
+    */
+   void Shutdown(std::exception_ptr const& failure) {
       std::unordered_map<std::uint64_t, Waiter> pending{};
       {
          std::scoped_lock lock{mutex_};
@@ -334,13 +436,62 @@ private:
          Complete(std::move(waiter), failure ? failure : Cancelled());
       }
 
-      if (failure) {
-         try {
-            std::rethrow_exception(failure);
-         } catch (std::exception const& error) {
-            std::cerr << error.what() << std::endl;
-         }
+      // Reported by Stop() once this thread has been joined, see Stop().
+   }
+
+   /** @brief Report the failure that stopped the reactor, if any, exactly once. */
+   void ReportStoredFailure() {
+      std::exception_ptr failure{};
+      {
+         std::scoped_lock lock{mutex_};
+         failure  = failure_;
+         failure_ = {};
       }
+
+      ReportFailure(failure);
+   }
+
+   /**
+    * @brief Print the failure that stopped the reactor.
+    *
+    * @param failure Failure to report, or an empty pointer.
+    */
+   static void ReportFailure(std::exception_ptr const& failure) {
+      if (!failure) {
+         return;
+      }
+
+      try {
+         std::rethrow_exception(failure);
+      } catch (std::exception const& error) {
+         std::cerr << error.what() << std::endl;
+      }
+   }
+
+   /** @brief Poll registered sockets until stopped or a fatal polling error occurs. */
+   void Run() {
+      std::exception_ptr failure{};
+      MarkReactor();
+
+      for (;;) {
+         auto cycle = NextCycle();
+         if (cycle.stop) {
+            break;
+         }
+
+         auto const outcome = PollOnce(cycle, failure);
+         if (outcome == CycleOutcome::STOP) {
+            break;
+         }
+
+         if (outcome == CycleOutcome::RETRY) {
+            continue;
+         }
+
+         CompleteReady(cycle);
+      }
+
+      Shutdown(failure);
    }
 
    SocketPlatform                            platform_{};
@@ -354,6 +505,7 @@ private:
    std::uint64_t                             next_id_{};
    std::uint64_t                             revision_{};
    std::uint64_t                             observed_revision_{};
+   std::exception_ptr                        failure_{};
    bool                                      stopped_{};
    bool                                      finished_{};
    bool                                      exited_{};

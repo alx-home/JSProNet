@@ -32,6 +32,9 @@ SOFTWARE.
 
 namespace transport {
 
+/**
+ * @brief RFC 6455 framing over a byte stream, backed by a wslay context.
+ */
 class WebSocketProtocol {
 public:
    /** @brief Initialize the WebSocket server framing state. */

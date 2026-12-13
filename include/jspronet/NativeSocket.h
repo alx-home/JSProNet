@@ -27,6 +27,9 @@ SOFTWARE.
 #include <cstdint>
 
 namespace transport {
+/**
+ * @brief Platform handle of an open socket: `SOCKET` on Windows, a file descriptor elsewhere.
+ */
 #ifdef _WIN32
 using NativeSocket = std::uintptr_t;
 #else

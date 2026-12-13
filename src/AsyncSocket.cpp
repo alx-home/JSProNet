@@ -87,7 +87,8 @@ AsyncSocket::~AsyncSocket() { SocketPlatform::Close(socket_); }
 
 WPromise<std::string>
 AsyncSocket::Read() {
-   return WPromise<std::string>{[self = shared_from_this()] { return ReadImpl(self); }};
+   auto task = [self = shared_from_this()] { return ReadImpl(self); };
+   return WPromise<std::string>{std::move(task)};
 }
 
 WPromise<void>

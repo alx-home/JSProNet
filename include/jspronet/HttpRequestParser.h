@@ -32,16 +32,31 @@ SOFTWARE.
 
 namespace transport {
 
+/**
+ * @brief HTTP request as parsed from the wire.
+ *
+ * Owned by the reader and handed to the caller once `HttpRequestParser` reports completion.
+ */
 struct HttpRequest {
-   std::string                                      method_{};
-   std::string                                      target_{};
-   unsigned                                         major_{};
-   unsigned                                         minor_{};
-   bool                                             upgrade_{};
+   /** @brief Request method, for example `GET`. */
+   std::string method_{};
+   /** @brief Request target, for example `/index.html`. */
+   std::string target_{};
+   /** @brief Major HTTP version. */
+   unsigned major_{};
+   /** @brief Minor HTTP version. */
+   unsigned minor_{};
+   /** @brief Whether the request asks for a protocol upgrade. */
+   bool upgrade_{};
+   /** @brief Header fields, in receive order. */
    std::vector<std::pair<std::string, std::string>> headers_{};
-   std::string                                      remaining_{};
+   /** @brief Bytes that follow the header block, handed to the upgraded protocol. */
+   std::string remaining_{};
 };
 
+/**
+ * @brief Incremental HTTP/1.1 request parser fed with raw socket bytes.
+ */
 class HttpRequestParser {
 public:
    /** @brief Construct a parser for one HTTP request. */

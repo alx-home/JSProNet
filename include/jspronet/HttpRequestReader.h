@@ -31,6 +31,9 @@ SOFTWARE.
 
 namespace transport {
 
+/**
+ * @brief Reads one HTTP request from an asynchronous socket.
+ */
 class HttpRequestReader {
 public:
    /** @brief Read one request, preserving bytes after its headers. Rejects on EOF or parse error.

@@ -30,11 +30,20 @@ SOFTWARE.
 
 namespace transport {
 
+/**
+ * @brief HTTP response to serialize back to the peer.
+ *
+ * Collected by the caller and sent as a single buffer by `Serialize()`.
+ */
 struct HttpResponse {
-   std::string                                      status_{"200 OK"};
+   /** @brief Status line text, for example `200 OK`. */
+   std::string status_{"200 OK"};
+   /** @brief Response headers, in output order. */
    std::vector<std::pair<std::string, std::string>> headers_{};
-   std::string                                      body_{};
-   bool                                             include_content_length_{true};
+   /** @brief Response body. */
+   std::string body_{};
+   /** @brief Whether to emit a `Content-Length` header computed from `body_`. */
+   bool include_content_length_{true};
 
    /** @brief Serialize an HTTP/1.1 response, counting body bytes rather than characters. */
    [[nodiscard]] std::string Serialize() const;

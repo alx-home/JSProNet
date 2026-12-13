@@ -36,13 +36,20 @@ SOFTWARE.
 
 namespace transport {
 
+/**
+ * @brief Platform socket primitives: socket aliases, error handling and the RAII socket owner.
+ */
 class SocketPlatform {
 public:
 #ifdef _WIN32
-   using PollDescriptor                  = WSAPOLLFD;
+   /** @brief Poll descriptor of this platform (`pollfd` equivalent). */
+   using PollDescriptor = WSAPOLLFD;
+   /** @brief Value representing an invalid socket handle. */
    static constexpr NativeSocket INVALID = INVALID_SOCKET;
 #else
-   using PollDescriptor                  = pollfd;
+   /** @brief Poll descriptor of this platform (`pollfd` equivalent). */
+   using PollDescriptor = pollfd;
+   /** @brief Value representing an invalid socket handle. */
    static constexpr NativeSocket INVALID = -1;
 #endif
 

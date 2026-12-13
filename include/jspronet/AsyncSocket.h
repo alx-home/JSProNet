@@ -32,6 +32,9 @@ SOFTWARE.
 
 namespace transport {
 
+/**
+ * @brief Asynchronous, nonblocking TCP socket driven by a `SocketReadiness` poller.
+ */
 class AsyncSocket : public std::enable_shared_from_this<AsyncSocket> {
 public:
    /**

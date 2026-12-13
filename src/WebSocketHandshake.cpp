@@ -37,54 +37,90 @@ SOFTWARE.
 
 namespace transport {
 
-std::string
-WebSocketHandshake::Accept(HttpRequest const& request) {
+void
+WebSocketHandshake::RequireUpgradeRequest(HttpRequest const& request) {
    if (request.method_ != "GET" || request.major_ != 1 || request.minor_ != 1) {
       throw std::runtime_error("WebSocket upgrade requires HTTP/1.1 GET");
    }
+}
 
-   bool             connection{false};
-   bool             upgrade{false};
-   bool             host{false};
-   bool             version{false};
-   std::string_view key{};
+void
+WebSocketHandshake::RecordUpgradeHeader(
+  Upgrade&         upgrade,
+  std::string_view name,
+  std::string_view rawValue
+) {
+   auto const value = Trim(rawValue);
 
-   for (auto const& [name, raw_value] : request.headers_) {
-      auto const value = Trim(raw_value);
+   if (EqualAscii(name, "Connection")) {
+      upgrade.connection = upgrade.connection || HasToken(value, "upgrade");
+   } else if (EqualAscii(name, "Upgrade")) {
+      upgrade.upgrade = upgrade.upgrade || HasToken(value, "websocket");
+   } else if (EqualAscii(name, "Host")) {
+      RecordHost(upgrade, value);
+   } else if (EqualAscii(name, "Sec-WebSocket-Version")) {
+      RecordVersion(upgrade, value);
+   } else if (EqualAscii(name, "Sec-WebSocket-Key")) {
+      RecordKey(upgrade, value);
+   }
+}
 
-      if (EqualAscii(name, "Connection")) {
-         connection = connection || HasToken(value, "upgrade");
-      } else if (EqualAscii(name, "Upgrade")) {
-         upgrade = upgrade || HasToken(value, "websocket");
-      } else if (EqualAscii(name, "Host")) {
-         if (host || value.empty()) {
-            throw std::runtime_error("Invalid WebSocket Host header");
-         }
-
-         host = true;
-      } else if (EqualAscii(name, "Sec-WebSocket-Version")) {
-         if (version || value != "13") {
-            throw std::runtime_error("Invalid WebSocket version");
-         }
-
-         version = true;
-      } else if (EqualAscii(name, "Sec-WebSocket-Key")) {
-         if (!key.empty() || !ValidKey(value)) {
-            throw std::runtime_error("Invalid WebSocket key");
-         }
-
-         key = value;
-      }
+void
+WebSocketHandshake::RecordHost(Upgrade& upgrade, std::string_view value) {
+   if (upgrade.host || value.empty()) {
+      throw std::runtime_error("Invalid WebSocket Host header");
    }
 
-   if (!connection || !upgrade || !host || !version || key.empty()) {
+   upgrade.host = true;
+}
+
+void
+WebSocketHandshake::RecordVersion(Upgrade& upgrade, std::string_view value) {
+   if (upgrade.version || value != "13") {
+      throw std::runtime_error("Invalid WebSocket version");
+   }
+
+   upgrade.version = true;
+}
+
+void
+WebSocketHandshake::RecordKey(Upgrade& upgrade, std::string_view value) {
+   if (!upgrade.key.empty() || !ValidKey(value)) {
+      throw std::runtime_error("Invalid WebSocket key");
+   }
+
+   upgrade.key = value;
+}
+
+void
+WebSocketHandshake::RequireCompleteUpgrade(Upgrade const& upgrade) {
+   if (!upgrade.connection || !upgrade.upgrade || !upgrade.host || !upgrade.version
+       || upgrade.key.empty()) {
       throw std::runtime_error("Incomplete WebSocket upgrade");
    }
+}
 
+std::string
+WebSocketHandshake::AcceptResponse(std::string_view key) {
    auto const digest = Digest(std::string{key} + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
    return "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
           "Sec-WebSocket-Accept: "
           + Base64(digest) + "\r\n\r\n";
+}
+
+std::string
+WebSocketHandshake::Accept(HttpRequest const& request) {
+   RequireUpgradeRequest(request);
+
+   Upgrade upgrade{};
+
+   for (auto const& [name, value] : request.headers_) {
+      RecordUpgradeHeader(upgrade, name, value);
+   }
+
+   RequireCompleteUpgrade(upgrade);
+
+   return AcceptResponse(upgrade.key);
 }
 
 bool

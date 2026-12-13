@@ -62,39 +62,9 @@ public:
 
       std::size_t consumed = 0;
       while (consumed < input.size() && !complete_) {
-         auto chunk = input.subspan(consumed);
-         if (!headers_complete_) {
-            chunk = chunk.first(std::min(chunk.size(), HEADER_LIMIT - header_bytes_));
-         }
-
-         auto const result = llhttp_execute(&parser_, chunk.data(), chunk.size());
-         auto const used =
-           result == HPE_OK
-             ? chunk.size()
-             : static_cast<std::size_t>(llhttp_get_error_pos(&parser_) - chunk.data());
-
-         if (!headers_complete_) {
-            header_bytes_ += used;
-         }
-
-         consumed += used;
-
-         if (callback_error_) {
-            std::rethrow_exception(callback_error_);
-         }
-
-         if (result != HPE_OK && result != HPE_PAUSED && result != HPE_PAUSED_UPGRADE) {
-            throw std::runtime_error(
-              std::string{"Invalid HTTP request: "} + llhttp_errno_name(result)
-            );
-         }
-
-         if (result == HPE_PAUSED || result == HPE_PAUSED_UPGRADE) {
-            complete_ = true;
-         } else if (!headers_complete_ && header_bytes_ == HEADER_LIMIT) {
-            throw std::runtime_error("HTTP request headers exceed the size limit");
-         }
+         consumed += FeedChunk(input.subspan(consumed));
       }
+
       return consumed;
    }
 
@@ -113,6 +83,97 @@ public:
 private:
    static constexpr std::size_t HEADER_LIMIT = 8192;
    static constexpr std::size_t BODY_LIMIT   = 1024 * 1024;
+
+   /**
+    * @brief Clamp a chunk so the header block cannot grow past its limit.
+    *
+    * @param chunk Remaining input.
+    *
+    * @return The input, truncated to the header budget while headers are still being read.
+    */
+   std::span<char const> ClampChunk(std::span<char const> chunk) const {
+      if (headers_complete_) {
+         return chunk;
+      }
+
+      return chunk.first(std::min(chunk.size(), HEADER_LIMIT - header_bytes_));
+   }
+
+   /**
+    * @brief Number of bytes llhttp consumed from the chunk it was given.
+    *
+    * @param result llhttp status.
+    * @param chunk Chunk handed to llhttp.
+    *
+    * @return Consumed byte count.
+    */
+   std::size_t ConsumedBytes(llhttp_errno result, std::span<char const> chunk) const {
+      if (result == HPE_OK) {
+         return chunk.size();
+      }
+
+      return static_cast<std::size_t>(llhttp_get_error_pos(&parser_) - chunk.data());
+   }
+
+   /**
+    * @brief Account for one parsing step.
+    *
+    * @param result llhttp status.
+    * @param used Bytes consumed by this step.
+    */
+   void AccountResult(llhttp_errno result, std::size_t used) {
+      if (!headers_complete_) {
+         header_bytes_ += used;
+      }
+
+      if (result == HPE_PAUSED || result == HPE_PAUSED_UPGRADE) {
+         complete_ = true;
+      }
+   }
+
+   /**
+    * @brief Translate a fatal llhttp error into an exception.
+    *
+    * @param result llhttp status.
+    *
+    * @throws std::runtime_error if the request is malformed.
+    */
+   static void ThrowOnError(llhttp_errno result) {
+      if (result == HPE_OK || result == HPE_PAUSED || result == HPE_PAUSED_UPGRADE) {
+         return;
+      }
+
+      throw std::runtime_error(std::string{"Invalid HTTP request: "} + llhttp_errno_name(result));
+   }
+
+   /**
+    * @brief Feed one chunk to llhttp and account for the result.
+    *
+    * @param remainder Unconsumed input.
+    *
+    * @return Bytes consumed by this step.
+    *
+    * @throws std::runtime_error if the request is malformed, oversized, or a callback failed.
+    */
+   std::size_t FeedChunk(std::span<char const> remainder) {
+      auto const chunk  = ClampChunk(remainder);
+      auto const result = llhttp_execute(&parser_, chunk.data(), chunk.size());
+      auto const used   = ConsumedBytes(result, chunk);
+
+      AccountResult(result, used);
+
+      if (callback_error_) {
+         std::rethrow_exception(callback_error_);
+      }
+
+      ThrowOnError(result);
+
+      if (!complete_ && !headers_complete_ && header_bytes_ == HEADER_LIMIT) {
+         throw std::runtime_error("HTTP request headers exceed the size limit");
+      }
+
+      return used;
+   }
 
    /**
     * @brief Append a header fragment, limiting trailer metadata.
