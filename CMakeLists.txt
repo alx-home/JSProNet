@@ -51,7 +51,8 @@ endif()
 win32_library(TARGET_NAME JSProNet
     STATIC
     FILES
-        src/AsyncSocket.cpp
+        src/Acceptor.cpp
+src/AsyncSocket.cpp
         src/SocketPlatform.cpp
         src/SocketReadiness.cpp
         src/Transport.cpp

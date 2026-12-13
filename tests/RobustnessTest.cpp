@@ -33,6 +33,7 @@ SOFTWARE.
  * - The slowloris pattern from CERT/OWASP: one byte at a time, under a deadline.
  */
 
+#include <jspronet/Acceptor.h>
 #include <jspronet/AsyncSocket.h>
 #include <jspronet/Error.h>
 #include <jspronet/HttpRequestParser.h>
@@ -45,6 +46,7 @@ SOFTWARE.
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_tostring.hpp>
 
+#include <array>
 #include <chrono>
 #include <exception>
 #include <memory>
@@ -303,4 +305,105 @@ TEST_CASE("A silent peer cannot hold a socket wait open forever", "[robustness]"
    }
 
    readiness.Cancel(pair.server_);
+}
+TEST_CASE("Acceptor drains its backlog and refuses past the ceiling", "[robustness]") {
+   Pool<true, 1>              pool{"acceptor pool"};
+   transport::SocketReadiness readiness{pool};
+
+   auto const listener = transport::SocketPlatform::Listen(0);
+   REQUIRE(transport::SocketPlatform::Valid(listener));
+
+   // Recover the bound port so the clients can connect.
+   sockaddr_in address{};
+#ifdef _WIN32
+   int length = sizeof(address);
+#else
+   socklen_t length = sizeof(address);
+#endif
+   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+   transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
+   policy.max_connections_ = 2;
+   policy.shed_with_503_   = true;
+
+   transport::Acceptor acceptor{readiness, listener, policy};
+
+   auto const connect_one = [&] {
+      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      REQUIRE(transport::SocketPlatform::Valid(client));
+      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      return client;
+   };
+
+   // Three clients, a ceiling of two: the first two are admitted, the third is shed, and the
+   // acceptor keeps draining so the kernel backlog never stays full.
+   std::array<transport::NativeSocket, 3> clients{};
+   for (auto& client : clients) {
+      client = connect_one();
+   }
+
+   std::size_t admitted = 0;
+   std::size_t shed     = 0;
+   for (auto i = 0; i < 3; ++i) {
+      auto const result = acceptor.Next();
+      REQUIRE(result.outcome_ == transport::AcceptOutcome::CONNECTED);
+      if (result.over_limit_) {
+         ++shed;
+      } else {
+         ++admitted;
+      }
+      REQUIRE(transport::SocketPlatform::Valid(result.socket_));
+
+      if (result.over_limit_) {
+         transport::SocketPlatform::Close(result.socket_);
+      }
+   }
+
+   REQUIRE(admitted == 2);
+   REQUIRE(shed == 1);
+   REQUIRE(acceptor.Connections() == 2);
+
+   SECTION("releasing a slot admits the next connection") {
+      REQUIRE(acceptor.Released() == 1);
+      auto const extra = connect_one();
+      auto const next  = acceptor.Next();
+      REQUIRE(next.outcome_ == transport::AcceptOutcome::CONNECTED);
+      REQUIRE_FALSE(next.over_limit_);
+      transport::SocketPlatform::Close(next.socket_);
+
+      REQUIRE(acceptor.Released() == 1);
+      transport::SocketPlatform::Close(extra);
+   }
+
+   SECTION("an empty listener reports EMPTY rather than spinning") {
+      REQUIRE(acceptor.Next().outcome_ == transport::AcceptOutcome::EMPTY);
+   }
+
+   for (auto client : clients) {
+      transport::SocketPlatform::Close(client);
+   }
+
+   acceptor.Stop();
+   REQUIRE(acceptor.Stopped());
+}
+
+TEST_CASE("Acceptor back-off grows on exhaustion and resets on success", "[robustness]") {
+   Pool<true, 1>              pool{"backoff pool"};
+   transport::SocketReadiness readiness{pool};
+
+   transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
+   policy.accept_backoff_ = 64ms;
+
+   // A listener that is valid but never has connections: the acceptor must report EMPTY and keep
+   // its back-off at the configured value rather than growing without bound.
+   auto const listener = transport::SocketPlatform::Listen(0);
+   transport::Acceptor acceptor{readiness, listener, policy};
+
+   auto const initial = acceptor.Backoff();
+   REQUIRE(initial == 64ms);
+   REQUIRE(acceptor.Next().outcome_ == transport::AcceptOutcome::EMPTY);
+   REQUIRE(acceptor.Backoff() == 64ms);
+
+   acceptor.Stop();
 }

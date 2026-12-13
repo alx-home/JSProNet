@@ -1,0 +1,188 @@
+/*
+MIT License
+
+Copyright (c) 2026 Alexandre GARCIN
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#include <jspronet/Acceptor.h>
+
+#include <algorithm>
+#include <stdexcept>
+#include <system_error>
+
+namespace transport {
+namespace {
+
+/** @brief Whether an accept error means the process is out of descriptors or buffers. */
+bool
+IsExhaustion(int error) noexcept {
+#ifdef _WIN32
+   return (error == WSAEMFILE) || (error == WSAENOBUFS);
+#else
+   return (error == EMFILE) || (error == ENFILE) || (error == ENOBUFS) || (error == ENOMEM);
+#endif
+}
+
+/** @brief Whether the listener simply has nothing pending right now. */
+bool
+IsEmpty(int error) noexcept {
+#ifdef _WIN32
+   return (error == WSAEWOULDBLOCK) || (error == WSAECONNABORTED) || (error == WSAECONNRESET);
+#else
+   return (error == EAGAIN) || (error == EWOULDBLOCK) || (error == ECONNABORTED)
+          || (error == ECONNRESET);
+#endif
+}
+
+}  // namespace
+
+Acceptor::Acceptor(SocketReadiness& readiness, NativeSocket listener, ConnectionPolicy policy)
+   : readiness_{readiness}
+   , listener_{listener}
+   , policy_{std::move(policy)} {
+   if (!SocketPlatform::Valid(listener)) {
+      throw std::invalid_argument("Invalid listener");
+   }
+
+   backoff_ = policy_.accept_backoff_;
+}
+
+Acceptor::~Acceptor() {
+   // The listener is closed here rather than in Stop(): Stop() may run while a session is still
+   // releasing its socket, and closing the listener early would make a concurrent accept fail.
+   SocketPlatform::Close(listener_);
+}
+
+void
+Acceptor::Stop() noexcept {
+   if (stopped_.exchange(true)) {
+      return;
+   }
+
+   readiness_.Cancel(listener_);
+}
+
+std::size_t
+Acceptor::Released() noexcept {
+   auto const live = connections_.load();
+   if (live == 0) {
+      return 0;
+   }
+
+   connections_.store(live - 1);
+   return live - 1;
+}
+
+AcceptOutcome
+Acceptor::TryAccept(NativeSocket& socket, std::uint32_t& peer) noexcept(false) {
+   sockaddr_in address{};
+#ifdef _WIN32
+   int length = sizeof(address);
+#else
+   socklen_t length = sizeof(address);
+#endif
+
+   auto const client =
+     static_cast<NativeSocket>(accept(listener_, reinterpret_cast<sockaddr*>(&address), &length));
+
+   if (SocketPlatform::Valid(client)) {
+      socket = client;
+      peer   = ntohl(address.sin_addr.s_addr);
+      ++connections_;
+
+      return AcceptOutcome::CONNECTED;
+   }
+
+   int const error = SocketPlatform::LastError();
+
+   if (IsExhaustion(error)) {
+      return AcceptOutcome::EXHAUSTED;
+   }
+
+   if (IsEmpty(error)) {
+      return AcceptOutcome::EMPTY;
+   }
+
+   // Anything else is a real listener failure; surfacing it beats spinning on it silently.
+   throw std::system_error(error, std::system_category(), "TCP accept");
+}
+
+AcceptResult
+Acceptor::Next() noexcept(false) {
+   if (stopped_.load()) {
+      return AcceptResult{.outcome_ = AcceptOutcome::STOPPED};
+   }
+
+   // Drain the backlog: with a level-triggered poller a full queue makes every cycle return at
+   // once, so take everything pending instead of one connection per wake-up.
+   for (;;) {
+      NativeSocket  client{SocketPlatform::INVALID};
+      std::uint32_t peer{};
+      auto const    outcome = TryAccept(client, peer);
+
+      if (outcome == AcceptOutcome::EXHAUSTED) {
+         // Double the back-off up to the ceiling; a successful accept resets it below.
+         backoff_ = std::min(backoff_ * 2, policy_.accept_backoff_);
+         return AcceptResult{.outcome_ = outcome};
+      }
+
+      if (outcome == AcceptOutcome::EMPTY) {
+         backoff_ = policy_.accept_backoff_;
+         return AcceptResult{.outcome_ = outcome};
+      }
+
+      // Over the ceiling. The slot was already counted, so give it back, then either hand the
+      // connection to the caller to answer 503 or close it outright - never leave it queued, which
+      // would silently drop SYNs for every other client.
+      if (connections_.load() > policy_.max_connections_) {
+         Released();
+         if (!policy_.shed_with_503_) {
+            SocketPlatform::Close(client);
+            continue;
+         }
+
+         return AcceptResult{
+           .outcome_    = AcceptOutcome::CONNECTED,
+           .socket_     = client,
+           .peer_       = peer,
+           .over_limit_ = true,
+         };
+      }
+
+      return AcceptResult{.outcome_ = AcceptOutcome::CONNECTED, .socket_ = client, .peer_ = peer};
+   }
+}
+
+WPromise<AcceptResult>
+Acceptor::WaitNext() noexcept(false) {
+   auto impl = [this]() -> Promise<AcceptResult> {
+      if (stopped_.load()) {
+         co_return AcceptResult{.outcome_ = AcceptOutcome::STOPPED};
+      }
+
+      co_await readiness_.Wait(listener_, SocketReadiness::Event::READ);
+      co_return Next();
+   };
+
+   return WPromise<AcceptResult>{std::move(impl)};
+}
+
+}  // namespace transport
