@@ -3,7 +3,7 @@
         <img alt="Build" src="https://github.com/alx-home/JSProNet/actions/workflows/build.yml/badge.svg">
     </a>
     <a style="text-decoration: none; display: inline-block;" href="https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d">
-        <img alt="Quality Gate Status" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=alert_status&token=sqb_c5f4175af29ef610e24e7d897433e3a97b633a72">
+        <img alt="Quality Gate Status" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=alert_status">
     </a>
 </p>
 <p align="center">
@@ -11,19 +11,19 @@
         <img alt="codecov" src="https://codecov.io/gh/alx-home/JSProNet/graph/badge.svg">
     </a>
     <a style="text-decoration: none; display: inline-block;" href="https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d">
-        <img alt="Coverage" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=coverage&token=sqb_c5f4175af29ef610e24e7d897433e3a97b633a72">
+        <img alt="Coverage" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=coverage">
     </a>
     <a style="text-decoration: none; display: inline-block;" href="https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d">
-        <img alt="Duplicated Lines (%)" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=duplicated_lines_density&token=sqb_c5f4175af29ef610e24e7d897433e3a97b633a72">
+        <img alt="Duplicated Lines (%)" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=duplicated_lines_density">
     </a>
     <a style="text-decoration: none; display: inline-block;" href="https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d">
-        <img alt="Security Hotspots" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=security_hotspots&token=sqb_c5f4175af29ef610e24e7d897433e3a97b633a72">
+        <img alt="Security Hotspots" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=security_hotspots">
     </a>
     <a style="text-decoration: none; display: inline-block;" href="https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d">
-        <img alt="Security Issues" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=software_quality_security_issues&token=sqb_c5f4175af29ef610e24e7d897433e3a97b633a72">
+        <img alt="Security Issues" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=software_quality_security_issues">
     </a>
     <a style="text-decoration: none; display: inline-block;" href="https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d">
-        <img alt="Reliability Rating" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=software_quality_reliability_rating&token=sqb_c5f4175af29ef610e24e7d897433e3a97b633a72">
+        <img alt="Reliability Rating" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=software_quality_reliability_rating">
     </a>
 </p>
 
