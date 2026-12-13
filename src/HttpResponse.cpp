@@ -24,21 +24,34 @@ SOFTWARE.
 
 #include <jspronet/HttpResponse.h>
 
+#include <array>
+#include <charconv>
 #include <stdexcept>
 #include <string_view>
 
 namespace transport {
+namespace {
+
+/** @brief Format the status code into a caller-provided buffer, avoiding an allocation. */
+std::string_view
+FormatCode(std::uint16_t code, std::array<char, 3>& buffer) noexcept {
+   auto const result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), code);
+   return std::string_view{buffer.data(), static_cast<std::size_t>(result.ptr - buffer.data())};
+}
+
+}  // namespace
 
 std::string
 HttpResponse::Serialize() const noexcept(false) {
-   if (status_.find_first_of("\r\n") != std::string::npos) {
-      throw std::invalid_argument("Invalid HTTP status line");
+   auto const phrase = Phrase();
+   if (phrase.find_first_of("\r\n") != std::string::npos) {
+      throw std::invalid_argument("Invalid HTTP reason phrase");
    }
 
    // Validate and size in one pass, then build the whole response in a single allocation: without
    // the reservation, appending a large body makes the string grow by doubling, which copies
    // everything written so far several times.
-   std::size_t size = std::string_view{"HTTP/1.1 "}.size() + status_.size() + 2;
+   std::size_t size = std::string_view{"HTTP/1.1 "}.size() + 3 + 1 + phrase.size() + 2;
    for (auto const& [name, value] : headers_) {
       if (
         name.empty() || (name.find_first_of(":\r\n") != std::string::npos)
@@ -61,7 +74,13 @@ HttpResponse::Serialize() const noexcept(false) {
    std::string result{};
    result.reserve(size);
 
-   result.append("HTTP/1.1 ").append(status_).append("\r\n");
+   std::array<char, 3> code_buffer{};
+   result.append("HTTP/1.1 ")
+     .append(FormatCode(Code(), code_buffer))
+     .append(" ")
+     .append(phrase)
+     .append("\r\n");
+
    for (auto const& [name, value] : headers_) {
       result.append(name).append(": ").append(value).append("\r\n");
    }

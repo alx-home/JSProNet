@@ -24,8 +24,13 @@ SOFTWARE.
 
 #pragma once
 
+#include "Config.h"
+#include "Types.h"
+
 #include <memory>
+#include <optional>
 #include <span>
+#include <string_view>
 #include <string>
 #include <utility>
 #include <vector>
@@ -38,8 +43,10 @@ namespace transport {
  * Owned by the reader and handed to the caller once `HttpRequestParser` reports completion.
  */
 struct HttpRequest {
-   /** @brief Request method, for example `GET`. */
-   std::string method_{};
+   /** @brief Request method. `Method::UNKNOWN` means the token is only in `method_raw_`. */
+   Method method_{Method::UNKNOWN};
+   /** @brief Raw method token, kept for extension methods such as `PURGE`-like verbs. */
+   std::string method_raw_{};
    /** @brief Request target, for example `/index.html`. */
    std::string target_{};
    /** @brief Major HTTP version. */
@@ -52,6 +59,51 @@ struct HttpRequest {
    std::vector<std::pair<std::string, std::string>> headers_{};
    /** @brief Bytes that follow the header block, handed to the upgraded protocol. */
    std::string remaining_{};
+
+   /**
+    * @brief Case-insensitive lookup of the first header with a known name.
+    *
+    * @param header Header to find.
+    *
+    * @return Its value, or `std::nullopt` when absent.
+    */
+   [[nodiscard]] std::optional<std::string_view> Get(Header header) const noexcept {
+      auto const name = HeaderName(header);
+      for (auto const& [field, value] : headers_) {
+         if (EqualsAsciiNoCase(field, name)) {
+            return std::string_view{value};
+         }
+      }
+
+      return std::nullopt;
+   }
+
+   /**
+    * @brief Case-insensitive lookup of any header, including ones without an enumerator.
+    *
+    * @param name Header name to find.
+    *
+    * @return Its value, or `std::nullopt` when absent.
+    */
+   [[nodiscard]] std::optional<std::string_view> Get(std::string_view name) const noexcept {
+      for (auto const& [field, value] : headers_) {
+         if (EqualsAsciiNoCase(field, name)) {
+            return std::string_view{value};
+         }
+      }
+
+      return std::nullopt;
+   }
+
+   /**
+    * @brief Whether the connection should stay open after this request.
+    *
+    * HTTP/1.1 keeps alive unless `Connection: close`; HTTP/1.0 closes unless it asks for
+    * `Connection: keep-alive`.
+    *
+    * @return True when the peer wants the connection reused.
+    */
+   [[nodiscard]] bool WantsKeepAlive() const noexcept;
 };
 
 /**
@@ -59,8 +111,12 @@ struct HttpRequest {
  */
 class HttpRequestParser {
 public:
-   /** @brief Construct a parser for one HTTP request. */
-   HttpRequestParser();
+   /**
+    * @brief Construct a parser for one HTTP request.
+    *
+    * @param limits Size limits to enforce; defaults to `Limits::Default()`.
+    */
+   explicit HttpRequestParser(Limits limits = Limits::Default());
    /** @brief Destroy the parser and its state. */
    ~HttpRequestParser();
    /** @brief Parsers cannot be copied. */

@@ -22,19 +22,26 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
+#include <jspronet/Error.h>
 #include <jspronet/HttpRequestParser.h>
 
-#include <llhttp.h>
 #include <algorithm>
 #include <exception>
+#include <llhttp.h>
 #include <stdexcept>
+#include <utility>
 
 namespace transport {
 
 class HttpRequestParser::Impl {
 public:
-   /** @brief Initialize llhttp callbacks and request state. */
-   Impl() {
+   /**
+    * @brief Initialize llhttp callbacks and request state.
+    *
+    * @param limits Size limits applied to this request.
+    */
+   explicit Impl(Limits limits)
+      : limits_{std::move(limits)} {
       llhttp_settings_init(&settings_);
       settings_.on_url                   = Url;
       settings_.on_header_field          = HeaderField;
@@ -81,9 +88,6 @@ public:
    }
 
 private:
-   static constexpr std::size_t HEADER_LIMIT = 8192;
-   static constexpr std::size_t BODY_LIMIT   = 1024 * 1024;
-
    /**
     * @brief Clamp a chunk so the header block cannot grow past its limit.
     *
@@ -96,7 +100,7 @@ private:
          return chunk;
       }
 
-      return chunk.first(std::min(chunk.size(), HEADER_LIMIT - header_bytes_));
+      return chunk.first(std::min(chunk.size(), limits_.header_bytes_ - header_bytes_));
    }
 
    /**
@@ -143,7 +147,7 @@ private:
          return;
       }
 
-      throw std::runtime_error(std::string{"Invalid HTTP request: "} + llhttp_errno_name(result));
+      throw TransportError{ErrorCode::INVALID_HTTP, llhttp_errno_name(result)};
    }
 
    /**
@@ -168,8 +172,8 @@ private:
 
       ThrowOnError(result);
 
-      if (!complete_ && !headers_complete_ && header_bytes_ == HEADER_LIMIT) {
-         throw std::runtime_error("HTTP request headers exceed the size limit");
+      if (!complete_ && !headers_complete_ && header_bytes_ == limits_.header_bytes_) {
+         throw TransportError{ErrorCode::TOO_LARGE, "HTTP request headers exceed the size limit"};
       }
 
       return used;
@@ -183,8 +187,10 @@ private:
     */
    void AppendHeader(std::string& destination, std::span<char const> fragment) {
       if (headers_complete_) {
-         if (fragment.size() > HEADER_LIMIT - trailer_bytes_) {
-            throw std::runtime_error("HTTP request trailers exceed the size limit");
+         if (fragment.size() > limits_.trailer_bytes_ - trailer_bytes_) {
+            throw TransportError{
+              ErrorCode::TOO_LARGE, "HTTP request trailers exceed the size limit"
+            };
          }
 
          trailer_bytes_ += fragment.size();
@@ -291,7 +297,9 @@ private:
       auto& self = *static_cast<Impl*>(parser->data);
 
       try {
-         self.request_.method_  = llhttp_method_name(static_cast<llhttp_method_t>(parser->method));
+         self.request_.method_raw_ =
+           llhttp_method_name(static_cast<llhttp_method_t>(parser->method));
+         self.request_.method_  = MethodFromName(self.request_.method_raw_);
          self.request_.major_   = parser->http_major;
          self.request_.minor_   = parser->http_minor;
          self.request_.upgrade_ = parser->upgrade != 0;
@@ -316,9 +324,9 @@ private:
    static int Body(llhttp_t* parser, char const* data, std::size_t length) noexcept {
       (void)data;
       auto& self = *static_cast<Impl*>(parser->data);
-      if (length > BODY_LIMIT - self.body_bytes_) {
+      if (length > self.limits_.body_bytes_ - self.body_bytes_) {
          try {
-            throw std::runtime_error("HTTP request body exceeds the size limit");
+            throw TransportError{ErrorCode::TOO_LARGE, "HTTP request body exceeds the size limit"};
          } catch (...) {
             self.callback_error_ = std::current_exception();
          }
@@ -345,6 +353,7 @@ private:
    std::string        field_{};
    std::string        value_{};
    std::exception_ptr callback_error_{};
+   Limits             limits_{};
    std::size_t        header_bytes_{};
    std::size_t        body_bytes_{};
    std::size_t        trailer_bytes_{};
@@ -352,8 +361,8 @@ private:
    bool               complete_{};
 };
 
-HttpRequestParser::HttpRequestParser()
-   : impl_(std::make_unique<Impl>()) {}
+HttpRequestParser::HttpRequestParser(Limits limits)
+   : impl_(std::make_unique<Impl>(std::move(limits))) {}
 
 HttpRequestParser::~HttpRequestParser() = default;
 
@@ -370,6 +379,19 @@ HttpRequestParser::Complete() const {
 HttpRequest const&
 HttpRequestParser::Request() const {
    return impl_->Request();
+}
+
+bool
+HttpRequest::WantsKeepAlive() const noexcept {
+   auto const connection = Get(Header::CONNECTION);
+
+   if (major_ > 1 || (major_ == 1 && minor_ >= 1)) {
+      // HTTP/1.1 defaults to keep-alive; only an explicit `close` token opts out.
+      return !connection || !EqualsAsciiNoCase(*connection, "close");
+   }
+
+   // HTTP/1.0 closes by default; only an explicit `keep-alive` token opts in.
+   return connection && EqualsAsciiNoCase(*connection, "keep-alive");
 }
 
 }  // namespace transport

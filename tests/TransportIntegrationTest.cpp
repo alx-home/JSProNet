@@ -153,7 +153,7 @@ class QueueLimitFlow {
 public:
    static Promise<void> Server(std::shared_ptr<transport::AsyncSocket> socket) {
       transport::HttpRequest request;
-      request.method_ = "GET";
+      request.method_ = transport::Method::GET;
       request.major_  = 1;
       request.minor_  = 1;
       request.headers_ = {
@@ -340,7 +340,7 @@ TEST_CASE("WebSocket streams handle EOF and stopped socket operations", "[transp
    StreamPair                 pair;
    auto socket = transport::AsyncSocket::Adopt(readiness, pair.server_.Release());
    transport::HttpRequest request;
-   request.method_ = "GET";
+   request.method_ = transport::Method::GET;
    request.major_ = 1;
    request.minor_ = 1;
    request.headers_ = {

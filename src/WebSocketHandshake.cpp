@@ -23,10 +23,9 @@ SOFTWARE.
 */
 
 #include <jspronet/WebSocketHandshake.h>
+#include <jspronet/Error.h>
 
-#include <algorithm>
 #include <stdexcept>
-#include <vector>
 
 #ifdef _WIN32
 #   include <windows.h>
@@ -39,8 +38,8 @@ namespace transport {
 
 void
 WebSocketHandshake::RequireUpgradeRequest(HttpRequest const& request) {
-   if (request.method_ != "GET" || request.major_ != 1 || request.minor_ != 1) {
-      throw std::runtime_error("WebSocket upgrade requires HTTP/1.1 GET");
+   if (request.method_ != Method::GET || request.major_ != 1 || request.minor_ != 1) {
+      throw TransportError{ErrorCode::INVALID_UPGRADE, "WebSocket upgrade requires HTTP/1.1 GET"};
    }
 }
 
@@ -175,14 +174,14 @@ WebSocketHandshake::HasToken(std::string_view value, std::string_view token) {
 
 bool
 WebSocketHandshake::ValidKey(std::string_view key) {
-   static constexpr std::string_view alphabet =
+   static constexpr std::string_view ALPHABET =
      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
    if (key.size() != 24 || key.substr(22) != "==") {
       return false;
    }
 
    for (std::size_t i = 0; i < 22; ++i) {
-      auto const index = alphabet.find(key[i]);
+      auto const index = ALPHABET.find(key[i]);
       if (index == std::string_view::npos || (i == 21 && index % 16 != 0)) {
          return false;
       }
@@ -228,7 +227,7 @@ WebSocketHandshake::Digest(std::string_view input) {
 
 std::string
 WebSocketHandshake::Base64(std::span<std::uint8_t const> bytes) {
-   static constexpr std::string_view alphabet =
+   static constexpr std::string_view ALPHABET =
      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
    std::string result{};
    result.reserve(((bytes.size() + 2) / 3) * 4);
@@ -238,10 +237,10 @@ WebSocketHandshake::Base64(std::span<std::uint8_t const> bytes) {
       auto const value     = (static_cast<unsigned>(bytes[i]) << 16)
                              | (remaining > 1 ? static_cast<unsigned>(bytes[i + 1]) << 8 : 0)
                              | (remaining > 2 ? static_cast<unsigned>(bytes[i + 2]) : 0);
-      result += alphabet[(value >> 18) & 63];
-      result += alphabet[(value >> 12) & 63];
-      result += remaining > 1 ? alphabet[(value >> 6) & 63] : '=';
-      result += remaining > 2 ? alphabet[value & 63] : '=';
+      result += ALPHABET[(value >> 18) & 63];
+      result += ALPHABET[(value >> 12) & 63];
+      result += remaining > 1 ? ALPHABET[(value >> 6) & 63] : '=';
+      result += remaining > 2 ? ALPHABET[value & 63] : '=';
    }
 
    return result;

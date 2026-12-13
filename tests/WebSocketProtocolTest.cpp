@@ -55,7 +55,7 @@ TEST_CASE(
    invalid.headers_[3].second = "dGhlIHNhbXBsZSBub25jZR==";
    REQUIRE_THROWS_AS(transport::WebSocketHandshake::Accept(invalid), std::runtime_error);
    invalid         = parser.Request();
-   invalid.method_ = "POST";
+   invalid.method_ = transport::Method::POST;
    REQUIRE_THROWS_AS(transport::WebSocketHandshake::Accept(invalid), std::runtime_error);
 }
 
@@ -84,7 +84,7 @@ TEST_CASE("WebSocket framing handles fragmented input and control frames", "[tra
 
 TEST_CASE("WebSocket handshake rejects incomplete and invalid upgrades", "[transport]") {
    transport::HttpRequest request;
-   request.method_ = "GET";
+   request.method_ = transport::Method::GET;
    request.major_  = 1;
    request.minor_  = 1;
    request.headers_ = {

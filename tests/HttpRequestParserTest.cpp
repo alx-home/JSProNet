@@ -41,7 +41,7 @@ TEST_CASE(
    }
    REQUIRE(parser.Complete());
    auto const& parsed = parser.Request();
-   REQUIRE(parsed.method_ == "GET");
+   REQUIRE(parsed.method_ == transport::Method::GET);
    REQUIRE(parsed.target_ == "/?alive=1");
    REQUIRE(parsed.major_ == 1);
    REQUIRE(parsed.minor_ == 1);
@@ -64,7 +64,7 @@ TEST_CASE("HTTP request parsing validates lengths and syntax", "[transport]") {
      "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\ntestNEXT";
    REQUIRE(body.Feed(std::span<char const>{message}) == message.size() - 4);
    REQUIRE(body.Complete());
-   REQUIRE(body.Request().method_ == "POST");
+   REQUIRE(body.Request().method_ == transport::Method::POST);
    REQUIRE_FALSE(body.Request().upgrade_);
 
    transport::HttpRequestParser invalid;
@@ -110,7 +110,7 @@ TEST_CASE("HTTP request parsing handles incomplete input and chunked trailers", 
      "4\r\ntest\r\n0\r\nX-Checksum: ok\r\n\r\n";
    REQUIRE(parser.Feed(std::span<char const>{request}) == request.size());
    REQUIRE(parser.Complete());
-   REQUIRE(parser.Request().method_ == "POST");
+   REQUIRE(parser.Request().method_ == transport::Method::POST);
    REQUIRE(parser.Request().target_ == "/upload");
 }
 

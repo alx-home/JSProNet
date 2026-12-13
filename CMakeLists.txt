@@ -98,6 +98,7 @@ if(JSPRONET_BUILD_TESTS)
     transport_test(http_request_parser_test HttpRequestParserTest)
     transport_test(http_request_reader_test HttpRequestReaderTest)
     transport_test(http_response_test HttpResponseTest)
+    transport_test(types_test TypesTest)
     transport_test(websocket_protocol_test WebSocketProtocolTest)
     transport_test(transport_integration_test TransportIntegrationTest)
     # Benchmarks are opt-in: built with the tests, never registered with CTest, so CI keeps its

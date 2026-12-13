@@ -91,7 +91,7 @@ std::atomic<bool>        tracking{false};
  * `malloc` returns storage aligned for any fundamental type on Windows x64 and glibc, so reserving a
  * 16 byte header preserves that alignment for the pointer handed back to the caller.
  */
-constexpr std::size_t kHeader = 16;
+constexpr std::size_t HEADER_SIZE = 16;
 
 /** @brief Record an allocation, if counting is on. */
 void
@@ -119,14 +119,14 @@ Release(std::size_t size) noexcept {
 // state how many heap allocations a promise costs, instead of guessing from timings.
 void*
 operator new(std::size_t size) {
-   auto* block = static_cast<std::byte*>(std::malloc(size + allocation_probe::kHeader));
+   auto* block = static_cast<std::byte*>(std::malloc(size + allocation_probe::HEADER_SIZE));
    if (!block) {
       throw std::bad_alloc{};
    }
 
    *reinterpret_cast<std::size_t*>(block) = size;
    allocation_probe::Record(size);
-   return block + allocation_probe::kHeader;
+   return block + allocation_probe::HEADER_SIZE;
 }
 
 void*
@@ -140,7 +140,7 @@ operator delete(void* pointer) noexcept {
       return;
    }
 
-   auto* block = static_cast<std::byte*>(pointer) - allocation_probe::kHeader;
+   auto* block = static_cast<std::byte*>(pointer) - allocation_probe::HEADER_SIZE;
    auto  size  = *reinterpret_cast<std::size_t*>(block);
    allocation_probe::Release(size);
    std::free(block);
@@ -196,7 +196,7 @@ namespace {
 using namespace std::chrono_literals;
 
 /** @brief A realistic 2 KiB HTTP/1.1 upgrade request, the shape this library parses per client. */
-std::string const kRequest = [] {
+std::string const REQUEST = [] {
    std::string request = "GET /vfrnav/socket HTTP/1.1\r\n"
                          "Host: localhost:8080\r\n"
                          "Upgrade: websocket\r\n"
@@ -218,29 +218,29 @@ std::string const kRequest = [] {
 }();
 
 /** @brief One 1 KiB WebSocket text frame, as it arrives from a browser. */
-std::string const kFrame = [] {
+std::string const FRAME = [] {
    std::string frame = "\x81\xfe\x04\x00";
    frame.append(1024, 'x');
    return frame;
 }();
 
-/** @brief The parsed form of `kRequest`, so a handshake benchmark measures only the handshake. */
+/** @brief The parsed form of `REQUEST`, so a handshake benchmark measures only the handshake. */
 transport::HttpRequest const&
 UpgradeRequest() {
-   static transport::HttpRequest const REQUEST = [] {
+   static transport::HttpRequest const PARSED_REQUEST = [] {
       transport::HttpRequestParser parser{};
-      static_cast<void>(parser.Feed(std::span<char const>{kRequest}));
+      static_cast<void>(parser.Feed(std::span<char const>{REQUEST}));
       return parser.Request();
    }();
 
-   return REQUEST;
+   return PARSED_REQUEST;
 }
 
 /** @brief A serialized 4 KiB HTTP response, the shape this library writes per request. */
 transport::HttpResponse
 MakeResponse() {
    transport::HttpResponse response{};
-   response.status_  = "200 OK";
+   response.status_  = transport::Status::OK;
    response.headers_ = {
      {"Content-Type", "application/json"},
      {"Cache-Control", "no-store"},
@@ -406,7 +406,7 @@ SettleValue(WPromise<T> const& promise) {
 std::size_t
 ParseRequestOnce() {
    transport::HttpRequestParser parser{};
-   auto const                   consumed = parser.Feed(std::span<char const>{kRequest});
+   auto const                   consumed = parser.Feed(std::span<char const>{REQUEST});
    return consumed + parser.Request().headers_.size();
 }
 
@@ -414,7 +414,7 @@ ParseRequestOnce() {
 std::size_t
 ParseRequestChunkedOnce() {
    transport::HttpRequestParser parser{};
-   auto const                   request = std::span<char const>{kRequest};
+   auto const                   request = std::span<char const>{REQUEST};
    for (std::size_t offset = 0; offset < request.size(); offset += 64) {
       static_cast<void>(
         parser.Feed(request.subspan(offset, std::min<std::size_t>(64, request.size() - offset)))
@@ -434,7 +434,7 @@ HandshakeOnce() {
 std::size_t
 FeedFrameOnce() {
    transport::WebSocketProtocol protocol{};
-   return protocol.Feed(std::span<char const>{kFrame}).size();
+   return protocol.Feed(std::span<char const>{FRAME}).size();
 }
 
 /** @brief Queue and serialize one 1 KiB masked text frame. */
@@ -493,8 +493,8 @@ AwaitValue(WPromise<T> inner) {
 /** @brief A promise resolved once, reused so await and copy rows measure only their own cost. */
 WPromise<int> const&
 ResolvedPromise() {
-   static WPromise<int> const promise = Promise<int>::Resolve(41);
-   return promise;
+   static WPromise<int> const PROMISE = Promise<int>::Resolve(41);
+   return PROMISE;
 }
 
 /** @brief Create and destroy one resolved value promise. */
@@ -530,9 +530,9 @@ PromiseCopyOnce() {
 /** @brief Allocations and bytes attributed to one measured body. */
 struct AllocationCount {
    /** @brief Number of `operator new` calls. */
-   std::size_t allocations{};
+   std::size_t allocations_{};
    /** @brief Bytes requested from `operator new`. */
-   std::size_t bytes{};
+   std::size_t bytes_{};
 };
 
 /**
@@ -553,21 +553,21 @@ CountAllocations(BODY&& body) {
    allocation_probe::tracking = false;
 
    return AllocationCount{
-     .allocations = allocation_probe::total_allocations.load() - before_allocations,
-     .bytes       = allocation_probe::total_bytes.load() - before_bytes,
+     .allocations_ = allocation_probe::total_allocations.load() - before_allocations,
+     .bytes_       = allocation_probe::total_bytes.load() - before_bytes,
    };
 }
 
 /** @brief Wall-clock and CPU time consumed while running a measured body. */
 struct CpuTiming {
    /** @brief Elapsed wall-clock time. */
-   std::chrono::nanoseconds wall{};
+   std::chrono::nanoseconds wall_{};
    /** @brief CPU time charged to the whole process, all threads included. */
-   std::chrono::nanoseconds process{};
+   std::chrono::nanoseconds process_{};
    /** @brief CPU time charged to the calling thread only. */
-   std::chrono::nanoseconds thread{};
+   std::chrono::nanoseconds thread_{};
    /** @brief Number of measured iterations. */
-   std::size_t iterations{};
+   std::size_t iterations_{};
 };
 
 /** @brief CPU time consumed by every thread of this process so far. */
@@ -644,8 +644,8 @@ ThreadCpuTime() noexcept {
  */
 CpuTiming
 MeasureCpu(std::function<void()> const& body) {
-   constexpr auto kMinimumCpu  = 60ms;
-   constexpr auto kMaximumWall = 4s;
+   constexpr auto MINIMUM_CPU  = 60ms;
+   constexpr auto MAXIMUM_WALL = 4s;
 
    auto const process_before = ProcessCpuTime();
    auto const thread_before  = ThreadCpuTime();
@@ -655,16 +655,16 @@ MeasureCpu(std::function<void()> const& body) {
    do {
       for (int i = 0; i < 32; ++i) {
          body();
-         ++timing.iterations;
+         ++timing.iterations_;
       }
    } while (
-     (ProcessCpuTime() - process_before) < kMinimumCpu
-     && (std::chrono::steady_clock::now() - wall_before) < kMaximumWall
+     (ProcessCpuTime() - process_before) < MINIMUM_CPU
+     && (std::chrono::steady_clock::now() - wall_before) < MAXIMUM_WALL
    );
 
-   timing.wall    = std::chrono::steady_clock::now() - wall_before;
-   timing.process = ProcessCpuTime() - process_before;
-   timing.thread  = ThreadCpuTime() - thread_before;
+   timing.wall_    = std::chrono::steady_clock::now() - wall_before;
+   timing.process_ = ProcessCpuTime() - process_before;
+   timing.thread_  = ThreadCpuTime() - thread_before;
    return timing;
 }
 
@@ -673,12 +673,12 @@ void
 ReportCpuRow(std::string_view name, CpuTiming const& timing, std::size_t units = 1) {
    auto const per_iteration = [&](std::chrono::nanoseconds total) {
       return static_cast<double>(total.count())
-             / (static_cast<double>(timing.iterations) * static_cast<double>(units));
+             / (static_cast<double>(timing.iterations_) * static_cast<double>(units));
    };
 
-   auto const wall    = per_iteration(timing.wall);
-   auto const process = per_iteration(timing.process);
-   auto const thread  = per_iteration(timing.thread);
+   auto const wall    = per_iteration(timing.wall_);
+   auto const process = per_iteration(timing.process_);
+   auto const thread  = per_iteration(timing.thread_);
    auto const per_core =
      process > 0 ? 1e9 / process : 0.0;  // operations one fully busy core can sustain
 
@@ -699,19 +699,19 @@ ReportCpuHeader() {
 
 /** @brief Print one promise-layer row: time, CPU and the allocations the operation performed. */
 void
-ReportPromiseRow(std::string_view name, CpuTiming const& timing, AllocationCount const what) {
+ReportPromiseRow(std::string_view name, CpuTiming const& timing, AllocationCount counts) {
    auto const per_iteration = [&](std::chrono::nanoseconds total) {
-      return static_cast<double>(total.count()) / static_cast<double>(timing.iterations);
+      return static_cast<double>(total.count()) / static_cast<double>(timing.iterations_);
    };
 
-   auto const wall    = per_iteration(timing.wall);
-   auto const process = per_iteration(timing.process);
+   auto const wall    = per_iteration(timing.wall_);
+   auto const process = per_iteration(timing.process_);
 
    Catch::cout() << std::left << std::setw(42) << name << std::right << std::fixed
                  << std::setprecision(1) << std::setw(12) << wall << std::setw(12) << process
                  << std::setprecision(2) << std::setw(10) << (wall > 0 ? process / wall : 0.0)
-                 << std::setprecision(1) << std::setw(8) << static_cast<double>(what.allocations)
-                 << std::setw(9) << static_cast<double>(what.bytes) << '\n';
+                 << std::setprecision(1) << std::setw(8) << static_cast<double>(counts.allocations_)
+                 << std::setw(9) << static_cast<double>(counts.bytes_) << '\n';
 }
 
 }  // namespace
@@ -841,7 +841,7 @@ TEST_CASE("CPU usage per operation", "[cpu][benchmark]") {
 }
 
 TEST_CASE("Cold readiness wait and poller throughput", "[benchmark]") {
-   constexpr std::size_t kSockets = 64;
+   constexpr std::size_t SOCKETS = 64;
 
    Pool<true, 2>               pool{"cold path pool"};
    transport::SocketReadiness  readiness{pool};
@@ -880,7 +880,7 @@ TEST_CASE("Cold readiness wait and poller throughput", "[benchmark]") {
       return read.Value().size();
    };
 
-   auto connections = std::make_unique<ConcurrentConnections>(kSockets);
+   auto connections = std::make_unique<ConcurrentConnections>(SOCKETS);
    auto const batch = [&] {
       std::vector<WPromise<void>> waits{};
       waits.reserve(connections->Size());
@@ -924,11 +924,11 @@ TEST_CASE("Cold readiness wait and poller throughput", "[benchmark]") {
                    send_bytes(64);
                    read.WaitDone();
                 }));
-   ReportCpuRow("SocketReadiness batch, 64 sockets", MeasureCpu(batch), kSockets);
+   ReportCpuRow("SocketReadiness batch, 64 sockets", MeasureCpu(batch), SOCKETS);
 
    // The batch row is divided by the socket count, so it is the cost of one readiness completion
    // when 64 sockets become readable in the same poll cycle.
-   Catch::cout() << "(batch row is per socket: one poll cycle served " << kSockets << ")\n\n";
+   Catch::cout() << "(batch row is per socket: one poll cycle served " << SOCKETS << ")\n\n";
 
    server->Stop();
 }

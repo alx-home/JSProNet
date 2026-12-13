@@ -29,7 +29,7 @@ SOFTWARE.
 
 TEST_CASE("HTTP responses serialize headers and binary body lengths", "[transport]") {
    transport::HttpResponse response{
-     .status_  = "201 Created",
+     .status_  = transport::Status::CREATED,
      .headers_ = {{"Content-Type", "application/octet-stream"}, {"Location", "/item/42"}},
      .body_    = std::string{"a\0b", 3}
    };
@@ -51,9 +51,18 @@ TEST_CASE("HTTP responses serialize headers and binary body lengths", "[transpor
 
 TEST_CASE("HTTP responses reject status and header injection", "[transport]") {
    transport::HttpResponse response;
-   SECTION("status with a newline") {
-      response.status_ = "200 OK\r\nInjected: value";
-      REQUIRE_THROWS_WITH(response.Serialize(), "Invalid HTTP status line");
+   SECTION("reason phrase with a newline") {
+      response.status_text_ = "OK\r\nInjected: value";
+      REQUIRE_THROWS_WITH(response.Serialize(), "Invalid HTTP reason phrase");
+   }
+   SECTION("custom reason phrase") {
+      response.status_      = transport::Status::IM_A_TEAPOT;
+      response.status_text_ = "Short and stout";
+      REQUIRE(response.Serialize().starts_with("HTTP/1.1 418 Short and stout\r\n"));
+   }
+   SECTION("vendor status code") {
+      response.status_code_ = static_cast<std::uint16_t>(599);
+      REQUIRE(response.Serialize().starts_with("HTTP/1.1 599 Unknown\r\n"));
    }
    SECTION("empty header name") {
       response.headers_.emplace_back("", "value");
