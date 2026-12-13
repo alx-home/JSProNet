@@ -29,6 +29,7 @@ SOFTWARE.
 #include <promise/promise.h>
 #include <utils/Pool.h>
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <utility>
@@ -85,6 +86,26 @@ public:
     * @note Readiness is a hint; the subsequent I/O operation can still return would-block.
     */
    [[nodiscard]] WPromise<void> Wait(NativeSocket socket, Event event) noexcept(false);
+
+   /**
+    * @brief Wait for readiness, rejecting if it does not arrive before a deadline.
+    *
+    * This is what makes a slow or hostile peer harmless: a client that sends one byte per second
+    * still holds a poll registration, but the wait itself is bounded.
+    *
+    * @param socket Native socket that must remain valid until cancellation or completion.
+    * @param event Read or write readiness to observe.
+    * @param deadline Absolute point after which the wait is rejected with `ErrorCode::TIMEOUT`.
+    *
+    * @return A promise resolved on readiness, or rejected on cancellation, error or timeout.
+    *
+    * @throws std::bad_alloc if the wait cannot be registered.
+    */
+   [[nodiscard]] WPromise<void> Wait(
+     NativeSocket                      socket,
+     Event                             event,
+     std::chrono::steady_clock::time_point deadline
+   ) noexcept(false);
    /**
     * @brief Cancel pending waits and retire the poll snapshot containing the socket.
     *

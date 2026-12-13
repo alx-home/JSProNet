@@ -48,7 +48,7 @@ enum class ErrorCode {
    /** @brief The peer closed the connection cleanly. */
    END_OF_STREAM,
    /** @brief The socket handle is not usable. */
-   INVALID_SOCKET,
+   INVALID_HANDLE,
    /** @brief A readiness request asked for an event that is not READ or WRITE. */
    INVALID_EVENT,
    /** @brief The peer spoke something this library does not accept as HTTP. */
@@ -87,7 +87,7 @@ ErrorCodeName(ErrorCode code) noexcept {
          return "Stopped";
       case ErrorCode::END_OF_STREAM:
          return "EndOfStream";
-      case ErrorCode::INVALID_SOCKET:
+      case ErrorCode::INVALID_HANDLE:
          return "InvalidSocket";
       case ErrorCode::INVALID_EVENT:
          return "InvalidEvent";

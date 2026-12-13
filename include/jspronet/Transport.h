@@ -1,0 +1,230 @@
+/*
+MIT License
+
+Copyright (c) 2026 Alexandre GARCIN
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#pragma once
+
+#include "Config.h"
+#include "SocketReadiness.h"
+
+#include <promise/promise.h>
+
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <span>
+
+namespace transport {
+
+/**
+ * @brief Byte stream a connection reads from and writes to.
+ *
+ * Everything above this interface - HTTP reading, WebSocket framing, the server loop - is written
+ * against `ITransport`, so a connection can be plain TCP, TLS, an in-memory pipe for tests, or
+ * anything a user implements. Owns the underlying socket: destroying the transport closes it.
+ *
+ * Implementations must be safe to call from any thread, must allow one `Read` and one `Write` in
+ * flight, and must reject outstanding operations when `Stop()` is called.
+ */
+class ITransport {
+public:
+   /** @brief Close the connection and reject outstanding operations. */
+   virtual ~ITransport() = default;
+
+   ITransport(ITransport const&)            = delete;
+   ITransport& operator=(ITransport const&) = delete;
+
+   /**
+    * @brief Read available bytes.
+    *
+    * @param buffer Destination buffer.
+    *
+    * @return A promise resolved with the number of bytes read, `0` on end of stream, or rejected
+    *         with `TransportError`/`std::system_error`.
+    */
+   virtual WPromise<std::size_t> Read(std::span<char> buffer) noexcept(false) = 0;
+
+   /**
+    * @brief Read available bytes into a string, sized by the transport's own limits.
+    *
+    * @return A promise resolved with the bytes read, or an empty string on end of stream.
+    *
+    * @note A TLS transport returns decrypted plaintext here, which is why the transport - and not
+    *       the caller - owns the staging buffer.
+    */
+   virtual WPromise<std::string> ReadString() noexcept(false) = 0;
+
+   /**
+    * @brief Write all bytes, waiting for writable readiness as necessary.
+    *
+    * @param data Bytes to send, retained by the caller until the promise settles.
+    *
+    * @return A promise resolved once every byte is written, or rejected.
+    */
+   virtual WPromise<void> Write(std::span<char const> data) noexcept(false) = 0;
+
+   /** @brief Reject outstanding and future operations. Safe to call repeatedly. */
+   virtual void Stop() noexcept = 0;
+
+   /**
+    * @brief Whether `Stop()` has been called.
+    *
+    * @return True once the transport is shutting down.
+    */
+   [[nodiscard]] virtual bool Stopped() const noexcept = 0;
+
+protected:
+   /** @brief Construct through a derived class only. */
+   ITransport() = default;
+};
+
+/**
+ * @brief Plain TCP transport driven by a `SocketReadiness` poller.
+ *
+ * This is the default implementation and the one a TLS transport wraps: it turns nonblocking
+ * `recv`/`send` plus readiness waits into the `ITransport` promises.
+ */
+class PlainTransport final
+   : public ITransport
+   , public std::enable_shared_from_this<PlainTransport> {
+public:
+   /**
+    * @brief Adopt a native socket and make it nonblocking.
+    *
+    * @param readiness Readiness service, which must outlive this transport.
+    * @param socket Valid native socket; ownership transfers on success.
+    *
+    * @return Shared transport owning the socket.
+    *
+    * @throws std::invalid_argument when the handle is invalid.
+    * @throws std::system_error when the socket cannot be made nonblocking.
+    */
+   [[nodiscard]] static std::shared_ptr<PlainTransport>
+   Adopt(SocketReadiness& readiness, NativeSocket socket) noexcept(false);
+
+   /**
+    * @brief Adopt a native socket and make it nonblocking.
+    *
+    * @param readiness Readiness service, which must outlive this transport.
+    * @param socket Valid native socket; ownership transfers on success.
+    * @param limits Size limits used for reads and writes.
+    *
+    * @throws std::invalid_argument when the handle is invalid.
+    * @throws std::system_error when the socket cannot be made nonblocking.
+    */
+   PlainTransport(
+     SocketReadiness& readiness,
+     NativeSocket     socket,
+     Limits           limits = Limits::Default()
+   ) noexcept(false);
+
+   /** @brief Close the socket. */
+   ~PlainTransport() override;
+
+   /**
+    * @brief Read available bytes into a caller buffer.
+    *
+    * @param buffer Destination buffer.
+    *
+    * @return Bytes read, `0` on end of stream.
+    *
+    * @throws TransportError with `ErrorCode::STOPPED` when the transport is stopped.
+    * @throws std::system_error when the socket reports an error.
+    */
+   WPromise<std::size_t> Read(std::span<char> buffer) noexcept(false) override;
+
+   /**
+    * @brief Write all bytes.
+    *
+    * @param data Bytes to send, retained until the promise settles.
+    *
+    * @return A promise resolved when the last byte is written.
+    *
+    * @throws TransportError with `ErrorCode::STOPPED` when the transport is stopped.
+    * @throws std::system_error when the socket reports an error.
+    */
+   WPromise<void> Write(std::span<char const> data) noexcept(false) override;
+
+   /** @brief Cancel pending waits and refuse further I/O. */
+   void Stop() noexcept override;
+
+   /**
+    * @brief Whether local shutdown started.
+    *
+    * @return True once `Stop()` ran.
+    */
+   [[nodiscard]] bool Stopped() const noexcept override { return stopped_.load(); }
+
+   /**
+    * @brief Native handle under this transport.
+    *
+    * @return The socket, which stays valid until destruction.
+    */
+   [[nodiscard]] NativeSocket Handle() const noexcept { return socket_; }
+
+   /**
+    * @brief Read available bytes into a string sized by `Limits::read_buffer_bytes_`.
+    *
+    * @return A promise resolved with the bytes read, or an empty string on end of stream.
+    */
+   [[nodiscard]] WPromise<std::string> ReadString() noexcept(false) override;
+
+private:
+   /**
+    * @brief Read body shared by `Read` and `ReadString`.
+    *
+    * @param self Owner, kept alive across suspension.
+    * @param buffer Destination buffer.
+    *
+    * @return Bytes read.
+    */
+   static Promise<std::size_t>
+   ReadImpl(std::shared_ptr<PlainTransport> self, std::span<char> buffer);
+
+   /**
+    * @brief Write body: sends all bytes, waiting for writable readiness as needed.
+    *
+    * @param self Owner, kept alive across suspension.
+    * @param data Bytes to send.
+    *
+    * @return Resolved when the last byte is written.
+    */
+   static Promise<void> WriteImpl(std::shared_ptr<PlainTransport> self, std::span<char const> data);
+
+   /**
+    * @brief Read body used by `ReadString`, returning owned text.
+    *
+    * @param self Owner, kept alive across suspension.
+    *
+    * @return Bytes read, empty on end of stream.
+    */
+   static Promise<std::string> ReadStringImpl(std::shared_ptr<PlainTransport> self);
+
+   SocketReadiness&  readiness_;
+   NativeSocket      socket_;
+   Limits            limits_{};
+   std::mutex        mutex_{};
+   std::atomic<bool> stopped_{false};
+};
+
+}  // namespace transport

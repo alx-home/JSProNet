@@ -25,6 +25,7 @@ SOFTWARE.
 #pragma once
 
 #include "SocketReadiness.h"
+#include "Transport.h"
 
 #include <memory>
 #include <mutex>
@@ -34,6 +35,9 @@ namespace transport {
 
 /**
  * @brief Asynchronous, nonblocking TCP socket driven by a `SocketReadiness` poller.
+ *
+ * Delegates the byte stream to an `ITransport`, so the same socket, HTTP reader and WebSocket
+ * stream work over plain TCP, TLS, or a transport the application supplies.
  */
 class AsyncSocket : public std::enable_shared_from_this<AsyncSocket> {
 public:
@@ -49,6 +53,17 @@ public:
     * @throws std::system_error if the socket cannot be made nonblocking.
     */
    static std::shared_ptr<AsyncSocket> Adopt(SocketReadiness& readiness, NativeSocket socket);
+
+   /**
+    * @brief Wrap an existing transport, so TLS or a test double can drive this socket.
+    *
+    * @param transport Byte stream to read from and write to; ownership transfers.
+    * @param handle Native handle the transport reads and writes, used for cancellation.
+    *
+    * @return Shared socket owner.
+    */
+   static std::shared_ptr<AsyncSocket>
+   Wrap(std::shared_ptr<ITransport> transport, NativeSocket handle);
    /**
     * @brief Construct a socket owner and set the socket nonblocking.
     *
@@ -92,6 +107,14 @@ public:
    void Stop();
 
 private:
+   /**
+    * @brief Construct from an existing transport, bypassing the plain-socket path.
+    *
+    * @param handle Native handle the transport reads and writes, used for cancellation.
+    * @param transport Byte stream to use; ownership transfers.
+    */
+   AsyncSocket(NativeSocket handle, std::shared_ptr<ITransport> transport);
+
    class Operation;
    /**
     * @brief Execute a read while retaining socket ownership across suspension.
@@ -111,12 +134,12 @@ private:
     */
    static Promise<void> WriteImpl(std::shared_ptr<AsyncSocket> self, std::string data);
 
-   SocketReadiness& readiness_;
-   NativeSocket     socket_;
-   std::mutex       mutex_;
-   bool             stopped_{};
-   bool             reading_{};
-   bool             writing_{};
+   std::shared_ptr<ITransport> transport_;
+   NativeSocket                socket_;
+   std::mutex                  mutex_;
+   bool                        stopped_{};
+   bool                        reading_{};
+   bool                        writing_{};
 };
 
 }  // namespace transport

@@ -25,6 +25,7 @@ SOFTWARE.
 #pragma once
 
 #include "NativeSocket.h"
+#include <chrono>
 #include <span>
 #include <utility>
 
@@ -118,6 +119,17 @@ public:
     * @return The native poll result, or a negative value on failure.
     */
    [[nodiscard]] int Poll(std::span<PollDescriptor> descriptors) const;
+
+   /**
+    * @brief Poll the descriptors, blocking at most `timeout` milliseconds.
+    *
+    * @param descriptors Descriptors to poll; their returned event flags are updated in place.
+    * @param timeout Blocking budget; `0` returns immediately, which is how a deadline is honoured.
+    *
+    * @return The native poll result, or a negative value on failure.
+    */
+   [[nodiscard]] int
+   Poll(std::span<PollDescriptor> descriptors, std::chrono::milliseconds timeout) const;
 
    /** @brief Signal the poller to refresh its snapshot. Wake errors are logged. */
    void Wake() const;

@@ -22,6 +22,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
+#include <jspronet/Error.h>
 #include <jspronet/SocketPlatform.h>
 #include <jspronet/SocketReadiness.h>
 
@@ -52,6 +53,8 @@ struct Waiter {
    SocketReadiness::Event                  event_;
    std::shared_ptr<promise::Resolve<void>> resolve_;
    std::shared_ptr<promise::Reject>        reject_;
+   /** @brief Absolute point after which this wait is rejected; epoch means unbounded. */
+   std::chrono::steady_clock::time_point deadline_{};
 };
 
 /** @brief Outcome of one reactor cycle. */
@@ -67,11 +70,13 @@ enum class CycleOutcome {
 /** @brief Descriptors and ids collected for one poll cycle. */
 struct Cycle {
    /** @brief Descriptors handed to `poll`, the wake socket first. */
-   std::vector<SocketPlatform::PollDescriptor> descriptors{};
+   std::vector<SocketPlatform::PollDescriptor> descriptors_{};
    /** @brief Pending waiter ids, aligned with `descriptors[1..]`. */
-   std::vector<std::uint64_t> ids{};
+   std::vector<std::uint64_t> ids_{};
    /** @brief Whether the reactor was asked to stop. */
-   bool stop{};
+   bool stop_{};
+   /** @brief Blocking budget for this cycle, shortened to the nearest waiter deadline. */
+   std::chrono::milliseconds timeout_{1000};
 };
 
 /**
@@ -149,8 +154,10 @@ PollFailure(std::exception_ptr& failure) noexcept(false) {
  * @throws std::bad_alloc if the drain failure cannot be stored.
  */
 CycleOutcome
-DrainWake(SocketPlatform& platform, Cycle const& cycle, std::exception_ptr& failure) noexcept(false) {
-   if (!cycle.descriptors.front().revents) {
+DrainWake(SocketPlatform& platform, Cycle const& cycle, std::exception_ptr& failure) noexcept(
+  false
+) {
+   if (!cycle.descriptors_.front().revents) {
       return CycleOutcome::READY;
    }
 
@@ -221,8 +228,8 @@ public:
     * @param reject Rejection of the wait.
     *
     * @return Whether the poller must be woken. That is only needed when it is already parked in
-    *         `poll`: a running poller takes a fresh snapshot for its next cycle anyway, so waking it
-    *         would cost a syscall for nothing. This is what makes registering N waits cost one wake
+    *         `poll`: a running poller takes a fresh snapshot for its next cycle anyway, so waking
+    * it would cost a syscall for nothing. This is what makes registering N waits cost one wake
     *         instead of N.
     *
     * @throws std::bad_alloc if the wait cannot be stored.
@@ -231,7 +238,8 @@ public:
      NativeSocket                            socket,
      SocketReadiness::Event                  event,
      std::shared_ptr<promise::Resolve<void>> resolve,
-     std::shared_ptr<promise::Reject>        reject
+     std::shared_ptr<promise::Reject>        reject,
+     std::chrono::steady_clock::time_point   deadline = {}
    ) noexcept(false) {
       std::scoped_lock lock{mutex_};
 
@@ -243,10 +251,11 @@ public:
       pending_.emplace(
         next_id_++,
         Waiter{
-          .socket_  = socket,
-          .event_   = event,
-          .resolve_ = std::move(resolve),
-          .reject_  = std::move(reject)
+          .socket_   = socket,
+          .event_    = event,
+          .resolve_  = std::move(resolve),
+          .reject_   = std::move(reject),
+          .deadline_ = deadline
         }
       );
 
@@ -326,25 +335,70 @@ public:
       cv_.notify_all();
 
       if (stopped_) {
-         cycle.stop = true;
+         cycle.stop_ = true;
          return cycle;
       }
 
-      cycle.descriptors.push_back({.fd = wake_socket, .events = POLLIN, .revents = 0});
+      cycle.descriptors_.push_back({.fd = wake_socket, .events = POLLIN, .revents = 0});
+      auto nearest = std::chrono::steady_clock::time_point::max();
       for (auto const& [id, waiter] : pending_) {
-         cycle.descriptors.push_back(
+         cycle.descriptors_.push_back(
            {.fd = waiter.socket_,
             .events =
               static_cast<short>(waiter.event_ == SocketReadiness::Event::READ ? POLLIN : POLLOUT),
             .revents = 0}
          );
-         cycle.ids.push_back(id);
+         cycle.ids_.push_back(id);
+         if (waiter.deadline_ != std::chrono::steady_clock::time_point{}) {
+            nearest = std::min(nearest, waiter.deadline_);
+         }
+      }
+
+      // Wake up in time to reject the nearest deadline, instead of sleeping through it: this is
+      // what turns a registered timeout into an actual bound rather than a best effort.
+      if (nearest != std::chrono::steady_clock::time_point::max()) {
+         auto const remaining = nearest - std::chrono::steady_clock::now();
+         auto const budget    = std::chrono::duration_cast<std::chrono::milliseconds>(remaining);
+         cycle.timeout_       = std::clamp(budget, std::chrono::milliseconds{0}, cycle.timeout_);
       }
 
       // Set under the same lock as the snapshot: a wait registered from here on sees `parked_` and
       // wakes the poller, while one registered before is already covered by this cycle.
       parked_ = true;
       return cycle;
+   }
+
+   /**
+    * @brief Remove the waits whose deadline has passed.
+    *
+    * @return The expired waits, each rejected with `ErrorCode::TIMEOUT`.
+    *
+    * @throws std::bad_alloc if the expired waits cannot be collected.
+    */
+   std::vector<std::pair<Waiter, std::exception_ptr>> TakeExpired() noexcept(false) {
+      std::vector<std::pair<Waiter, std::exception_ptr>> expired{};
+      std::scoped_lock                                   lock{mutex_};
+
+      auto const now = std::chrono::steady_clock::now();
+      for (auto it = pending_.begin(); it != pending_.end();) {
+         if (
+           it->second.deadline_ != std::chrono::steady_clock::time_point{}
+           && it->second.deadline_ <= now
+         ) {
+            expired.emplace_back(
+              std::move(it->second),
+              std::make_exception_ptr(
+                TransportError{ErrorCode::TIMEOUT, "Socket readiness wait timed out"}
+              )
+            );
+
+            it = pending_.erase(it);
+         } else {
+            ++it;
+         }
+      }
+
+      return expired;
    }
 
    /**
@@ -356,18 +410,19 @@ public:
     *
     * @throws std::bad_alloc if the ready waits cannot be collected.
     */
-   std::vector<std::pair<Waiter, std::exception_ptr>>
-   TakeReady(Cycle const& cycle) noexcept(false) {
+   std::vector<std::pair<Waiter, std::exception_ptr>> TakeReady(Cycle const& cycle) noexcept(
+     false
+   ) {
       std::vector<std::pair<Waiter, std::exception_ptr>> ready{};
       std::scoped_lock                                   lock{mutex_};
 
-      for (std::size_t i = 0; i < cycle.ids.size(); ++i) {
-         auto const events = cycle.descriptors[i + 1].revents;
+      for (std::size_t i = 0; i < cycle.ids_.size(); ++i) {
+         auto const events = cycle.descriptors_[i + 1].revents;
          if (!events) {
             continue;
          }
 
-         auto const it = pending_.find(cycle.ids[i]);
+         auto const it = pending_.find(cycle.ids_[i]);
          if (it == pending_.end()) {
             continue;
          }
@@ -434,9 +489,7 @@ public:
    /** @brief Wait until the poller thread has exited. */
    void WaitExited() noexcept {
       std::unique_lock lock{mutex_};
-      cv_.wait(lock, [this] {
-         return exited_;
-      });
+      cv_.wait(lock, [this] { return exited_; });
    }
 
 private:
@@ -519,9 +572,13 @@ public:
     *
     * @throws std::bad_alloc if the wait or its promise cannot be allocated.
     */
-   WPromise<void> Wait(NativeSocket socket, Event event) noexcept(false) {
+   WPromise<void> Wait(
+     NativeSocket                          socket,
+     Event                                 event,
+     std::chrono::steady_clock::time_point deadline
+   ) noexcept(false) {
       auto [promise, resolve, reject] = Promise<void>::Create();
-      if (registry_.Register(socket, event, std::move(resolve), std::move(reject))) {
+      if (registry_.Register(socket, event, std::move(resolve), std::move(reject), deadline)) {
          platform_.Wake();
       }
 
@@ -651,7 +708,7 @@ private:
     * @throws std::bad_alloc if the failure cannot be stored.
     */
    CycleOutcome PollOnce(Cycle& cycle, std::exception_ptr& failure) noexcept(false) {
-      int const result = platform_.Poll(cycle.descriptors);
+      int const result = platform_.Poll(cycle.descriptors_, cycle.timeout_);
 
       // The poller is running again, so registrations no longer need to wake it.
       registry_.MarkAwake();
@@ -661,6 +718,18 @@ private:
       }
 
       return DrainWake(platform_, cycle, failure);
+   }
+
+   /**
+    * @brief Complete every waiter whose deadline has passed, rejecting it with `TIMEOUT`.
+    *
+    * @throws std::bad_alloc if the expired waits cannot be collected.
+    */
+   void CompleteExpired() noexcept(false) {
+      auto expired = registry_.TakeExpired();
+      for (auto& [waiter, error] : expired) {
+         Complete(std::move(waiter), std::move(error));
+      }
    }
 
    /**
@@ -719,7 +788,7 @@ private:
 
       for (;;) {
          auto cycle = registry_.Snapshot(platform_.WakeSocket());
-         if (cycle.stop) {
+         if (cycle.stop_) {
             break;
          }
 
@@ -759,7 +828,17 @@ SocketReadiness::~SocketReadiness() noexcept { impl_->Stop(); }
 WPromise<void>
 SocketReadiness::Wait(NativeSocket socket, Event event) noexcept(false) {
    auto impl = impl_;
-   return impl->Wait(socket, event);
+   return impl->Wait(socket, event, {});
+}
+
+WPromise<void>
+SocketReadiness::Wait(
+  NativeSocket                          socket,
+  Event                                 event,
+  std::chrono::steady_clock::time_point deadline
+) noexcept(false) {
+   auto impl = impl_;
+   return impl->Wait(socket, event, deadline);
 }
 
 void

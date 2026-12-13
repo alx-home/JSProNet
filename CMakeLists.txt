@@ -54,6 +54,7 @@ win32_library(TARGET_NAME JSProNet
         src/AsyncSocket.cpp
         src/SocketPlatform.cpp
         src/SocketReadiness.cpp
+        src/Transport.cpp
         src/HttpRequestParser.cpp
         src/HttpRequestReader.cpp
         src/HttpResponse.cpp
@@ -99,6 +100,7 @@ if(JSPRONET_BUILD_TESTS)
     transport_test(http_request_reader_test HttpRequestReaderTest)
     transport_test(http_response_test HttpResponseTest)
     transport_test(types_test TypesTest)
+    transport_test(robustness_test RobustnessTest)
     transport_test(websocket_protocol_test WebSocketProtocolTest)
     transport_test(transport_integration_test TransportIntegrationTest)
     # Benchmarks are opt-in: built with the tests, never registered with CTest, so CI keeps its

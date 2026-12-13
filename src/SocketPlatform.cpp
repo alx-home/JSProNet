@@ -257,10 +257,18 @@ SocketPlatform::SocketPlatform() {
 
 int
 SocketPlatform::Poll(std::span<PollDescriptor> descriptors) const {
+   return Poll(descriptors, std::chrono::milliseconds{1000});
+}
+
+int
+SocketPlatform::Poll(
+  std::span<PollDescriptor> descriptors,
+  std::chrono::milliseconds timeout
+) const {
 #ifdef _WIN32
-   return WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), 1000);
+   return WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), static_cast<INT>(timeout.count()));
 #else
-   return poll(descriptors.data(), descriptors.size(), 1000);
+   return poll(descriptors.data(), descriptors.size(), static_cast<int>(timeout.count()));
 #endif
 }
 

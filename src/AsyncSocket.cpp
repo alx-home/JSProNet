@@ -22,15 +22,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
-#include <jspronet/SocketPlatform.h>
 #include <jspronet/AsyncSocket.h>
+#include <jspronet/Error.h>
+#include <jspronet/SocketPlatform.h>
 
-#include <algorithm>
-#include <array>
-#include <climits>
-#include <optional>
 #include <stdexcept>
-#include <system_error>
 
 namespace transport {
 
@@ -70,20 +66,28 @@ private:
 
 std::shared_ptr<AsyncSocket>
 AsyncSocket::Adopt(SocketReadiness& readiness, NativeSocket socket) {
-   return std::make_shared<AsyncSocket>(readiness, socket);
+   return Wrap(PlainTransport::Adopt(readiness, socket), socket);
+}
+
+std::shared_ptr<AsyncSocket>
+AsyncSocket::Wrap(std::shared_ptr<ITransport> transport, NativeSocket handle) {
+   struct AsyncSocketEnabler : public AsyncSocket {
+      AsyncSocketEnabler(NativeSocket handle, std::shared_ptr<ITransport> transport)
+         : AsyncSocket(handle, std::move(transport)) {}
+   };
+
+   return std::make_shared<AsyncSocketEnabler>(handle, std::move(transport));
 }
 
 AsyncSocket::AsyncSocket(SocketReadiness& readiness, NativeSocket socket)
-   : readiness_(readiness)
-   , socket_(socket) {
-   if (!SocketPlatform::Valid(socket)) {
-      throw std::invalid_argument("Invalid socket");
-   }
+   : transport_{PlainTransport::Adopt(readiness, socket)}
+   , socket_{socket} {}
 
-   SocketPlatform::Nonblocking(socket);
-}
+AsyncSocket::AsyncSocket(NativeSocket handle, std::shared_ptr<ITransport> transport)
+   : transport_{std::move(transport)}
+   , socket_{handle} {}
 
-AsyncSocket::~AsyncSocket() { SocketPlatform::Close(socket_); }
+AsyncSocket::~AsyncSocket() = default;
 
 WPromise<std::string>
 AsyncSocket::Read() {
@@ -110,90 +114,35 @@ AsyncSocket::Stop() {
       stopped_ = true;
    }
 
-   readiness_.Cancel(socket_);
+   if (transport_) {
+      transport_->Stop();
+   }
 }
 
 Promise<std::string>
 AsyncSocket::ReadImpl(std::shared_ptr<AsyncSocket> self) {
-   // Deliberately not zero-initialised: `recv` fills the first `count` bytes and nothing else is
-   // ever read, so clearing 16 KiB on every read would be pure overhead on the hot path.
-   std::array<char, 16384> buffer;
-   int                     count = 0;
-   {
-      Operation operation{*self, self->reading_};
-
-      for (;;) {
-         std::optional<WPromise<void>> ready;
-         {
-            std::scoped_lock lock{self->mutex_};
-            if (self->stopped_) {
-               throw std::runtime_error("Socket is stopped");
-            }
-
-            count = SocketPlatform::Receive(self->socket_, buffer);
-            if (count >= 0) {
-               break;
-            }
-
-            int const error = SocketPlatform::LastError();
-            if (SocketPlatform::Interrupted(error)) {
-               continue;
-            }
-
-            if (!SocketPlatform::WouldBlock(error)) {
-               throw std::system_error(error, std::system_category(), "socket receive");
-            }
-
-            ready.emplace(self->readiness_.Wait(self->socket_, SocketReadiness::Event::READ));
-         }
-         co_await *ready;
-      }
+   Operation operation{*self, self->reading_};
+   auto      transport = self->transport_;
+   if (!transport) {
+      throw TransportError{ErrorCode::STOPPED, "Socket is stopped"};
    }
-   co_return std::string{buffer.begin(), buffer.begin() + count};
+
+   // The transport owns the staging buffer - it decides the read size from
+   // `Limits::read_buffer_bytes_` - which is what lets a TLS transport hand back decrypted
+   // plaintext instead of raw records, without this layer knowing about records.
+   auto text = co_await transport->ReadString();
+   co_return text;
 }
 
 Promise<void>
 AsyncSocket::WriteImpl(std::shared_ptr<AsyncSocket> self, std::string data) {
-   {
-      Operation   operation{*self, self->writing_};
-      std::size_t offset = 0;
-      while (offset < data.size()) {
-         std::optional<WPromise<void>> ready;
-         {
-            std::scoped_lock lock{self->mutex_};
-            if (self->stopped_) {
-               throw std::runtime_error("Socket is stopped");
-            }
-
-            int const length =
-              static_cast<int>(std::min(data.size() - offset, std::size_t{INT_MAX}));
-            int const count = SocketPlatform::Send(
-              self->socket_, std::span<char const>{data}.subspan(offset, length)
-            );
-
-            if (count > 0) {
-               offset += static_cast<std::size_t>(count);
-               continue;
-            }
-
-            if (count == 0) {
-               throw std::runtime_error("Socket send made no progress");
-            }
-
-            int const error = SocketPlatform::LastError();
-            if (SocketPlatform::Interrupted(error)) {
-               continue;
-            }
-
-            if (!SocketPlatform::WouldBlock(error)) {
-               throw std::system_error(error, std::system_category(), "socket send");
-            }
-
-            ready.emplace(self->readiness_.Wait(self->socket_, SocketReadiness::Event::WRITE));
-         }
-         co_await *ready;
-      }
+   Operation operation{*self, self->writing_};
+   auto      transport = self->transport_;
+   if (!transport) {
+      throw TransportError{ErrorCode::STOPPED, "Socket is stopped"};
    }
+
+   co_await transport->Write(std::span<char const>{data});
 }
 
 }  // namespace transport
