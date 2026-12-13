@@ -220,7 +220,10 @@ public:
     * @param resolve Resolution of the wait.
     * @param reject Rejection of the wait.
     *
-    * @return Whether the wait was registered; when it was not, `reject` has been called.
+    * @return Whether the poller must be woken. That is only needed when it is already parked in
+    *         `poll`: a running poller takes a fresh snapshot for its next cycle anyway, so waking it
+    *         would cost a syscall for nothing. This is what makes registering N waits cost one wake
+    *         instead of N.
     *
     * @throws std::bad_alloc if the wait cannot be stored.
     */
@@ -248,7 +251,7 @@ public:
       );
 
       ++revision_;
-      return true;
+      return parked_;
    }
 
    /**
@@ -256,12 +259,14 @@ public:
     *
     * @param socket Socket whose waits should be cancelled.
     * @param revision Receives the revision that no longer contains them.
+    * @param wake Receives whether the poller must be woken to observe that revision.
     *
     * @return The removed waits.
     *
     * @throws std::bad_alloc if the removed waits cannot be collected.
     */
-   std::vector<Waiter> TakeCancelled(NativeSocket socket, std::uint64_t& revision) noexcept(false) {
+   std::vector<Waiter>
+   TakeCancelled(NativeSocket socket, std::uint64_t& revision, bool& wake) noexcept(false) {
       std::vector<Waiter> cancelled{};
       std::scoped_lock    lock{mutex_};
 
@@ -275,7 +280,14 @@ public:
       }
 
       revision = ++revision_;
+      wake     = parked_;
       return cancelled;
+   }
+
+   /** @brief Mark the poller as running again, after `poll` returned. */
+   void MarkAwake() noexcept {
+      std::scoped_lock lock{mutex_};
+      parked_ = false;
    }
 
    /**
@@ -329,6 +341,9 @@ public:
          cycle.ids.push_back(id);
       }
 
+      // Set under the same lock as the snapshot: a wait registered from here on sees `parked_` and
+      // wakes the poller, while one registered before is already covered by this cycle.
+      parked_ = true;
       return cycle;
    }
 
@@ -462,6 +477,8 @@ private:
    bool                                      stopped_{};
    bool                                      finished_{};
    bool                                      exited_{};
+   /** @brief Whether the poller is blocked (or about to block) in `poll`. Guarded by `mutex_`. */
+   bool parked_{};
 };
 
 }  // namespace
@@ -520,9 +537,13 @@ public:
     */
    void Cancel(NativeSocket socket) noexcept(false) {
       std::uint64_t       revision{};
-      std::vector<Waiter> cancelled = registry_.TakeCancelled(socket, revision);
+      bool                wake{};
+      std::vector<Waiter> cancelled = registry_.TakeCancelled(socket, revision, wake);
 
-      platform_.Wake();
+      if (wake) {
+         platform_.Wake();
+      }
+
       registry_.WaitForRevision(revision);
 
       for (auto& waiter : cancelled) {
@@ -630,7 +651,12 @@ private:
     * @throws std::bad_alloc if the failure cannot be stored.
     */
    CycleOutcome PollOnce(Cycle& cycle, std::exception_ptr& failure) noexcept(false) {
-      if (platform_.Poll(cycle.descriptors) < 0) {
+      int const result = platform_.Poll(cycle.descriptors);
+
+      // The poller is running again, so registrations no longer need to wake it.
+      registry_.MarkAwake();
+
+      if (result < 0) {
          return PollFailure(failure);
       }
 

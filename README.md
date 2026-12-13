@@ -61,7 +61,7 @@ If you can write a JSProCpp coroutine, you can write a JSProNet server.
 
 ### Fast, and measured
 
-The promise layer costs little because it does little: a wait is one poll registration and one coroutine resume, not a chain of heap-allocated callbacks. On Release, x86-64, a full asynchronous round trip over loopback takes about **14 us of wall time and 14 us of CPU** (so one core carries ~71 000 of them per second), a 2 KiB HTTP request parses at **1.4 GiB/s**, a 4 KiB response serializes at **13.6 GiB/s**, a WebSocket handshake costs **0.78 us** and queueing a 1 KiB masked frame costs **0.42 us**. These are the same order as the fastest C++ HTTP parsers, the figures are reproducible with the bundled `transport_benchmark`, and CPU time is measured rather than estimated — see [Performance](#performance).
+The promise layer costs little because it does little: a wait that can be satisfied immediately is one `recv` and one coroutine resume, a wait that blocks is one poll wake and one cross-thread dispatch. On Release, x86-64, a 2 KiB HTTP request parses at **1.4 GiB/s**, a 4 KiB response serializes at **13.6 GiB/s**, a WebSocket handshake costs **0.78 us**, queueing a 1 KiB masked frame costs **0.42 us**, and a single-threaded round trip over loopback costs **13 us** (about **25 us** when the read genuinely has to wait for the poller). These are the same order as the fastest C++ HTTP parsers, the figures are reproducible with the bundled `transport_benchmark`, and CPU time is measured alongside wall time rather than estimated - see [Performance](#performance).
 
 
 ## At a glance
@@ -879,28 +879,34 @@ This library is fast where it matters, and the design is the reason: a request i
 | `WebSocketProtocol::Feed`, 1 KiB text frame | 2.17 us | 2.22 us | 451 k/s | 0.45 GiB/s |
 | `WebSocketProtocol::QueueText`, 1 KiB payload (masked) | 0.42 us | 0.42 us | 2.4 M/s | **2.4 GiB/s** |
 | `HttpResponse::Serialize`, 4 KiB body | 0.30 us | 0.30 us | 3.4 M/s | **13.6 GiB/s** |
-| `AsyncSocket` round trip, 64 B echo | 13.9 us | 14.1 us | 71 k/s | 1 echo per round trip |
+| `AsyncSocket` round trip, 64 B echo | 13.2 us | 13.3 us | 75 k/s | 1 echo per round trip |
 | `AsyncSocket` round trip, 16 KiB echo | 17.5 us | 17.6 us | 57 k/s | 1 echo per round trip |
+| `AsyncSocket` read, data already buffered | 5.9 us | 6.5 us | 153 k/s | send + recv, no wait |
+| `AsyncSocket` read, socket **not** ready | 25.4 us | 24-43 us | 19-41 k/s | one poller wake + dispatch |
+| `SocketReadiness`, 64 sockets ready at once, per socket | 9.2 us | 13-19 us | 52-79 k/s | 1 of 64 in one poll cycle |
 
 **CPU is measured, not assumed.** The benchmark reports the CPU time the operating system charges the process (`GetProcessTimes` / `CLOCK_PROCESS_CPUTIME_ID`) alongside wall-clock, so each row states how much CPU one operation actually consumes, and "per core" is the throughput a single fully busy core sustains (`1 / cpu`). Two things follow from the numbers:
 
-- **CPU per operation equals wall time per operation** (`cpu/wall` between 0.98 and 1.03 in every row). For the in-memory operations that is the expected result. For the socket round trip it is the important one: the asynchronous path costs one core's worth of time and **does not burn a second core spinning**, because a wait that can be satisfied immediately never registers with the poller and never wakes another thread. The fast path is a direct `recv`/`send` plus a coroutine resume.
-- **Nothing is idling in a poll loop.** A round trip that has to actually wait for readiness does pay a poller wake, but the measured round trips are served from the socket buffers, so 14 us is the cost of the path itself. At 14 us per round trip and 14 us of CPU, one core can carry about **71 000 round trips per second**.
+- **For the in-memory operations, CPU per operation equals wall time per operation** (`cpu/wall` between 0.98 and 1.03). Parsing, serializing and framing cost exactly what they measure - no hidden second thread, no allocator storm.
+- **For the asynchronous path the ratio exceeds 1, and that is the honest cost of the design.** A wait that can be satisfied immediately never leaves the calling thread: `cpu/wall` stays at 1.00 and the operation costs 5.9 us. A wait that actually blocks costs ~25 us of CPU instead, because the poller thread wakes, returns from `poll`, and dispatches the completion to a pool worker, which wakes a second thread. That hand-off, not the protocol code, is what an event costs.
 
-The CPU column is validated by the benchmark itself: before reporting, it asserts that a 50 ms sleep charges no CPU and a 50 ms spin charges CPU, so a change that breaks the accounting fails instead of quietly printing zeros.
+The "64 sockets at once" row is the throughput figure that matters for a server: **about 9 us of wall and 13-19 us of CPU per readiness event when 64 sockets become readable in the same poll cycle**, so roughly **52 000-79 000 events per second per core** in this configuration. That is the library's weakest dimension, and it is worth being explicit about why: the promise design deliberately runs every continuation on the pool rather than inline on the poller, which keeps application code free of locking and makes shutdown deterministic, but it pays a cross-thread wake for every completion. A loop that invokes callbacks inline on its own thread avoids that wake and will beat this on pure event throughput; it will not give you `co_await` without a strand.
+
+The CPU column is validated by the benchmark itself: before reporting, it asserts that a 50 ms sleep charges no CPU and a 50 ms spin charges CPU, so a change that breaks the accounting fails instead of quietly printing zeros. The async rows are also the noisiest in the table (`cpu/wall` between 1.0 and 2.1 across runs), because a completion burst that lasts tens of microseconds is close to the operating system's CPU-accounting granularity - treat those as orders of magnitude, not precise figures.
 
 In context:
 
 - **HTTP parsing at 1.4 GiB/s and response serialization at 13.6 GiB/s put this library in the same class as the fastest C/C++ HTTP parsers** (picohttpparser and llhttp measure around 1-2 GB/s), and several times ahead of general-purpose C++ frameworks whose HTTP layer allocates per header and copies the body through intermediate strings. Both numbers are essentially memory bandwidth: the parser never copies the request, and `Serialize()` performs a single, exactly-sized allocation, so its throughput is `memcpy` speed.
 - **A WebSocket handshake costs 0.78 us, of which the SHA-1 is a hard floor**: it is one block of hashing plus a 20-byte Base64. That is fast enough that connection setup is invisible next to the TCP round trip that precedes it.
 - **`QueueText` at 2.4 GiB/s** is what lets one thread fan out to many sockets: queueing a frame is a single masked copy, with no intermediate buffer.
-- **A full asynchronous round trip costs ~14 us over loopback**, promise, poller and two syscalls included, and consumes the same ~14 us of CPU. That is the same order as the event loops this library is meant to replace (libuv-class loops measure 10-20 us on loopback), with the difference that here the continuation is an ordinary coroutine rather than a chain of callbacks.
+- **A full asynchronous round trip costs ~13 us over loopback** when the data is buffered, and consumes the same CPU. Read that number for what it is: the write and the read resolve inline, so the measured path is the promise + coroutine resume + two syscalls, with **no poller wake and no thread hand-off**. A round trip that genuinely has to wait for readiness costs about **25 us**, of which the extra ~20 us is the cross-thread completion hand-off. Within those scopes the numbers are comparable to the event loops this library is meant to replace (libuv-class loops measure 10-20 us on loopback including the loop wake); the difference is that here the continuation is an ordinary coroutine rather than a chain of callbacks, and the trade is the wake described above.
 - **`WebSocketProtocol::Feed` at 0.45 GiB/s is the one moderate number**, and it is bounded by the underlying `wslay` decoder, which unmasks frames byte by byte. Replacing it would mean re-implementing close, ping and continuation handling, so it is documented rather than worked around. It is still far ahead of what a browser sends to a local add-on, and it costs 2.2 us of CPU per 1 KiB frame.
 
 Two of these figures come from optimisations that are easy to overlook, and both were found by measuring:
 
 - `HttpResponse::Serialize` used to append without reserving, so a large body made the result string grow by doubling, copying everything already written; it now sizes the response first. **452 ns -> 294 ns** for a 4 KiB body.
 - `WebSocketHandshake::Digest` used to open and close a BCrypt algorithm provider on every handshake - several times the cost of hashing 24 bytes; it now hashes with the predefined SHA-1 handle and without copying the key into a temporary vector. **1.21 us -> 0.78 us**.
+- The poller now wakes itself only when it is actually parked in `poll`. A registration that happens while it is running is picked up by the next snapshot anyway, so waiting on N sockets costs one wake instead of N. Measured on 64 sockets becoming ready together: **716 us -> 624 us per batch**.
 
 How to reproduce: `transport_benchmark` is built with the tests but deliberately not registered with CTest, so it never lengthens a normal run.
 
@@ -909,7 +915,29 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DJSPRONET_BUILD_TESTS=ON
 cmake --build build --target transport_benchmark --config Release
 ./build/transport_benchmark --benchmark-samples 100 --benchmark-resamples 300000   # wall clock
 ./build/transport_benchmark "[cpu]"                                               # CPU time
+./build/transport_benchmark "[promise]"                                           # promise layer
 ```
+
+### What the promise layer costs
+
+The library is built on [JSProCpp](https://github.com/alx-home/JSProCpp) promises, so their cost is part of the story. The benchmark replaces the global allocation operators to count heap traffic, and verifies the counter with a self-check before reporting:
+
+| Operation | Wall | CPU | Allocations | Bytes |
+| --- | --- | --- | --- | --- |
+| `Promise<void>` create + resolve, no waiter | 0.29 us | 0.29 us | **5** | 568 B |
+| `Promise<int>::Resolve(41)` | 0.33 us | 0.33 us | **6** | 572 B |
+| `co_await` a pre-resolved promise | 0.50 us | 0.51 us | **15** | 1.4 KB |
+| Create, `co_await`, resolve: one full wait | 0.79 us | 0.78 us | **13** | 1.5 KB |
+| One `Then` hop on a resolved promise | 0.35 us | 0.36 us | **6** | 572 B |
+| Copy a promise handle | **0.03 us** | 0.03 us | **0** | 0 B |
+
+Read against the transport numbers above:
+
+- **A full wait costs 0.79 us, which is ~6 % of a buffered 13 us round trip and ~3 % of a 25 us blocking one.** The socket, the syscalls and the cross-thread dispatch dominate by an order of magnitude; the promise layer is not where the time goes.
+- **Copying a handle is free**: 30 ns and zero allocations, because `WPromise` is a shared handle over the promise state. Passing promises around - into a pool, into a completion, out of a `Then` - costs a refcount, not a heap block.
+- **The cost is allocations, not logic.** Every allocation is ~50-60 ns here, so 5-15 of them explain most of the measured time. A `co_await` on an already-resolved promise still allocates its coroutine frame and resolver state (15 allocations), which is the one number in this table worth improving: pooling coroutine frames or merging the resolver's `shared_ptr`s would remove it. It is invisible at socket latencies and would matter only if the transport were driven in-memory.
+
+One usage note that cost real debugging time: **destroying a `WPromise` that was never resolved blocks in `~WPromise()`**, which waits for the promise to complete. Create a promise, decide not to use it, and the destructor hangs. Store it, resolve it, or `Detach()` it - this is what the `[[nodiscard("Either store this promise or call Detach()")]]` on `Then`/`Catch`/`Finally` is warning about.
 
 The loopback rows are sensitive to the host, the scheduler and virtualisation, and vary by tens of percent between runs on a shared machine; the in-memory rows are stable to a few percent. The CPU counters are quantised by the operating system (about 15 ms on Windows), which is why each measurement runs until a fixed amount of CPU has accumulated instead of timing a single call. Both are measured in Release: never compare against a sanitizer or Debug run. When the environment forbids loopback connections (many CI sandboxes do) the loopback rows report a skip rather than a failure, so the in-memory numbers stay available everywhere.
 

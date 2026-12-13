@@ -38,11 +38,14 @@ SOFTWARE.
 
 #include <chrono>
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
+#include <cstdlib>
 #include <functional>
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -58,6 +61,135 @@ SOFTWARE.
 #   include <arpa/inet.h>
 #   include <sys/socket.h>
 #endif
+
+namespace allocation_probe {
+
+/** @brief Live heap allocations, maintained by the replaced global operators below. */
+extern std::atomic<std::size_t> live_allocations;
+/** @brief Bytes held by live heap allocations. */
+extern std::atomic<std::size_t> live_bytes;
+/** @brief Number of allocation calls made while tracking was enabled. */
+extern std::atomic<std::size_t> total_allocations;
+/** @brief Bytes requested while tracking was enabled. */
+extern std::atomic<std::size_t> total_bytes;
+/** @brief Whether allocations are being counted. */
+extern std::atomic<bool> tracking;
+
+}  // namespace allocation_probe
+
+namespace allocation_probe {
+
+std::atomic<std::size_t> live_allocations{0};
+std::atomic<std::size_t> live_bytes{0};
+std::atomic<std::size_t> total_allocations{0};
+std::atomic<std::size_t> total_bytes{0};
+std::atomic<bool>        tracking{false};
+
+/**
+ * @brief Size of the header the replaced operators keep in front of each block.
+ *
+ * `malloc` returns storage aligned for any fundamental type on Windows x64 and glibc, so reserving a
+ * 16 byte header preserves that alignment for the pointer handed back to the caller.
+ */
+constexpr std::size_t kHeader = 16;
+
+/** @brief Record an allocation, if counting is on. */
+void
+Record(std::size_t size) noexcept {
+   if (tracking.load(std::memory_order_relaxed)) {
+      live_allocations.fetch_add(1, std::memory_order_relaxed);
+      live_bytes.fetch_add(size, std::memory_order_relaxed);
+      total_allocations.fetch_add(1, std::memory_order_relaxed);
+      total_bytes.fetch_add(size, std::memory_order_relaxed);
+   }
+}
+
+/** @brief Record a deallocation, if counting is on. */
+void
+Release(std::size_t size) noexcept {
+   if (tracking.load(std::memory_order_relaxed)) {
+      live_allocations.fetch_sub(1, std::memory_order_relaxed);
+      live_bytes.fetch_sub(size, std::memory_order_relaxed);
+   }
+}
+
+}  // namespace allocation_probe
+
+// The standard offers these as replaceable functions; replacing them here is what lets the benchmark
+// state how many heap allocations a promise costs, instead of guessing from timings.
+void*
+operator new(std::size_t size) {
+   auto* block = static_cast<std::byte*>(std::malloc(size + allocation_probe::kHeader));
+   if (!block) {
+      throw std::bad_alloc{};
+   }
+
+   *reinterpret_cast<std::size_t*>(block) = size;
+   allocation_probe::Record(size);
+   return block + allocation_probe::kHeader;
+}
+
+void*
+operator new[](std::size_t size) {
+   return operator new(size);
+}
+
+void
+operator delete(void* pointer) noexcept {
+   if (!pointer) {
+      return;
+   }
+
+   auto* block = static_cast<std::byte*>(pointer) - allocation_probe::kHeader;
+   auto  size  = *reinterpret_cast<std::size_t*>(block);
+   allocation_probe::Release(size);
+   std::free(block);
+}
+
+void
+operator delete[](void* pointer) noexcept {
+   operator delete(pointer);
+}
+
+void
+operator delete(void* pointer, std::size_t) noexcept {
+   operator delete(pointer);
+}
+
+void
+operator delete[](void* pointer, std::size_t) noexcept {
+   operator delete(pointer);
+}
+
+void*
+operator new(std::size_t size, std::align_val_t) {
+   return operator new(size);
+}
+
+void*
+operator new[](std::size_t size, std::align_val_t) {
+   return operator new(size);
+}
+
+void
+operator delete(void* pointer, std::align_val_t) noexcept {
+   operator delete(pointer);
+}
+
+void
+operator delete[](void* pointer, std::align_val_t) noexcept {
+   operator delete(pointer);
+}
+
+void
+operator delete(void* pointer, std::size_t, std::align_val_t) noexcept {
+   operator delete(pointer);
+}
+
+void
+operator delete[](void* pointer, std::size_t, std::align_val_t) noexcept {
+   operator delete(pointer);
+}
 
 namespace {
 
@@ -189,10 +321,53 @@ public:
       return std::exchange(client_, transport::SocketPlatform::INVALID);
    }
 
+   /** @brief Client-side handle, kept for sending on the peer exactly as a remote client would. */
+   [[nodiscard]] transport::NativeSocket Client() const noexcept { return client_; }
+
+   /** @brief Server-side handle, kept when a test needs the raw descriptor. */
+   [[nodiscard]] transport::NativeSocket Server() const noexcept { return server_; }
+
 private:
    transport::NativeSocket listener_{transport::SocketPlatform::INVALID};
    transport::NativeSocket client_{transport::SocketPlatform::INVALID};
    transport::NativeSocket server_{transport::SocketPlatform::INVALID};
+};
+
+/** @brief Many loopback connections, kept as raw handles for poller-throughput measurement. */
+class ConcurrentConnections {
+public:
+   /**
+    * @brief Open `count` loopback connections.
+    *
+    * @param count Number of connections.
+    */
+   explicit ConcurrentConnections(std::size_t count) {
+      pairs_.reserve(count);
+      servers_.reserve(count);
+
+      for (std::size_t i = 0; i < count; ++i) {
+         auto pair = std::make_unique<StreamPair>();
+         servers_.push_back(pair->Server());
+         pairs_.push_back(std::move(pair));
+      }
+   }
+
+   /** @brief Server-side handle of one connection, owned by this object. */
+   [[nodiscard]] transport::NativeSocket Server(std::size_t index) const noexcept {
+      return servers_[index];
+   }
+
+   /** @brief Client-side handle of one connection, owned by this object. */
+   [[nodiscard]] transport::NativeSocket Client(std::size_t index) const noexcept {
+      return pairs_[index]->Client();
+   }
+
+   /** @brief Number of connections. */
+   [[nodiscard]] std::size_t Size() const noexcept { return servers_.size(); }
+
+private:
+   std::vector<std::unique_ptr<StreamPair>> pairs_{};
+   std::vector<transport::NativeSocket>     servers_{};
 };
 
 /** @brief Block until a promise settles, so a benchmark can time one whole round trip. */
@@ -274,6 +449,113 @@ QueueTextOnce() {
 std::size_t
 SerializeOnce() {
    return MakeResponse().Serialize().size();
+}
+
+/** @brief Await one promise, so the coroutine plumbing is part of the measured body. */
+Promise<void>
+AwaitInner(WPromise<void> inner) {
+   co_await inner;
+}
+
+/** @brief Create a promise, await it, then resolve it: one JSProNet wait, both ends. */
+void
+PromiseWait() {
+   auto [promise, resolve, reject] = Promise<void>::Create();
+   static_cast<void>(reject);
+
+   WPromise<void> waiter{[inner = std::move(promise)]() { return AwaitInner(std::move(inner)); }};
+   static_cast<void>((*resolve)());
+   waiter.WaitDone();
+}
+
+/** @brief Create a promise and resolve it with no waiter attached. */
+void
+PromiseCreateResolve() {
+   auto [promise, resolve, reject] = Promise<void>::Create();
+   static_cast<void>(promise);
+   static_cast<void>(reject);
+   static_cast<void>((*resolve)());
+}
+
+/**
+ * @brief Await one value promise and return its value.
+ *
+ * @param inner Promise to await.
+ *
+ * @return The promise's value.
+ */
+template <class T>
+Promise<T>
+AwaitValue(WPromise<T> inner) {
+   co_return co_await inner;
+}
+
+/** @brief A promise resolved once, reused so await and copy rows measure only their own cost. */
+WPromise<int> const&
+ResolvedPromise() {
+   static WPromise<int> const promise = Promise<int>::Resolve(41);
+   return promise;
+}
+
+/** @brief Create and destroy one resolved value promise. */
+std::size_t
+PromiseResolveValue() {
+   auto promise = Promise<int>::Resolve(41);
+   return static_cast<std::size_t>(promise.Value());
+}
+
+/** @brief Await an already-resolved value promise and read the value back. */
+std::size_t
+PromiseAwaitResolved() {
+   WPromise<int> waiter{[inner = ResolvedPromise()]() { return AwaitValue(inner); }};
+   waiter.WaitDone();
+   return static_cast<std::size_t>(waiter.Value());
+}
+
+/** @brief One `Then` hop on an already-resolved promise. */
+std::size_t
+PromiseThenOnce() {
+   auto chained = ResolvedPromise().Then([](int const& value) { return value + 1; });
+   chained.WaitDone();
+   return static_cast<std::size_t>(chained.Value());
+}
+
+/** @brief Copy and destroy a resolved promise handle, which only touches the shared state count. */
+std::size_t
+PromiseCopyOnce() {
+   WPromise<int> copy{ResolvedPromise()};
+   return static_cast<std::size_t>(copy.Value());
+}
+
+/** @brief Allocations and bytes attributed to one measured body. */
+struct AllocationCount {
+   /** @brief Number of `operator new` calls. */
+   std::size_t allocations{};
+   /** @brief Bytes requested from `operator new`. */
+   std::size_t bytes{};
+};
+
+/**
+ * @brief Count the allocations a body performs.
+ *
+ * @param body Body to run once.
+ *
+ * @return Allocations and bytes the body requested.
+ */
+template <class BODY>
+AllocationCount
+CountAllocations(BODY&& body) {
+   auto const before_allocations = allocation_probe::total_allocations.load();
+   auto const before_bytes       = allocation_probe::total_bytes.load();
+
+   allocation_probe::tracking = true;
+   body();
+   allocation_probe::tracking = false;
+
+   return AllocationCount{
+     .allocations = allocation_probe::total_allocations.load() - before_allocations,
+     .bytes       = allocation_probe::total_bytes.load() - before_bytes,
+   };
 }
 
 /** @brief Wall-clock and CPU time consumed while running a measured body. */
@@ -386,11 +668,12 @@ MeasureCpu(std::function<void()> const& body) {
    return timing;
 }
 
-/** @brief Print one CPU-measurement row, normalised per iteration. */
+/** @brief Print one CPU-measurement row, normalised per iteration and per unit of work. */
 void
-ReportCpuRow(std::string_view name, CpuTiming const& timing) {
+ReportCpuRow(std::string_view name, CpuTiming const& timing, std::size_t units = 1) {
    auto const per_iteration = [&](std::chrono::nanoseconds total) {
-      return static_cast<double>(total.count()) / static_cast<double>(timing.iterations);
+      return static_cast<double>(total.count())
+             / (static_cast<double>(timing.iterations) * static_cast<double>(units));
    };
 
    auto const wall    = per_iteration(timing.wall);
@@ -412,6 +695,23 @@ ReportCpuHeader() {
    Catch::cout() << std::left << std::setw(42) << "benchmark" << std::right << std::setw(12)
                  << "wall ns" << std::setw(12) << "cpu ns" << std::setw(10) << "cpu/wall"
                  << std::setw(12) << "thread ns" << std::setw(14) << "ops/core-s" << '\n';
+}
+
+/** @brief Print one promise-layer row: time, CPU and the allocations the operation performed. */
+void
+ReportPromiseRow(std::string_view name, CpuTiming const& timing, AllocationCount const what) {
+   auto const per_iteration = [&](std::chrono::nanoseconds total) {
+      return static_cast<double>(total.count()) / static_cast<double>(timing.iterations);
+   };
+
+   auto const wall    = per_iteration(timing.wall);
+   auto const process = per_iteration(timing.process);
+
+   Catch::cout() << std::left << std::setw(42) << name << std::right << std::fixed
+                 << std::setprecision(1) << std::setw(12) << wall << std::setw(12) << process
+                 << std::setprecision(2) << std::setw(10) << (wall > 0 ? process / wall : 0.0)
+                 << std::setprecision(1) << std::setw(8) << static_cast<double>(what.allocations)
+                 << std::setw(9) << static_cast<double>(what.bytes) << '\n';
 }
 
 }  // namespace
@@ -538,4 +838,154 @@ TEST_CASE("CPU usage per operation", "[cpu][benchmark]") {
 
    client->Stop();
    server->Stop();
+}
+
+TEST_CASE("Cold readiness wait and poller throughput", "[benchmark]") {
+   constexpr std::size_t kSockets = 64;
+
+   Pool<true, 2>               pool{"cold path pool"};
+   transport::SocketReadiness  readiness{pool};
+   std::unique_ptr<StreamPair> pair;
+   try {
+      pair = std::make_unique<StreamPair>();
+   } catch (LoopbackUnavailable const& error) {
+      SKIP("loopback connections are not permitted here: " << error.what());
+   }
+
+   auto server    = transport::AsyncSocket::Adopt(readiness, pair->ReleaseServer());
+   auto client_fd = pair->Client();
+
+   auto const send_bytes = [&](std::size_t size) {
+      std::string const payload(size, 'q');
+      static_cast<void>(transport::SocketPlatform::Send(
+        client_fd, std::span<char const>{payload.data(), payload.size()}
+      ));
+   };
+
+   // Fast path: the bytes are already buffered, so `recv` succeeds on the first try and the
+   // coroutine never yields. This is what the loopback echo benchmark above actually measures.
+   BENCHMARK("AsyncSocket read, data already buffered") {
+      send_bytes(64);
+      auto read = server->Read();
+      read.WaitDone();
+      return read.Value().size();
+   };
+
+   // Cold path: the read parks on the poller, so the measurement covers the real asynchronous
+   // machinery - poller wake, poll return, completion dispatch to the pool, coroutine resume.
+   BENCHMARK("AsyncSocket read, socket not ready (poller wake)") {
+      auto read = server->Read();
+      send_bytes(64);
+      read.WaitDone();
+      return read.Value().size();
+   };
+
+   auto connections = std::make_unique<ConcurrentConnections>(kSockets);
+   auto const batch = [&] {
+      std::vector<WPromise<void>> waits{};
+      waits.reserve(connections->Size());
+      for (std::size_t i = 0; i < connections->Size(); ++i) {
+         waits.push_back(readiness.Wait(
+           connections->Server(i), transport::SocketReadiness::Event::READ
+         ));
+      }
+
+      for (std::size_t i = 0; i < connections->Size(); ++i) {
+         char const      byte = 'z';
+         auto const      sent = transport::SocketPlatform::Send(
+           connections->Client(i), std::span<char const>{&byte, 1}
+         );
+         static_cast<void>(sent);
+      }
+
+      for (auto& wait : waits) {
+         wait.WaitDone();
+      }
+
+      for (std::size_t i = 0; i < connections->Size(); ++i) {
+         char       buffer{};
+         auto const drained =
+           transport::SocketPlatform::Receive(connections->Server(i), std::span<char>{&buffer, 1});
+         static_cast<void>(drained);
+      }
+   };
+
+   BENCHMARK("SocketReadiness batch, 64 sockets ready at once") { batch(); };
+
+   Catch::cout() << "\nCPU cost of the asynchronous path\n";
+   ReportCpuHeader();
+   ReportCpuRow("AsyncSocket read, data already buffered", MeasureCpu([&] {
+                   send_bytes(64);
+                   auto read = server->Read();
+                   read.WaitDone();
+                }));
+   ReportCpuRow("AsyncSocket read, poller wake", MeasureCpu([&] {
+                   auto read = server->Read();
+                   send_bytes(64);
+                   read.WaitDone();
+                }));
+   ReportCpuRow("SocketReadiness batch, 64 sockets", MeasureCpu(batch), kSockets);
+
+   // The batch row is divided by the socket count, so it is the cost of one readiness completion
+   // when 64 sockets become readable in the same poll cycle.
+   Catch::cout() << "(batch row is per socket: one poll cycle served " << kSockets << ")\n\n";
+
+   server->Stop();
+}
+
+TEST_CASE("JSProCpp promise layer", "[promise][benchmark]") {
+   // The allocation counter uses the replaced global operators, so prove it sees exactly one
+   // allocation before reporting anything derived from it.
+   {
+      auto const before = allocation_probe::total_allocations.load();
+      allocation_probe::tracking = true;
+      {
+         auto probe = std::make_unique<int>(7);
+         static_cast<void>(probe);
+      }
+      allocation_probe::tracking = false;
+      REQUIRE(allocation_probe::total_allocations.load() - before == 1);
+   }
+
+   Catch::cout() << "\nJSProCpp promise layer, per operation\n";
+   Catch::cout() << std::left << std::setw(42) << "operation" << std::right << std::setw(12)
+                 << "wall ns" << std::setw(12) << "cpu ns" << std::setw(10) << "cpu/wall"
+                 << std::setw(8) << "allocs" << std::setw(9) << "bytes" << '\n';
+
+   ReportPromiseRow(
+     "Create + resolve, no waiter",
+     MeasureCpu([] { PromiseCreateResolve(); }),
+     CountAllocations([] { PromiseCreateResolve(); })
+   );
+   ReportPromiseRow(
+     "Promise<int>::Resolve(41)",
+     MeasureCpu([] { static_cast<void>(PromiseResolveValue()); }),
+     CountAllocations([] { static_cast<void>(PromiseResolveValue()); })
+   );
+   ReportPromiseRow(
+     "Create + co_await + resolve (one wait)",
+     MeasureCpu([] { PromiseWait(); }),
+     CountAllocations([] { PromiseWait(); })
+   );
+   ReportPromiseRow(
+     "co_await a pre-resolved promise",
+     MeasureCpu([] { static_cast<void>(PromiseAwaitResolved()); }),
+     CountAllocations([] { static_cast<void>(PromiseAwaitResolved()); })
+   );
+   ReportPromiseRow(
+     "Then hop on a pre-resolved promise",
+     MeasureCpu([] { static_cast<void>(PromiseThenOnce()); }),
+     CountAllocations([] { static_cast<void>(PromiseThenOnce()); })
+   );
+   ReportPromiseRow(
+     "WPromise copy of a pre-resolved promise",
+     MeasureCpu([] { static_cast<void>(PromiseCopyOnce()); }),
+     CountAllocations([] { static_cast<void>(PromiseCopyOnce()); })
+   );
+
+   BENCHMARK("Promise wait: create, await, resolve") { PromiseWait(); };
+   BENCHMARK("co_await an already-resolved promise") { return PromiseAwaitResolved(); };
+   BENCHMARK("Then hop on a resolved promise") { return PromiseThenOnce(); };
+
+   Catch::cout() << "\n";
 }
