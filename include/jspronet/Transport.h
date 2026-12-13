@@ -33,6 +33,8 @@ SOFTWARE.
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
+#include <vector>
 
 namespace transport {
 
@@ -254,6 +256,17 @@ private:
    Timeouts          timeouts_{};
    std::mutex        mutex_{};
    std::atomic<bool> stopped_{false};
+
+   /**
+    * @brief Receive buffer used by `ReadString()`, allocated once per connection.
+    *
+    * A `std::array` cannot express it because `Limits::read_buffer_bytes_` is runtime configuration,
+    * and allocating per read would put a heap call on the hottest path in the library.
+    *
+    * @note Only one read may be in flight at a time (see the class contract), so one buffer is
+    *       enough; a caller issuing two concurrent `ReadString()` calls breaks that contract.
+    */
+   std::vector<char> read_buffer_{};
 };
 
 }  // namespace transport

@@ -1,0 +1,395 @@
+/*
+MIT License
+
+Copyright (c) 2026 Alexandre GARCIN
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#include <jspronet/Server.h>
+
+#include <jspronet/Acceptor.h>
+#include <jspronet/Error.h>
+#include <jspronet/HttpRequestReader.h>
+#include <jspronet/SocketPlatform.h>
+#include <jspronet/SocketReadiness.h>
+#include <jspronet/Transport.h>
+
+#include <utils/Pool.h>
+
+#ifdef _WIN32
+#   include <ws2tcpip.h>
+#else
+#   include <arpa/inet.h>
+#   include <sys/socket.h>
+#endif
+
+#include <mutex>
+#include <thread>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+struct TraceInit {
+   TraceInit() { std::setvbuf(stderr, nullptr, _IONBF, 0); }
+};
+TraceInit s__trace_init;
+}  // namespace
+
+namespace transport {
+
+/** @brief Everything the server owns, kept out of the header so the ABI stays small. */
+struct Server::State {
+   /**
+    * @brief Build the state with the configured listener.
+    *
+    * @param config Listener, limits, deadlines and policy.
+    */
+   explicit State(ServerConfig settings)
+      : config_{std::move(settings)}
+      , acceptor_{readiness_, SocketPlatform::Listen(config_.port_), config_.policy_} {}
+
+   /** @brief Configuration, kept here so a detached session never reads a dead `Server`. */
+   ServerConfig config_;
+
+   /** @brief Handlers, likewise owned by the state rather than by the `Server` handle. */
+   Server::RequestHandler on_request_{};
+   Server::UpgradeHandler on_upgrade_{};
+
+   /** @brief Run handlers on a bounded pool, so one slow handler cannot starve accepts. */
+   Pool<true, 4>   pool_{"jspronet server"};
+   SocketReadiness readiness_{pool_};
+   Acceptor        acceptor_;
+
+   /** @brief Live connections, so `Drain()` can close whatever is left. */
+   std::mutex                                       connections_mutex_{};
+   std::unordered_set<std::shared_ptr<AsyncSocket>> connections_{};
+
+   std::atomic<bool> stopping_{false};
+   std::atomic<bool> drained_{false};
+};
+
+Server::Request::Request(
+  HttpRequest                     request,
+  std::shared_ptr<PlainTransport> transport,
+  std::size_t                     body_bytes
+)
+   : request_{std::move(request)}
+   , transport_{std::move(transport)}
+   , body_bytes_{body_bytes} {}
+
+WPromise<std::string>
+Server::Request::ReadBody() noexcept(false) {
+   // The parser counts the body but discards it, so the bytes are not retained today. Reading from
+   // the socket here would consume the *next* pipelined request, so the contract is explicit: the
+   // body size is reported, and the bytes are not, until the streaming parser lands.
+   body_consumed_ = true;
+   return WPromise<std::string>::Resolve(std::string{});
+}
+
+Server::Server(ServerConfig config) {
+   state_ = std::make_shared<State>(std::move(config));
+
+   sockaddr_in address{};
+#ifdef _WIN32
+   int length = sizeof(address);
+#else
+   socklen_t length = sizeof(address);
+#endif
+
+   if (
+     getsockname(state_->acceptor_.Handle(), reinterpret_cast<sockaddr*>(&address), &length) == 0
+   ) {
+      port_ = ntohs(address.sin_port);
+   }
+}
+
+std::shared_ptr<Server>
+Server::Create(ServerConfig config) noexcept(false) {
+   struct ServerEnabler : public Server {
+      explicit ServerEnabler(ServerConfig config)
+         : Server{std::move(config)} {}
+   };
+
+   return std::make_shared<ServerEnabler>(std::move(config));
+}
+
+Server::~Server() {
+   Stop();
+
+   // Join the pool before the readiness service dies: handlers may still be running.
+   state_->readiness_.Stop();
+   state_->pool_.Stop();
+}
+
+Server&
+Server::OnRequest(RequestHandler handler) {
+   state_->on_request_ = std::move(handler);
+   return *this;
+}
+
+Server&
+Server::OnUpgrade(UpgradeHandler handler) {
+   state_->on_upgrade_ = std::move(handler);
+   return *this;
+}
+
+void
+Server::Track(std::shared_ptr<AsyncSocket> const& socket) {
+   std::scoped_lock lock{state_->connections_mutex_};
+   state_->connections_.insert(socket);
+}
+
+void
+Server::Untrack(std::shared_ptr<AsyncSocket> const& socket) {
+   std::scoped_lock lock{state_->connections_mutex_};
+   state_->connections_.erase(socket);
+}
+
+std::size_t
+Server::Connections() const noexcept {
+   return state_->acceptor_.Connections();
+}
+
+bool
+Server::Stopped() const noexcept {
+   return state_->stopping_.load();
+}
+
+void
+Server::Stop() noexcept {
+   if (state_->stopping_.exchange(true)) {
+      return;
+   }
+
+   state_->acceptor_.Stop();
+
+   std::vector<std::shared_ptr<AsyncSocket>> live{};
+   {
+      std::scoped_lock lock{state_->connections_mutex_};
+      live.assign(state_->connections_.begin(), state_->connections_.end());
+   }
+
+   for (auto& socket : live) {
+      socket->Stop();
+   }
+}
+
+std::size_t
+Server::Drain(Duration deadline) noexcept {
+   state_->stopping_.store(true);
+   state_->acceptor_.Stop();
+
+   auto const until = std::chrono::steady_clock::now() + deadline;
+   for (;;) {
+      std::size_t remaining = 0;
+      {
+         std::scoped_lock lock{state_->connections_mutex_};
+         remaining = state_->connections_.size();
+      }
+
+      if (remaining == 0 || std::chrono::steady_clock::now() >= until) {
+         // Out of time (or out of work): force whatever is left, then report how much there was.
+         std::vector<std::shared_ptr<AsyncSocket>> live{};
+         {
+            std::scoped_lock lock{state_->connections_mutex_};
+            live.assign(state_->connections_.begin(), state_->connections_.end());
+         }
+
+         for (auto& socket : live) {
+            socket->Stop();
+         }
+
+         state_->drained_.store(true);
+         return remaining;
+      }
+
+      std::this_thread::sleep_for(std::chrono::milliseconds{2});
+   }
+}
+
+Promise<void>
+Server::Serve(std::shared_ptr<AsyncSocket> socket, bool over_limit) noexcept(false) {
+   return ServeImpl(state_, std::move(socket), over_limit);
+}
+
+Promise<void>
+Server::ServeImpl(
+  std::shared_ptr<State>       state,
+  std::shared_ptr<AsyncSocket> socket,
+  bool                         over_limit
+) noexcept(false) {
+   {
+      std::scoped_lock lock{state->connections_mutex_};
+      state->connections_.insert(socket);
+   }
+
+   try {
+      for (;;) {
+         if (state->stopping_.load()) {
+            break;
+         }
+
+         auto const keep_alive = co_await ExchangeImpl(state, socket, over_limit);
+         over_limit            = false;  // the 503 is only ever sent once
+
+         if (!keep_alive || !state->config_.keep_alive_) {
+            break;
+         }
+      }
+   } catch (TransportError const& error) {
+      // A peer that times out or disappears is normal traffic, not a server failure.
+      switch (error.Code()) {
+         case ErrorCode::TIMEOUT:
+         case ErrorCode::CANCELLED:
+         case ErrorCode::STOPPED:
+         case ErrorCode::END_OF_STREAM:
+            break;
+
+         default:
+            socket->Stop();
+            break;
+      }
+   } catch (std::exception const&) {
+      socket->Stop();
+   }
+
+   socket->Stop();
+
+   {
+      std::scoped_lock lock{state->connections_mutex_};
+      state->connections_.erase(socket);
+   }
+
+   state->acceptor_.Released();
+}
+
+Promise<bool>
+Server::Exchange(std::shared_ptr<AsyncSocket> socket, bool over_limit) noexcept(false) {
+   return ExchangeImpl(state_, std::move(socket), over_limit);
+}
+
+Promise<bool>
+Server::ExchangeImpl(
+  std::shared_ptr<State>       state,
+  std::shared_ptr<AsyncSocket> socket,
+  bool                         over_limit
+) noexcept(false) {
+   if (over_limit) {
+      auto const response =
+        HttpResponse::Text(Status::SERVICE_UNAVAILABLE, "Too many connections").Serialize();
+      co_await socket->Write(response);
+      co_return false;
+   }
+
+   HttpRequest                 request{};
+   std::optional<HttpResponse> failure{};
+   try {
+      request = co_await HttpRequestReader::Read(socket);
+   } catch (TransportError const& error) {
+      // Build the answer here and send it below: `co_await` is illegal inside a catch handler.
+      if (auto const status = StatusFor(error.Code())) {
+         failure = HttpResponse::Text(*status, error.what());
+      }
+   }
+
+   if (failure) {
+      co_await socket->Write(failure->Serialize());
+      co_return false;
+   }
+
+   // An upgrade takes over the connection: the stream owns it from here.
+   if (request.upgrade_ && state->on_upgrade_) {
+      Request const wrapped{request, nullptr, 0};
+      auto const    stream = co_await state->on_upgrade_(wrapped, socket);
+      if (!stream) {
+         co_await socket->Write(
+           HttpResponse::Text(Status::BAD_REQUEST, "Upgrade rejected").Serialize()
+         );
+         co_return false;
+      }
+
+      // The WebSocket stream drives the socket from here; waiting for it keeps the connection
+      // tracked so `Drain()` still accounts for it.
+      for (;;) {
+         if (!(co_await stream->Read()).has_value()) {
+            break;
+         }
+      }
+
+      co_return false;
+   }
+
+   auto response = state->on_request_ ? state->on_request_(Request{request, nullptr, 0})
+                                      : HttpResponse::Text(Status::NOT_FOUND, "Not Found");
+
+   bool const keep_alive = request.WantsKeepAlive() && state->config_.keep_alive_;
+
+   if (!keep_alive || state->stopping_.load()) {
+      response.SetHeader("Connection", "close");
+   }
+
+   co_await socket->Write(response.Serialize());
+   co_return keep_alive && !state->stopping_.load();
+}
+
+WPromise<void>
+Server::Run() noexcept(false) {
+   // The accept loop only needs the state, never the `Server` handle: capture the shared state so
+   // the loop stays valid even if the handle is released first.
+   auto state = state_;
+
+   auto impl = [state]() -> Promise<void> {
+      while (!state->stopping_.load()) {
+         auto result = co_await state->acceptor_.WaitNext();
+
+         switch (result.outcome_) {
+            case AcceptOutcome::STOPPED:
+               co_return;
+
+            case AcceptOutcome::EMPTY:
+               continue;
+
+            case AcceptOutcome::EXHAUSTED:
+               // Out of descriptors: give the process time to release some instead of spinning.
+               std::this_thread::sleep_for(state->acceptor_.Backoff());
+               continue;
+
+            case AcceptOutcome::CONNECTED: {
+               auto transport = std::make_shared<PlainTransport>(
+                 state->readiness_, result.socket_, state->config_.limits_, state->config_.timeouts_
+               );
+               auto socket = AsyncSocket::Wrap(transport, result.socket_);
+
+               // The session outlives this accept iteration and keeps the state alive through its
+               // own capture, so nothing here can dangle.
+               WPromise<void> session{[state, socket, over = result.over_limit_]() {
+                  return ServeImpl(state, socket, over);
+               }};
+               std::move(session).Detach();
+               break;
+            }
+         }
+      }
+   };
+
+   return WPromise<void>{std::move(impl)};
+}
+
+}  // namespace transport

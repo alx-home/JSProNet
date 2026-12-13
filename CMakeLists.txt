@@ -59,6 +59,7 @@ src/AsyncSocket.cpp
         src/HttpRequestParser.cpp
         src/HttpRequestReader.cpp
         src/HttpResponse.cpp
+src/Server.cpp
         src/WebSocketHandshake.cpp
         src/WebSocketProtocol.cpp
         src/WebSocketStream.cpp

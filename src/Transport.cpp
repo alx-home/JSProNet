@@ -54,6 +54,11 @@ PlainTransport::PlainTransport(
    }
 
    SocketPlatform::Nonblocking(socket);
+
+   // Allocated once per connection and reused by every `ReadString()`. A fixed `std::array` cannot
+   // be used because the size comes from configuration at runtime, and allocating per read would
+   // cost an allocation on the hottest path in the library.
+   read_buffer_.resize(limits_.read_buffer_bytes_);
 }
 
 PlainTransport::~PlainTransport() { SocketPlatform::Close(socket_); }
@@ -82,13 +87,16 @@ PlainTransport::ReadString() noexcept(false) {
 
 Promise<std::string>
 PlainTransport::ReadStringImpl(std::shared_ptr<PlainTransport> self) {
-   // The transport sizes its own staging buffer, so a TLS transport can return decrypted plaintext
-   // and the layer above never sees a record.
-   std::size_t const       capacity = self->limits_.read_buffer_bytes_;
-   std::unique_ptr<char[]> buffer{new char[capacity]};
-   auto const              count = co_await self->Read(std::span<char>{buffer.get(), capacity});
+   // The transport owns the staging buffer - it decides the read size from
+   // `Limits::read_buffer_bytes_` - which is what lets a TLS transport hand back decrypted
+   // plaintext instead of raw records, without this layer knowing about records.
+   //
+   // The buffer is a member, not a local: it is allocated once per connection in the constructor,
+   // so a read costs one allocation (the returned string) instead of two.
+   auto const count =
+     co_await self->Read(std::span<char>{self->read_buffer_.data(), self->read_buffer_.size()});
 
-   co_return std::string{buffer.get(), count};
+   co_return std::string{self->read_buffer_.data(), count};
 }
 
 Promise<std::size_t>
