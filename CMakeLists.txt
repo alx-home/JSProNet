@@ -3,9 +3,13 @@ project(JSProNet LANGUAGES C CXX)
 
 include(FetchContent)
 if(NOT TARGET alx-home::jsprocpp)
+    # Pinned to a commit so the sanitizer jobs see the same library as a release build. It has to
+    # be recent enough to carry both the Handle/trampoline fix for the `-fsanitize=vptr` downcast
+    # (Handle.inl) and the cpp_utils Pool pin that constructs its dispatcher's done_/dispatch_cv_
+    # before starting the thread (otherwise ThreadSanitizer reports a race in every pool).
     FetchContent_Declare(jsprocpp
         GIT_REPOSITORY https://github.com/alx-home/JSProCpp.git
-        GIT_TAG 4f6803ec1c4f8f3922cefe972791f7043e6ab3ad)
+        GIT_TAG 86e029e38b5e0b8878d0242d7c31e61a5d4a32ca)
     FetchContent_MakeAvailable(jsprocpp)
 endif()
 
