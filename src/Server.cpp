@@ -45,13 +45,6 @@ SOFTWARE.
 #include <unordered_set>
 #include <vector>
 
-namespace {
-struct TraceInit {
-   TraceInit() { std::setvbuf(stderr, nullptr, _IONBF, 0); }
-};
-TraceInit s__trace_init;
-}  // namespace
-
 namespace transport {
 
 /** @brief Everything the server owns, kept out of the header so the ABI stays small. */
@@ -280,13 +273,26 @@ Server::ServeImpl(
    state->acceptor_.Released();
 }
 
-Promise<bool>
+WPromise<bool>
 Server::Exchange(std::shared_ptr<AsyncSocket> socket, bool over_limit) noexcept(false) {
    return ExchangeImpl(state_, std::move(socket), over_limit);
 }
 
-Promise<bool>
+WPromise<bool>
 Server::ExchangeImpl(
+  std::shared_ptr<State>       state,
+  std::shared_ptr<AsyncSocket> socket,
+  bool                         over_limit
+) noexcept(false) {
+   // A coroutine cannot return `WPromise`, and `co_await` on a bare `Promise` is unsupported by the
+   // promise library, so the body stays a `Promise` coroutine and this wraps it in a handle.
+   auto task = [state, socket, over_limit]() { return ExchangeBody(state, socket, over_limit); };
+
+   return WPromise<bool>{std::move(task)};
+}
+
+Promise<bool>
+Server::ExchangeBody(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
   bool                         over_limit

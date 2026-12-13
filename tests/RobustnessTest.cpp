@@ -428,19 +428,79 @@ TEST_CASE("Server binds, reports its port and drains cleanly", "[server]") {
 
    running.WaitDone();
 }
+TEST_CASE("Server answers a request, honours Connection: close and drains", "[server]") {
+   // End-to-end through the façade: real listener, real client, full accept → read → handler →
+   // write path. This is the test that found the `co_await`-on-bare-`Promise` crash in the
+   // exchange, which is precisely the kind of failure only an end-to-end case catches.
+   transport::ServerConfig config{};
+   config.port_ = 0;
 
-#if 0  // TODO(server-exchange): diagnose the SIGSEGV in the first request exchange.
-// The façade above binds, runs and drains. What is not yet proven is the request path: a client that
-// connects and sends `GET / HTTP/1.1` makes the process die with SIGSEGV inside the session, before
-// any handler trace runs, so the fault is between the accept loop handing the socket to `ServeImpl`
-// and `HttpRequestReader::Read` returning. Prime suspects, in order:
-//   1. `AsyncSocket::Wrap` + `PlainTransport` lifetime: the session coroutine captures both, but the
-//      socket is inserted into `state->connections` afterwards, so a fast failure path could drop the
-//      last reference while `Read` is suspended.
-//   2. The detached `WPromise` session racing `Server::~Server`, which stops the readiness service
-//      while a session still holds a poll registration.
-//   3. `Pool<true,4>` dispatching a completion for a session whose coroutine frame was already
-//      destroyed by `Detach()`.
-// Reproduce with: robustness_test "[server]" and a debugger attached.
-TEST_CASE("Server answers requests, keeps connections alive and drains", "[server]") { /* ... */ }
-#endif
+   auto server = transport::Server::Create(config);
+   REQUIRE(server->Port() != 0);
+
+   server->OnRequest([](transport::Server::Request const& request) {
+      if (request.Target() == "/missing") {
+         return transport::HttpResponse::Text(transport::Status::NOT_FOUND, "Not Found");
+      }
+
+      return transport::HttpResponse::Text(transport::Status::OK, "hello");
+   });
+
+   auto const running = server->Run();
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = htons(server->Port());
+
+   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+   REQUIRE(transport::SocketPlatform::Valid(client));
+   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+
+   auto const exchange_once = [&](std::string_view request) {
+      std::size_t sent = 0;
+      while (sent < request.size()) {
+         auto const count =
+           send(client, request.data() + sent, static_cast<int>(request.size() - sent), 0);
+         if (count <= 0) {
+            return std::string{};
+         }
+         sent += static_cast<std::size_t>(count);
+      }
+
+      std::string response{};
+      auto const  deadline = std::chrono::steady_clock::now() + 10s;
+      while (response.find("\r\n\r\n") == std::string::npos
+             && std::chrono::steady_clock::now() < deadline) {
+         char       buffer[4096];
+         auto const count = recv(client, buffer, sizeof(buffer), 0);
+         if (count > 0) {
+            response.append(buffer, static_cast<std::size_t>(count));
+         } else {
+            std::this_thread::sleep_for(1ms);
+         }
+      }
+
+      return response;
+   };
+
+   auto const first = exchange_once("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+   REQUIRE(first.starts_with("HTTP/1.1 200 OK\r\n"));
+   REQUIRE(first.find("hello") != std::string::npos);
+   REQUIRE(first.find("Connection: close") == std::string::npos);
+
+   // Keep-alive: the same connection serves a second request with a different answer.
+   auto const second = exchange_once("GET /missing HTTP/1.1\r\nHost: h\r\n\r\n");
+   REQUIRE(second.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+   // `Connection: close` is echoed so the peer knows not to reuse the socket.
+   auto const third = exchange_once("GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+   REQUIRE(third.starts_with("HTTP/1.1 200 OK\r\n"));
+   REQUIRE(third.find("Connection: close") != std::string::npos);
+
+   transport::SocketPlatform::Close(client);
+   REQUIRE(server->Drain(2s) <= 1);
+   REQUIRE(server->Stopped());
+
+   running.WaitDone();
+}

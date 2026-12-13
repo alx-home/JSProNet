@@ -257,9 +257,9 @@ private:
     * @return A promise resolved when the connection is finished.
     */
    static Promise<void> ServeImpl(
-     std::shared_ptr<State>  state,
+     std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
-     bool                    over_limit
+     bool                         over_limit
    ) noexcept(false);
 
    /**
@@ -271,10 +271,29 @@ private:
     *
     * @return `false` when the connection must close.
     */
-   static Promise<bool> ExchangeImpl(
-     std::shared_ptr<State>  state,
+   static Promise<bool> ExchangeBody(
+     std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
-     bool                    over_limit
+     bool                         over_limit
+   ) noexcept(false);
+
+   /**
+    * @brief Awaitable form of `ExchangeBody`.
+    *
+    * A coroutine cannot return `WPromise` directly, and `co_await` on a bare `Promise` is not
+    * supported by the promise library, so the two are kept apart: the body is a `Promise` coroutine
+    * and this is the handle callers await.
+    *
+    * @param state Server state.
+    * @param socket Connection to serve.
+    * @param over_limit Whether to answer 503 without reading further requests.
+    *
+    * @return A promise handle resolved with `true` to keep the connection open.
+    */
+   static WPromise<bool> ExchangeImpl(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     bool                         over_limit
    ) noexcept(false);
 
    /**
@@ -285,12 +304,11 @@ private:
     *
     * @return `false` when the connection must close.
     */
-   Promise<bool> Exchange(std::shared_ptr<AsyncSocket> socket, bool over_limit) noexcept(false);
+   WPromise<bool> Exchange(std::shared_ptr<AsyncSocket> socket, bool over_limit) noexcept(false);
 
    /** @brief Register and unregister a live connection for draining. */
    void Track(std::shared_ptr<AsyncSocket> const& socket);
    void Untrack(std::shared_ptr<AsyncSocket> const& socket);
-
 
    /**
     * @brief Shared so a session coroutine that outlives this handle cannot touch freed memory.
