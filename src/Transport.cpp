@@ -39,10 +39,16 @@ PlainTransport::Adopt(SocketReadiness& readiness, NativeSocket socket) noexcept(
    return std::make_shared<PlainTransport>(readiness, socket);
 }
 
-PlainTransport::PlainTransport(SocketReadiness& readiness, NativeSocket socket, Limits limits)
+PlainTransport::PlainTransport(
+  SocketReadiness& readiness,
+  NativeSocket     socket,
+  Limits           limits,
+  Timeouts         timeouts
+)
    : readiness_{readiness}
    , socket_{socket}
-   , limits_{std::move(limits)} {
+   , limits_{std::move(limits)}
+   , timeouts_{std::move(timeouts)} {
    if (!SocketPlatform::Valid(socket)) {
       throw std::invalid_argument("Invalid socket");
    }
@@ -109,7 +115,9 @@ PlainTransport::ReadImpl(std::shared_ptr<PlainTransport> self, std::span<char> b
             throw std::system_error(error, std::system_category(), "socket receive");
          }
 
-         ready.emplace(self->readiness_.Wait(self->socket_, SocketReadiness::Event::READ));
+         ready.emplace(self->readiness_.Wait(
+           self->socket_, SocketReadiness::Event::READ, self->Deadline(self->timeouts_.header_)
+         ));
       }
       co_await *ready;
    }
@@ -152,7 +160,13 @@ PlainTransport::WriteImpl(std::shared_ptr<PlainTransport> self, std::span<char c
             throw std::system_error(error, std::system_category(), "socket send");
          }
 
-         ready.emplace(self->readiness_.Wait(self->socket_, SocketReadiness::Event::WRITE));
+         // The write deadline is per stall, not per write: a large transfer that keeps making
+         // progress must not be killed by a total budget.
+         ready.emplace(self->readiness_.Wait(
+           self->socket_,
+           SocketReadiness::Event::WRITE,
+           self->Deadline(self->timeouts_.write_stall_)
+         ));
       }
       co_await *ready;
    }

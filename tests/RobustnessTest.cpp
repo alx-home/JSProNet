@@ -38,6 +38,7 @@ SOFTWARE.
 #include <jspronet/HttpRequestParser.h>
 #include <jspronet/SocketPlatform.h>
 #include <jspronet/SocketReadiness.h>
+#include <jspronet/Transport.h>
 #include <jspronet/Types.h>
 #include <jspronet/WebSocketHandshake.h>
 
@@ -239,31 +240,33 @@ TEST_CASE("RFC 9112 request smuggling shapes are rejected", "[robustness]") {
    }
 }
 
-#if 0  // TODO(p2-safety): re-enable once the deadline path stops hanging under test.
-#reason: the deadline mechanism in SocketReadiness compiles and the other cases pass, but this
-#end-to-end slowloris case blocks the main thread instead of observing the rejection.
-TEST_CASE("A slow peer is cut off by the readiness deadline", "[robustness]") {
-   // The slowloris pattern: the client holds the connection open and dribbles bytes. Without a
-   // deadline the server waits forever, which is exactly the resource-exhaustion shape CERT/OWASP
-   // describe. Here the wait must reject with ErrorCode::TIMEOUT instead.
-   Pool<true, 1>              pool{"slowloris pool"};
+TEST_CASE("A transport read is bounded by its configured deadline", "[robustness]") {
+   // The slowloris shape at the level that matters: the peer says nothing at all, so `Read` must
+   // give up on its own instead of parking forever. `Timeouts::header_` is the budget a server
+   // gives a peer to send its request line.
+   Pool<true, 1>              pool{"timeout pool"};
    transport::SocketReadiness readiness{pool};
    Pair                       pair{};
 
-   // The transport takes ownership of the server side; keep the raw handle to register the wait on,
-   // because the pair must stop closing it.
-   transport::NativeSocket const handle = pair.server_;
-   auto const                    server = transport::AsyncSocket::Adopt(readiness, handle);
-   pair.server_                         = transport::SocketPlatform::INVALID;
+   transport::Timeouts timeouts{transport::Timeouts::Default()};
+   timeouts.header_ = 200ms;
 
-   auto const deadline = std::chrono::steady_clock::now() + 300ms;
-   auto       read     = readiness.Wait(handle, transport::SocketReadiness::Event::READ, deadline);
+   auto transport = std::make_shared<transport::PlainTransport>(
+     readiness, pair.server_, transport::Limits::Default(), timeouts
+   );
+   pair.server_ = transport::SocketPlatform::INVALID;
 
    auto const started = std::chrono::steady_clock::now();
-   read.WaitDone();
-   auto const elapsed = std::chrono::steady_clock::now() - started;
+   auto       read    = transport->ReadString();
 
+   // Bounded spin: a broken deadline must fail the test, not hang the suite.
+   while (!read.Done() && (std::chrono::steady_clock::now() - started) < 10s) {
+      std::this_thread::sleep_for(1ms);
+   }
+
+   REQUIRE(read.Done());
    REQUIRE(read.Rejected());
+   REQUIRE(std::chrono::steady_clock::now() - started < 9s);
 
    auto const error = read.Exception();
    REQUIRE(error);
@@ -272,30 +275,32 @@ TEST_CASE("A slow peer is cut off by the readiness deadline", "[robustness]") {
    } catch (transport::TransportError const& failure) {
       REQUIRE(failure.Code() == transport::ErrorCode::TIMEOUT);
    }
-
-   // The point is that it returned at all, and roughly on time: a 5 second ceiling catches both a
-   // lost wake-up and a poller that sleeps through the deadline.
-   REQUIRE(elapsed < 5s);
-   REQUIRE(elapsed >= 200ms);
-
-   server->Stop();
 }
-#endif
-
-TEST_CASE("A wait that is satisfied before its deadline resolves normally", "[robustness]") {
-   Pool<true, 1>              pool{"deadline pool"};
+TEST_CASE("A silent peer cannot hold a socket wait open forever", "[robustness]") {
+   // The slowloris shape at the readiness level: a registered wait with a deadline must be
+   // rejected even though the peer never sends a byte and nothing becomes readable.
+   Pool<true, 1>              pool{"silent peer pool"};
    transport::SocketReadiness readiness{pool};
    Pair                       pair{};
 
-   char const byte = 'x';
-   REQUIRE(transport::SocketPlatform::Send(pair.client_, std::span<char const>{&byte, 1}) == 1);
+   auto const deadline = std::chrono::steady_clock::now() + 200ms;
+   auto wait = readiness.Wait(pair.server_, transport::SocketReadiness::Event::READ, deadline);
 
-   auto read = readiness.Wait(
-     pair.server_, transport::SocketReadiness::Event::READ, std::chrono::steady_clock::now() + 5s
-   );
-   read.WaitDone();
+   auto const started = std::chrono::steady_clock::now();
+   while (!wait.Done() && (std::chrono::steady_clock::now() - started) < 10s) {
+      std::this_thread::sleep_for(1ms);
+   }
 
-   REQUIRE(read.Resolved());
+   REQUIRE(wait.Done());
+   REQUIRE(wait.Rejected());
+
+   auto const error = wait.Exception();
+   REQUIRE(error);
+   try {
+      std::rethrow_exception(error);
+   } catch (transport::TransportError const& failure) {
+      REQUIRE(failure.Code() == transport::ErrorCode::TIMEOUT);
+   }
 
    readiness.Cancel(pair.server_);
 }

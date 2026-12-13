@@ -266,7 +266,9 @@ SocketPlatform::Poll(
   std::chrono::milliseconds timeout
 ) const {
 #ifdef _WIN32
-   return WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), static_cast<INT>(timeout.count()));
+   return WSAPoll(
+     descriptors.data(), static_cast<ULONG>(descriptors.size()), static_cast<INT>(timeout.count())
+   );
 #else
    return poll(descriptors.data(), descriptors.size(), static_cast<int>(timeout.count()));
 #endif

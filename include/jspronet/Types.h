@@ -109,7 +109,8 @@ enum class Status : std::uint16_t {
  *
  * @return The code as sent on the wire.
  */
-[[nodiscard]] constexpr std::uint16_t ToCode(Status status) noexcept {
+[[nodiscard]] constexpr std::uint16_t
+ToCode(Status status) noexcept {
    return static_cast<std::uint16_t>(status);
 }
 
@@ -120,70 +121,133 @@ enum class Status : std::uint16_t {
  *
  * @return The canonical reason phrase, or a generic one for codes outside the named set.
  */
-[[nodiscard]] constexpr std::string_view ReasonPhrase(Status status) noexcept {
+[[nodiscard]] constexpr std::string_view
+ReasonPhrase(Status status) noexcept {
    switch (status) {
-      case Status::CONTINUE: return "Continue";
-      case Status::SWITCHING_PROTOCOLS: return "Switching Protocols";
-      case Status::PROCESSING: return "Processing";
-      case Status::EARLY_HINTS: return "Early Hints";
-      case Status::OK: return "OK";
-      case Status::CREATED: return "Created";
-      case Status::ACCEPTED: return "Accepted";
-      case Status::NON_AUTHORITATIVE_INFORMATION: return "Non-Authoritative Information";
-      case Status::NO_CONTENT: return "No Content";
-      case Status::RESET_CONTENT: return "Reset Content";
-      case Status::PARTIAL_CONTENT: return "Partial Content";
-      case Status::MULTI_STATUS: return "Multi-Status";
-      case Status::ALREADY_REPORTED: return "Already Reported";
-      case Status::IM_USED: return "IM Used";
-      case Status::MULTIPLE_CHOICES: return "Multiple Choices";
-      case Status::MOVED_PERMANENTLY: return "Moved Permanently";
-      case Status::FOUND: return "Found";
-      case Status::SEE_OTHER: return "See Other";
-      case Status::NOT_MODIFIED: return "Not Modified";
-      case Status::USE_PROXY: return "Use Proxy";
-      case Status::TEMPORARY_REDIRECT: return "Temporary Redirect";
-      case Status::PERMANENT_REDIRECT: return "Permanent Redirect";
-      case Status::BAD_REQUEST: return "Bad Request";
-      case Status::UNAUTHORIZED: return "Unauthorized";
-      case Status::PAYMENT_REQUIRED: return "Payment Required";
-      case Status::FORBIDDEN: return "Forbidden";
-      case Status::NOT_FOUND: return "Not Found";
-      case Status::METHOD_NOT_ALLOWED: return "Method Not Allowed";
-      case Status::NOT_ACCEPTABLE: return "Not Acceptable";
-      case Status::PROXY_AUTHENTICATION_REQUIRED: return "Proxy Authentication Required";
-      case Status::REQUEST_TIMEOUT: return "Request Timeout";
-      case Status::CONFLICT: return "Conflict";
-      case Status::GONE: return "Gone";
-      case Status::LENGTH_REQUIRED: return "Length Required";
-      case Status::PRECONDITION_FAILED: return "Precondition Failed";
-      case Status::CONTENT_TOO_LARGE: return "Content Too Large";
-      case Status::URI_TOO_LONG: return "URI Too Long";
-      case Status::UNSUPPORTED_MEDIA_TYPE: return "Unsupported Media Type";
-      case Status::RANGE_NOT_SATISFIABLE: return "Range Not Satisfiable";
-      case Status::EXPECTATION_FAILED: return "Expectation Failed";
-      case Status::IM_A_TEAPOT: return "I'm a teapot";
-      case Status::MISDIRECTED_REQUEST: return "Misdirected Request";
-      case Status::UNPROCESSABLE_CONTENT: return "Unprocessable Content";
-      case Status::LOCKED: return "Locked";
-      case Status::FAILED_DEPENDENCY: return "Failed Dependency";
-      case Status::TOO_EARLY: return "Too Early";
-      case Status::UPGRADE_REQUIRED: return "Upgrade Required";
-      case Status::PRECONDITION_REQUIRED: return "Precondition Required";
-      case Status::TOO_MANY_REQUESTS: return "Too Many Requests";
-      case Status::REQUEST_HEADER_FIELDS_TOO_LARGE: return "Request Header Fields Too Large";
-      case Status::UNAVAILABLE_FOR_LEGAL_REASONS: return "Unavailable For Legal Reasons";
-      case Status::INTERNAL_SERVER_ERROR: return "Internal Server Error";
-      case Status::NOT_IMPLEMENTED: return "Not Implemented";
-      case Status::BAD_GATEWAY: return "Bad Gateway";
-      case Status::SERVICE_UNAVAILABLE: return "Service Unavailable";
-      case Status::GATEWAY_TIMEOUT: return "Gateway Timeout";
-      case Status::HTTP_VERSION_NOT_SUPPORTED: return "HTTP Version Not Supported";
-      case Status::VARIANT_ALSO_NEGOTIATES: return "Variant Also Negotiates";
-      case Status::INSUFFICIENT_STORAGE: return "Insufficient Storage";
-      case Status::LOOP_DETECTED: return "Loop Detected";
-      case Status::NOT_EXTENDED: return "Not Extended";
-      case Status::NETWORK_AUTHENTICATION_REQUIRED: return "Network Authentication Required";
+      case Status::CONTINUE:
+         return "Continue";
+      case Status::SWITCHING_PROTOCOLS:
+         return "Switching Protocols";
+      case Status::PROCESSING:
+         return "Processing";
+      case Status::EARLY_HINTS:
+         return "Early Hints";
+      case Status::OK:
+         return "OK";
+      case Status::CREATED:
+         return "Created";
+      case Status::ACCEPTED:
+         return "Accepted";
+      case Status::NON_AUTHORITATIVE_INFORMATION:
+         return "Non-Authoritative Information";
+      case Status::NO_CONTENT:
+         return "No Content";
+      case Status::RESET_CONTENT:
+         return "Reset Content";
+      case Status::PARTIAL_CONTENT:
+         return "Partial Content";
+      case Status::MULTI_STATUS:
+         return "Multi-Status";
+      case Status::ALREADY_REPORTED:
+         return "Already Reported";
+      case Status::IM_USED:
+         return "IM Used";
+      case Status::MULTIPLE_CHOICES:
+         return "Multiple Choices";
+      case Status::MOVED_PERMANENTLY:
+         return "Moved Permanently";
+      case Status::FOUND:
+         return "Found";
+      case Status::SEE_OTHER:
+         return "See Other";
+      case Status::NOT_MODIFIED:
+         return "Not Modified";
+      case Status::USE_PROXY:
+         return "Use Proxy";
+      case Status::TEMPORARY_REDIRECT:
+         return "Temporary Redirect";
+      case Status::PERMANENT_REDIRECT:
+         return "Permanent Redirect";
+      case Status::BAD_REQUEST:
+         return "Bad Request";
+      case Status::UNAUTHORIZED:
+         return "Unauthorized";
+      case Status::PAYMENT_REQUIRED:
+         return "Payment Required";
+      case Status::FORBIDDEN:
+         return "Forbidden";
+      case Status::NOT_FOUND:
+         return "Not Found";
+      case Status::METHOD_NOT_ALLOWED:
+         return "Method Not Allowed";
+      case Status::NOT_ACCEPTABLE:
+         return "Not Acceptable";
+      case Status::PROXY_AUTHENTICATION_REQUIRED:
+         return "Proxy Authentication Required";
+      case Status::REQUEST_TIMEOUT:
+         return "Request Timeout";
+      case Status::CONFLICT:
+         return "Conflict";
+      case Status::GONE:
+         return "Gone";
+      case Status::LENGTH_REQUIRED:
+         return "Length Required";
+      case Status::PRECONDITION_FAILED:
+         return "Precondition Failed";
+      case Status::CONTENT_TOO_LARGE:
+         return "Content Too Large";
+      case Status::URI_TOO_LONG:
+         return "URI Too Long";
+      case Status::UNSUPPORTED_MEDIA_TYPE:
+         return "Unsupported Media Type";
+      case Status::RANGE_NOT_SATISFIABLE:
+         return "Range Not Satisfiable";
+      case Status::EXPECTATION_FAILED:
+         return "Expectation Failed";
+      case Status::IM_A_TEAPOT:
+         return "I'm a teapot";
+      case Status::MISDIRECTED_REQUEST:
+         return "Misdirected Request";
+      case Status::UNPROCESSABLE_CONTENT:
+         return "Unprocessable Content";
+      case Status::LOCKED:
+         return "Locked";
+      case Status::FAILED_DEPENDENCY:
+         return "Failed Dependency";
+      case Status::TOO_EARLY:
+         return "Too Early";
+      case Status::UPGRADE_REQUIRED:
+         return "Upgrade Required";
+      case Status::PRECONDITION_REQUIRED:
+         return "Precondition Required";
+      case Status::TOO_MANY_REQUESTS:
+         return "Too Many Requests";
+      case Status::REQUEST_HEADER_FIELDS_TOO_LARGE:
+         return "Request Header Fields Too Large";
+      case Status::UNAVAILABLE_FOR_LEGAL_REASONS:
+         return "Unavailable For Legal Reasons";
+      case Status::INTERNAL_SERVER_ERROR:
+         return "Internal Server Error";
+      case Status::NOT_IMPLEMENTED:
+         return "Not Implemented";
+      case Status::BAD_GATEWAY:
+         return "Bad Gateway";
+      case Status::SERVICE_UNAVAILABLE:
+         return "Service Unavailable";
+      case Status::GATEWAY_TIMEOUT:
+         return "Gateway Timeout";
+      case Status::HTTP_VERSION_NOT_SUPPORTED:
+         return "HTTP Version Not Supported";
+      case Status::VARIANT_ALSO_NEGOTIATES:
+         return "Variant Also Negotiates";
+      case Status::INSUFFICIENT_STORAGE:
+         return "Insufficient Storage";
+      case Status::LOOP_DETECTED:
+         return "Loop Detected";
+      case Status::NOT_EXTENDED:
+         return "Not Extended";
+      case Status::NETWORK_AUTHENTICATION_REQUIRED:
+         return "Network Authentication Required";
    }
 
    return "Unknown";
@@ -196,7 +260,8 @@ enum class Status : std::uint16_t {
  *
  * @return 1 to 5.
  */
-[[nodiscard]] constexpr unsigned StatusClass(Status status) noexcept {
+[[nodiscard]] constexpr unsigned
+StatusClass(Status status) noexcept {
    return ToCode(status) / 100;
 }
 
@@ -207,8 +272,10 @@ enum class Status : std::uint16_t {
  *
  * @return True for 1xx, 204 and 304.
  */
-[[nodiscard]] constexpr bool IsBodyless(Status status) noexcept {
-   return (StatusClass(status) == 1) || status == Status::NO_CONTENT || status == Status::NOT_MODIFIED;
+[[nodiscard]] constexpr bool
+IsBodyless(Status status) noexcept {
+   return (StatusClass(status) == 1) || status == Status::NO_CONTENT
+          || status == Status::NOT_MODIFIED;
 }
 
 /**
@@ -221,75 +288,139 @@ enum class Status : std::uint16_t {
  * @note An unnamed code is not an error: `HttpResponse::status_code_` keeps it verbatim. The
  *       distinction matters because servers legitimately return vendor codes.
  */
-[[nodiscard]] constexpr std::optional<Status> FromCode(std::uint16_t code) noexcept {
+[[nodiscard]] constexpr std::optional<Status>
+FromCode(std::uint16_t code) noexcept {
    if (code < 100 || code > 599) {
       return std::nullopt;
    }
 
    switch (code) {
-      case 100: return Status::CONTINUE;
-      case 101: return Status::SWITCHING_PROTOCOLS;
-      case 102: return Status::PROCESSING;
-      case 103: return Status::EARLY_HINTS;
-      case 200: return Status::OK;
-      case 201: return Status::CREATED;
-      case 202: return Status::ACCEPTED;
-      case 203: return Status::NON_AUTHORITATIVE_INFORMATION;
-      case 204: return Status::NO_CONTENT;
-      case 205: return Status::RESET_CONTENT;
-      case 206: return Status::PARTIAL_CONTENT;
-      case 207: return Status::MULTI_STATUS;
-      case 208: return Status::ALREADY_REPORTED;
-      case 226: return Status::IM_USED;
-      case 300: return Status::MULTIPLE_CHOICES;
-      case 301: return Status::MOVED_PERMANENTLY;
-      case 302: return Status::FOUND;
-      case 303: return Status::SEE_OTHER;
-      case 304: return Status::NOT_MODIFIED;
-      case 305: return Status::USE_PROXY;
-      case 307: return Status::TEMPORARY_REDIRECT;
-      case 308: return Status::PERMANENT_REDIRECT;
-      case 400: return Status::BAD_REQUEST;
-      case 401: return Status::UNAUTHORIZED;
-      case 402: return Status::PAYMENT_REQUIRED;
-      case 403: return Status::FORBIDDEN;
-      case 404: return Status::NOT_FOUND;
-      case 405: return Status::METHOD_NOT_ALLOWED;
-      case 406: return Status::NOT_ACCEPTABLE;
-      case 407: return Status::PROXY_AUTHENTICATION_REQUIRED;
-      case 408: return Status::REQUEST_TIMEOUT;
-      case 409: return Status::CONFLICT;
-      case 410: return Status::GONE;
-      case 411: return Status::LENGTH_REQUIRED;
-      case 412: return Status::PRECONDITION_FAILED;
-      case 413: return Status::CONTENT_TOO_LARGE;
-      case 414: return Status::URI_TOO_LONG;
-      case 415: return Status::UNSUPPORTED_MEDIA_TYPE;
-      case 416: return Status::RANGE_NOT_SATISFIABLE;
-      case 417: return Status::EXPECTATION_FAILED;
-      case 418: return Status::IM_A_TEAPOT;
-      case 421: return Status::MISDIRECTED_REQUEST;
-      case 422: return Status::UNPROCESSABLE_CONTENT;
-      case 423: return Status::LOCKED;
-      case 424: return Status::FAILED_DEPENDENCY;
-      case 425: return Status::TOO_EARLY;
-      case 426: return Status::UPGRADE_REQUIRED;
-      case 428: return Status::PRECONDITION_REQUIRED;
-      case 429: return Status::TOO_MANY_REQUESTS;
-      case 431: return Status::REQUEST_HEADER_FIELDS_TOO_LARGE;
-      case 451: return Status::UNAVAILABLE_FOR_LEGAL_REASONS;
-      case 500: return Status::INTERNAL_SERVER_ERROR;
-      case 501: return Status::NOT_IMPLEMENTED;
-      case 502: return Status::BAD_GATEWAY;
-      case 503: return Status::SERVICE_UNAVAILABLE;
-      case 504: return Status::GATEWAY_TIMEOUT;
-      case 505: return Status::HTTP_VERSION_NOT_SUPPORTED;
-      case 506: return Status::VARIANT_ALSO_NEGOTIATES;
-      case 507: return Status::INSUFFICIENT_STORAGE;
-      case 508: return Status::LOOP_DETECTED;
-      case 510: return Status::NOT_EXTENDED;
-      case 511: return Status::NETWORK_AUTHENTICATION_REQUIRED;
-      default: return std::nullopt;
+      case 100:
+         return Status::CONTINUE;
+      case 101:
+         return Status::SWITCHING_PROTOCOLS;
+      case 102:
+         return Status::PROCESSING;
+      case 103:
+         return Status::EARLY_HINTS;
+      case 200:
+         return Status::OK;
+      case 201:
+         return Status::CREATED;
+      case 202:
+         return Status::ACCEPTED;
+      case 203:
+         return Status::NON_AUTHORITATIVE_INFORMATION;
+      case 204:
+         return Status::NO_CONTENT;
+      case 205:
+         return Status::RESET_CONTENT;
+      case 206:
+         return Status::PARTIAL_CONTENT;
+      case 207:
+         return Status::MULTI_STATUS;
+      case 208:
+         return Status::ALREADY_REPORTED;
+      case 226:
+         return Status::IM_USED;
+      case 300:
+         return Status::MULTIPLE_CHOICES;
+      case 301:
+         return Status::MOVED_PERMANENTLY;
+      case 302:
+         return Status::FOUND;
+      case 303:
+         return Status::SEE_OTHER;
+      case 304:
+         return Status::NOT_MODIFIED;
+      case 305:
+         return Status::USE_PROXY;
+      case 307:
+         return Status::TEMPORARY_REDIRECT;
+      case 308:
+         return Status::PERMANENT_REDIRECT;
+      case 400:
+         return Status::BAD_REQUEST;
+      case 401:
+         return Status::UNAUTHORIZED;
+      case 402:
+         return Status::PAYMENT_REQUIRED;
+      case 403:
+         return Status::FORBIDDEN;
+      case 404:
+         return Status::NOT_FOUND;
+      case 405:
+         return Status::METHOD_NOT_ALLOWED;
+      case 406:
+         return Status::NOT_ACCEPTABLE;
+      case 407:
+         return Status::PROXY_AUTHENTICATION_REQUIRED;
+      case 408:
+         return Status::REQUEST_TIMEOUT;
+      case 409:
+         return Status::CONFLICT;
+      case 410:
+         return Status::GONE;
+      case 411:
+         return Status::LENGTH_REQUIRED;
+      case 412:
+         return Status::PRECONDITION_FAILED;
+      case 413:
+         return Status::CONTENT_TOO_LARGE;
+      case 414:
+         return Status::URI_TOO_LONG;
+      case 415:
+         return Status::UNSUPPORTED_MEDIA_TYPE;
+      case 416:
+         return Status::RANGE_NOT_SATISFIABLE;
+      case 417:
+         return Status::EXPECTATION_FAILED;
+      case 418:
+         return Status::IM_A_TEAPOT;
+      case 421:
+         return Status::MISDIRECTED_REQUEST;
+      case 422:
+         return Status::UNPROCESSABLE_CONTENT;
+      case 423:
+         return Status::LOCKED;
+      case 424:
+         return Status::FAILED_DEPENDENCY;
+      case 425:
+         return Status::TOO_EARLY;
+      case 426:
+         return Status::UPGRADE_REQUIRED;
+      case 428:
+         return Status::PRECONDITION_REQUIRED;
+      case 429:
+         return Status::TOO_MANY_REQUESTS;
+      case 431:
+         return Status::REQUEST_HEADER_FIELDS_TOO_LARGE;
+      case 451:
+         return Status::UNAVAILABLE_FOR_LEGAL_REASONS;
+      case 500:
+         return Status::INTERNAL_SERVER_ERROR;
+      case 501:
+         return Status::NOT_IMPLEMENTED;
+      case 502:
+         return Status::BAD_GATEWAY;
+      case 503:
+         return Status::SERVICE_UNAVAILABLE;
+      case 504:
+         return Status::GATEWAY_TIMEOUT;
+      case 505:
+         return Status::HTTP_VERSION_NOT_SUPPORTED;
+      case 506:
+         return Status::VARIANT_ALSO_NEGOTIATES;
+      case 507:
+         return Status::INSUFFICIENT_STORAGE;
+      case 508:
+         return Status::LOOP_DETECTED;
+      case 510:
+         return Status::NOT_EXTENDED;
+      case 511:
+         return Status::NETWORK_AUTHENTICATION_REQUIRED;
+      default:
+         return std::nullopt;
    }
 }
 
@@ -300,13 +431,14 @@ enum class Status : std::uint16_t {
  *
  * @return The code, or `std::nullopt` when the text does not start with three digits.
  */
-[[nodiscard]] constexpr std::optional<std::uint16_t> ParseStatusCode(std::string_view text) noexcept {
+[[nodiscard]] constexpr std::optional<std::uint16_t>
+ParseStatusCode(std::string_view text) noexcept {
    if (text.size() < 3) {
       return std::nullopt;
    }
 
-   std::uint16_t code = 0;
-   auto const    end  = text.data() + 3;
+   std::uint16_t code          = 0;
+   auto const    end           = text.data() + 3;
    auto const [pointer, error] = std::from_chars(text.data(), end, code);
    if (error != std::errc{} || pointer != end) {
       return std::nullopt;
@@ -322,7 +454,8 @@ enum class Status : std::uint16_t {
  * `HttpRequest::method_raw_` so a server can still inspect extension methods.
  */
 enum class Method : std::uint8_t {
-   // Spelled `DEL` because `DELETE` is a Winsock access-right macro; the wire token is still DELETE.
+   // Spelled `DEL` because `DELETE` is a Winsock access-right macro; the wire token is still
+   // DELETE.
    DEL,
    GET,
    HEAD,
@@ -368,44 +501,81 @@ enum class Method : std::uint8_t {
  *
  * @return The uppercase method token.
  */
-[[nodiscard]] constexpr std::string_view MethodName(Method method) noexcept {
+[[nodiscard]] constexpr std::string_view
+MethodName(Method method) noexcept {
    switch (method) {
-      case Method::DEL: return "DELETE";
-      case Method::GET: return "GET";
-      case Method::HEAD: return "HEAD";
-      case Method::POST: return "POST";
-      case Method::PUT: return "PUT";
-      case Method::CONNECT: return "CONNECT";
-      case Method::OPTIONS: return "OPTIONS";
-      case Method::TRACE: return "TRACE";
-      case Method::COPY: return "COPY";
-      case Method::LOCK: return "LOCK";
-      case Method::MKCOL: return "MKCOL";
-      case Method::MOVE: return "MOVE";
-      case Method::PROPFIND: return "PROPFIND";
-      case Method::PROPPATCH: return "PROPPATCH";
-      case Method::SEARCH: return "SEARCH";
-      case Method::UNLOCK: return "UNLOCK";
-      case Method::BIND: return "BIND";
-      case Method::REBIND: return "REBIND";
-      case Method::UNBIND: return "UNBIND";
-      case Method::ACL: return "ACL";
-      case Method::REPORT: return "REPORT";
-      case Method::MKACTIVITY: return "MKACTIVITY";
-      case Method::CHECKOUT: return "CHECKOUT";
-      case Method::MERGE: return "MERGE";
-      case Method::M_SEARCH: return "M-SEARCH";
-      case Method::NOTIFY: return "NOTIFY";
-      case Method::SUBSCRIBE: return "SUBSCRIBE";
-      case Method::UNSUBSCRIBE: return "UNSUBSCRIBE";
-      case Method::PATCH: return "PATCH";
-      case Method::PURGE: return "PURGE";
-      case Method::MKCALENDAR: return "MKCALENDAR";
-      case Method::LINK: return "LINK";
-      case Method::UNLINK: return "UNLINK";
-      case Method::SOURCE: return "SOURCE";
-      case Method::PRI: return "PRI";
-      case Method::UNKNOWN: return {};
+      case Method::DEL:
+         return "DELETE";
+      case Method::GET:
+         return "GET";
+      case Method::HEAD:
+         return "HEAD";
+      case Method::POST:
+         return "POST";
+      case Method::PUT:
+         return "PUT";
+      case Method::CONNECT:
+         return "CONNECT";
+      case Method::OPTIONS:
+         return "OPTIONS";
+      case Method::TRACE:
+         return "TRACE";
+      case Method::COPY:
+         return "COPY";
+      case Method::LOCK:
+         return "LOCK";
+      case Method::MKCOL:
+         return "MKCOL";
+      case Method::MOVE:
+         return "MOVE";
+      case Method::PROPFIND:
+         return "PROPFIND";
+      case Method::PROPPATCH:
+         return "PROPPATCH";
+      case Method::SEARCH:
+         return "SEARCH";
+      case Method::UNLOCK:
+         return "UNLOCK";
+      case Method::BIND:
+         return "BIND";
+      case Method::REBIND:
+         return "REBIND";
+      case Method::UNBIND:
+         return "UNBIND";
+      case Method::ACL:
+         return "ACL";
+      case Method::REPORT:
+         return "REPORT";
+      case Method::MKACTIVITY:
+         return "MKACTIVITY";
+      case Method::CHECKOUT:
+         return "CHECKOUT";
+      case Method::MERGE:
+         return "MERGE";
+      case Method::M_SEARCH:
+         return "M-SEARCH";
+      case Method::NOTIFY:
+         return "NOTIFY";
+      case Method::SUBSCRIBE:
+         return "SUBSCRIBE";
+      case Method::UNSUBSCRIBE:
+         return "UNSUBSCRIBE";
+      case Method::PATCH:
+         return "PATCH";
+      case Method::PURGE:
+         return "PURGE";
+      case Method::MKCALENDAR:
+         return "MKCALENDAR";
+      case Method::LINK:
+         return "LINK";
+      case Method::UNLINK:
+         return "UNLINK";
+      case Method::SOURCE:
+         return "SOURCE";
+      case Method::PRI:
+         return "PRI";
+      case Method::UNKNOWN:
+         return {};
    }
 
    return {};
@@ -418,15 +588,18 @@ enum class Method : std::uint8_t {
  *
  * @return The matching method, or `Method::UNKNOWN`.
  */
-[[nodiscard]] constexpr Method MethodFromName(std::string_view name) noexcept {
+[[nodiscard]] constexpr Method
+MethodFromName(std::string_view name) noexcept {
    for (auto const method : {
-          Method::DEL, Method::GET, Method::HEAD, Method::POST, Method::PUT, Method::CONNECT,
-          Method::OPTIONS, Method::TRACE, Method::COPY, Method::LOCK, Method::MKCOL, Method::MOVE,
-          Method::PROPFIND, Method::PROPPATCH, Method::SEARCH, Method::UNLOCK, Method::BIND,
-          Method::REBIND, Method::UNBIND, Method::ACL, Method::REPORT, Method::MKACTIVITY,
-          Method::CHECKOUT, Method::MERGE, Method::M_SEARCH, Method::NOTIFY, Method::SUBSCRIBE,
-          Method::UNSUBSCRIBE, Method::PATCH, Method::PURGE, Method::MKCALENDAR, Method::LINK,
-          Method::UNLINK, Method::SOURCE, Method::PRI,
+          Method::DEL,      Method::GET,        Method::HEAD,       Method::POST,
+          Method::PUT,      Method::CONNECT,    Method::OPTIONS,    Method::TRACE,
+          Method::COPY,     Method::LOCK,       Method::MKCOL,      Method::MOVE,
+          Method::PROPFIND, Method::PROPPATCH,  Method::SEARCH,     Method::UNLOCK,
+          Method::BIND,     Method::REBIND,     Method::UNBIND,     Method::ACL,
+          Method::REPORT,   Method::MKACTIVITY, Method::CHECKOUT,   Method::MERGE,
+          Method::M_SEARCH, Method::NOTIFY,     Method::SUBSCRIBE,  Method::UNSUBSCRIBE,
+          Method::PATCH,    Method::PURGE,      Method::MKCALENDAR, Method::LINK,
+          Method::UNLINK,   Method::SOURCE,     Method::PRI,
         }) {
       if (MethodName(method) == name) {
          return method;
@@ -511,36 +684,65 @@ enum class Header : std::uint8_t {
  *
  * @return The lowercase header name.
  */
-[[nodiscard]] constexpr std::string_view HeaderName(Header header) noexcept {
+[[nodiscard]] constexpr std::string_view
+HeaderName(Header header) noexcept {
    switch (header) {
-      case Header::HOST: return "host";
-      case Header::CONNECTION: return "connection";
-      case Header::UPGRADE: return "upgrade";
-      case Header::CONTENT_LENGTH: return "content-length";
-      case Header::CONTENT_TYPE: return "content-type";
-      case Header::CONTENT_ENCODING: return "content-encoding";
-      case Header::TRANSFER_ENCODING: return "transfer-encoding";
-      case Header::EXPECT: return "expect";
-      case Header::ACCEPT: return "accept";
-      case Header::ACCEPT_ENCODING: return "accept-encoding";
-      case Header::ACCEPT_LANGUAGE: return "accept-language";
-      case Header::AUTHORIZATION: return "authorization";
-      case Header::COOKIE: return "cookie";
-      case Header::SET_COOKIE: return "set-cookie";
-      case Header::ORIGIN: return "origin";
-      case Header::REFERER: return "referer";
-      case Header::USER_AGENT: return "user-agent";
-      case Header::CACHE_CONTROL: return "cache-control";
-      case Header::PRAGMA: return "pragma";
-      case Header::DATE: return "date";
-      case Header::SERVER: return "server";
-      case Header::LOCATION: return "location";
-      case Header::SEC_WEB_SOCKET_KEY: return "sec-websocket-key";
-      case Header::SEC_WEB_SOCKET_VERSION: return "sec-websocket-version";
-      case Header::SEC_WEB_SOCKET_PROTOCOL: return "sec-websocket-protocol";
-      case Header::SEC_WEB_SOCKET_EXTENSIONS: return "sec-websocket-extensions";
-      case Header::SEC_WEB_SOCKET_ACCEPT: return "sec-websocket-accept";
-      case Header::COUNT: return {};
+      case Header::HOST:
+         return "host";
+      case Header::CONNECTION:
+         return "connection";
+      case Header::UPGRADE:
+         return "upgrade";
+      case Header::CONTENT_LENGTH:
+         return "content-length";
+      case Header::CONTENT_TYPE:
+         return "content-type";
+      case Header::CONTENT_ENCODING:
+         return "content-encoding";
+      case Header::TRANSFER_ENCODING:
+         return "transfer-encoding";
+      case Header::EXPECT:
+         return "expect";
+      case Header::ACCEPT:
+         return "accept";
+      case Header::ACCEPT_ENCODING:
+         return "accept-encoding";
+      case Header::ACCEPT_LANGUAGE:
+         return "accept-language";
+      case Header::AUTHORIZATION:
+         return "authorization";
+      case Header::COOKIE:
+         return "cookie";
+      case Header::SET_COOKIE:
+         return "set-cookie";
+      case Header::ORIGIN:
+         return "origin";
+      case Header::REFERER:
+         return "referer";
+      case Header::USER_AGENT:
+         return "user-agent";
+      case Header::CACHE_CONTROL:
+         return "cache-control";
+      case Header::PRAGMA:
+         return "pragma";
+      case Header::DATE:
+         return "date";
+      case Header::SERVER:
+         return "server";
+      case Header::LOCATION:
+         return "location";
+      case Header::SEC_WEB_SOCKET_KEY:
+         return "sec-websocket-key";
+      case Header::SEC_WEB_SOCKET_VERSION:
+         return "sec-websocket-version";
+      case Header::SEC_WEB_SOCKET_PROTOCOL:
+         return "sec-websocket-protocol";
+      case Header::SEC_WEB_SOCKET_EXTENSIONS:
+         return "sec-websocket-extensions";
+      case Header::SEC_WEB_SOCKET_ACCEPT:
+         return "sec-websocket-accept";
+      case Header::COUNT:
+         return {};
    }
 
    return {};
@@ -554,10 +756,8 @@ enum class Header : std::uint8_t {
  *
  * @return True when both are equal ignoring ASCII case.
  */
-[[nodiscard]] constexpr bool EqualsAsciiNoCase(
-  std::string_view left,
-  std::string_view right
-) noexcept {
+[[nodiscard]] constexpr bool
+EqualsAsciiNoCase(std::string_view left, std::string_view right) noexcept {
    if (left.size() != right.size()) {
       return false;
    }

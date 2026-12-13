@@ -52,9 +52,9 @@ WebSocketHandshake::RecordUpgradeHeader(
    auto const value = Trim(rawValue);
 
    if (EqualAscii(name, "Connection")) {
-      upgrade.connection = upgrade.connection || HasToken(value, "upgrade");
+      upgrade.connection_ = upgrade.connection_ || HasToken(value, "upgrade");
    } else if (EqualAscii(name, "Upgrade")) {
-      upgrade.upgrade = upgrade.upgrade || HasToken(value, "websocket");
+      upgrade.upgrade_ = upgrade.upgrade_ || HasToken(value, "websocket");
    } else if (EqualAscii(name, "Host")) {
       RecordHost(upgrade, value);
    } else if (EqualAscii(name, "Sec-WebSocket-Version")) {
@@ -66,36 +66,36 @@ WebSocketHandshake::RecordUpgradeHeader(
 
 void
 WebSocketHandshake::RecordHost(Upgrade& upgrade, std::string_view value) {
-   if (upgrade.host || value.empty()) {
+   if (upgrade.host_ || value.empty()) {
       throw std::runtime_error("Invalid WebSocket Host header");
    }
 
-   upgrade.host = true;
+   upgrade.host_ = true;
 }
 
 void
 WebSocketHandshake::RecordVersion(Upgrade& upgrade, std::string_view value) {
-   if (upgrade.version || value != "13") {
+   if (upgrade.version_ || value != "13") {
       throw std::runtime_error("Invalid WebSocket version");
    }
 
-   upgrade.version = true;
+   upgrade.version_ = true;
 }
 
 void
 WebSocketHandshake::RecordKey(Upgrade& upgrade, std::string_view value) {
-   if (!upgrade.key.empty() || !ValidKey(value)) {
+   if (!upgrade.key_.empty() || !ValidKey(value)) {
       throw std::runtime_error("Invalid WebSocket key");
    }
 
-   upgrade.key = value;
+   upgrade.key_ = value;
 }
 
 void
 WebSocketHandshake::RequireCompleteUpgrade(Upgrade const& upgrade) {
    if (
-     !upgrade.connection || !upgrade.upgrade || !upgrade.host || !upgrade.version
-     || upgrade.key.empty()
+     !upgrade.connection_ || !upgrade.upgrade_ || !upgrade.host_ || !upgrade.version_
+     || upgrade.key_.empty()
    ) {
       throw std::runtime_error("Incomplete WebSocket upgrade");
    }
@@ -121,7 +121,7 @@ WebSocketHandshake::Accept(HttpRequest const& request) {
 
    RequireCompleteUpgrade(upgrade);
 
-   return AcceptResponse(upgrade.key);
+   return AcceptResponse(upgrade.key_);
 }
 
 bool

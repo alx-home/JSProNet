@@ -102,8 +102,8 @@ public:
     * @throws std::bad_alloc if the wait cannot be registered.
     */
    [[nodiscard]] WPromise<void> Wait(
-     NativeSocket                      socket,
-     Event                             event,
+     NativeSocket                          socket,
+     Event                                 event,
      std::chrono::steady_clock::time_point deadline
    ) noexcept(false);
    /**

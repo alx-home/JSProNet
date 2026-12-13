@@ -54,15 +54,15 @@ private:
    /** @brief Header requirements collected while scanning an upgrade request. */
    struct Upgrade {
       /** @brief Whether a `Connection: upgrade` token was seen. */
-      bool connection{};
+      bool connection_{};
       /** @brief Whether an `Upgrade: websocket` token was seen. */
-      bool upgrade{};
+      bool upgrade_{};
       /** @brief Whether a non-empty `Host` header was seen. */
-      bool host{};
+      bool host_{};
       /** @brief Whether `Sec-WebSocket-Version: 13` was seen. */
-      bool version{};
+      bool version_{};
       /** @brief Value of `Sec-WebSocket-Key`, empty until seen. */
-      std::string_view key{};
+      std::string_view key_{};
    };
 
    /** @brief Reject anything that is not an HTTP/1.1 GET. */

@@ -801,6 +801,9 @@ private:
             continue;
          }
 
+         // Expire first: a waiter whose deadline passed must not be won by a razor-thin race with
+         // the readiness it was waiting for.
+         CompleteExpired();
          CompleteReady(cycle);
       }
 

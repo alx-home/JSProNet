@@ -132,10 +132,22 @@ public:
     * @throws std::invalid_argument when the handle is invalid.
     * @throws std::system_error when the socket cannot be made nonblocking.
     */
+   /**
+    * @brief Adopt a native socket and make it nonblocking.
+    *
+    * @param readiness Readiness service, which must outlive this transport.
+    * @param socket Valid native socket; ownership transfers on success.
+    * @param limits Size limits used for reads and writes.
+    * @param timeouts Deadlines applied to each read and write.
+    *
+    * @throws std::invalid_argument when the handle is invalid.
+    * @throws std::system_error when the socket cannot be made nonblocking.
+    */
    PlainTransport(
      SocketReadiness& readiness,
      NativeSocket     socket,
-     Limits           limits = Limits::Default()
+     Limits           limits   = Limits::Default(),
+     Timeouts         timeouts = Timeouts::Default()
    ) noexcept(false);
 
    /** @brief Close the socket. */
@@ -191,6 +203,22 @@ public:
 
 private:
    /**
+    * @brief Absolute point a wait started now may not pass.
+    *
+    * @param budget Configured deadline; zero or negative means unbounded.
+    *
+    * @return The deadline, or an epoch time point meaning "no deadline".
+    */
+   [[nodiscard]] static std::chrono::steady_clock::time_point Deadline(Duration budget) noexcept {
+      if (budget <= Duration::zero()) {
+         return {};
+      }
+
+      return std::chrono::steady_clock::now()
+             + std::chrono::duration_cast<std::chrono::steady_clock::duration>(budget);
+   }
+
+   /**
     * @brief Read body shared by `Read` and `ReadString`.
     *
     * @param self Owner, kept alive across suspension.
@@ -223,6 +251,7 @@ private:
    SocketReadiness&  readiness_;
    NativeSocket      socket_;
    Limits            limits_{};
+   Timeouts          timeouts_{};
    std::mutex        mutex_{};
    std::atomic<bool> stopped_{false};
 };
