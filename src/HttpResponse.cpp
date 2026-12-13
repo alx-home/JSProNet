@@ -25,16 +25,20 @@ SOFTWARE.
 #include <jspronet/HttpResponse.h>
 
 #include <stdexcept>
+#include <string_view>
 
 namespace transport {
 
 std::string
-HttpResponse::Serialize() const {
+HttpResponse::Serialize() const noexcept(false) {
    if (status_.find_first_of("\r\n") != std::string::npos) {
       throw std::invalid_argument("Invalid HTTP status line");
    }
 
-   std::string result{"HTTP/1.1 " + status_ + "\r\n"};
+   // Validate and size in one pass, then build the whole response in a single allocation: without
+   // the reservation, appending a large body makes the string grow by doubling, which copies
+   // everything written so far several times.
+   std::size_t size = std::string_view{"HTTP/1.1 "}.size() + status_.size() + 2;
    for (auto const& [name, value] : headers_) {
       if (
         name.empty() || (name.find_first_of(":\r\n") != std::string::npos)
@@ -43,15 +47,27 @@ HttpResponse::Serialize() const {
          throw std::invalid_argument("Invalid HTTP response header");
       }
 
-      result += name + ": " + value + "\r\n";
+      size += name.size() + 2 + value.size() + 2;
    }
 
+   std::string content_length{};
+   content_length.reserve(std::string_view{"Content-Length: "}.size() + 20 + 2);
    if (include_content_length_) {
-      result += "Content-Length: " + std::to_string(body_.size()) + "\r\n";
+      content_length.append("Content-Length: ").append(std::to_string(body_.size())).append("\r\n");
    }
 
-   result += "\r\n";
-   result += body_;
+   size += content_length.size() + 2 + body_.size();
+
+   std::string result{};
+   result.reserve(size);
+
+   result.append("HTTP/1.1 ").append(status_).append("\r\n");
+   for (auto const& [name, value] : headers_) {
+      result.append(name).append(": ").append(value).append("\r\n");
+   }
+
+   result += content_length;
+   result.append("\r\n").append(body_);
    return result;
 }
 

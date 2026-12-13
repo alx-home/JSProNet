@@ -45,8 +45,16 @@ struct HttpResponse {
    /** @brief Whether to emit a `Content-Length` header computed from `body_`. */
    bool include_content_length_{true};
 
-   /** @brief Serialize an HTTP/1.1 response, counting body bytes rather than characters. */
-   [[nodiscard]] std::string Serialize() const;
+   /**
+    * @brief Serialize an HTTP/1.1 response, counting body bytes rather than characters.
+    *
+    * @return The complete response, header block included, in one allocation.
+    *
+    * @throws std::invalid_argument if the status line or a header name or value contains a CR, LF
+    *         or (for header names) a colon.
+    * @throws std::bad_alloc if the response buffer cannot be allocated.
+    */
+   [[nodiscard]] std::string Serialize() const noexcept(false);
 };
 
 }  // namespace transport

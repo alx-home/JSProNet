@@ -34,12 +34,18 @@ SOFTWARE.
 
 #include <catch2/benchmark/catch_benchmark.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/internal/catch_stdstreams.hpp>
 
 #include <chrono>
 #include <algorithm>
+#include <cstddef>
+#include <functional>
+#include <iomanip>
+#include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -47,6 +53,8 @@ SOFTWARE.
 #ifdef _WIN32
 #   include <ws2tcpip.h>
 #else
+#   include <time.h>
+
 #   include <arpa/inet.h>
 #   include <sys/socket.h>
 #endif
@@ -83,6 +91,18 @@ std::string const kFrame = [] {
    frame.append(1024, 'x');
    return frame;
 }();
+
+/** @brief The parsed form of `kRequest`, so a handshake benchmark measures only the handshake. */
+transport::HttpRequest const&
+UpgradeRequest() {
+   static transport::HttpRequest const REQUEST = [] {
+      transport::HttpRequestParser parser{};
+      static_cast<void>(parser.Feed(std::span<char const>{kRequest}));
+      return parser.Request();
+   }();
+
+   return REQUEST;
+}
 
 /** @brief A serialized 4 KiB HTTP response, the shape this library writes per request. */
 transport::HttpResponse
@@ -133,8 +153,8 @@ public:
 
       if (connect(client_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
          throw LoopbackUnavailable(
-           "loopback connect failed with error " +
-           std::to_string(transport::SocketPlatform::LastError())
+           "loopback connect failed with error "
+           + std::to_string(transport::SocketPlatform::LastError())
          );
       }
 
@@ -204,50 +224,217 @@ SettleValue(WPromise<T> const& promise) {
    return promise.Value();
 }
 
+// The measured bodies are named functions rather than lambdas so the wall-clock benchmarks (Catch2)
+// and the CPU measurements below time exactly the same code.
+
+/** @brief Parse the 2 KiB upgrade request in one call. */
+std::size_t
+ParseRequestOnce() {
+   transport::HttpRequestParser parser{};
+   auto const                   consumed = parser.Feed(std::span<char const>{kRequest});
+   return consumed + parser.Request().headers_.size();
+}
+
+/** @brief Parse the 2 KiB upgrade request in 64 B chunks, the streaming worst case. */
+std::size_t
+ParseRequestChunkedOnce() {
+   transport::HttpRequestParser parser{};
+   auto const                   request = std::span<char const>{kRequest};
+   for (std::size_t offset = 0; offset < request.size(); offset += 64) {
+      static_cast<void>(
+        parser.Feed(request.subspan(offset, std::min<std::size_t>(64, request.size() - offset)))
+      );
+   }
+
+   return parser.Request().headers_.size();
+}
+
+/** @brief Compute the `Sec-WebSocket-Accept` response for a parsed upgrade request. */
+std::size_t
+HandshakeOnce() {
+   return transport::WebSocketHandshake::Accept(UpgradeRequest()).size();
+}
+
+/** @brief Decode one 1 KiB unmasked text frame. */
+std::size_t
+FeedFrameOnce() {
+   transport::WebSocketProtocol protocol{};
+   return protocol.Feed(std::span<char const>{kFrame}).size();
+}
+
+/** @brief Queue and serialize one 1 KiB masked text frame. */
+std::size_t
+QueueTextOnce() {
+   transport::WebSocketProtocol protocol{};
+   protocol.QueueText(std::string(1024, 'x'));
+   return protocol.TakeOutput().size();
+}
+
+/** @brief Serialize a 4 KiB HTTP response. */
+std::size_t
+SerializeOnce() {
+   return MakeResponse().Serialize().size();
+}
+
+/** @brief Wall-clock and CPU time consumed while running a measured body. */
+struct CpuTiming {
+   /** @brief Elapsed wall-clock time. */
+   std::chrono::nanoseconds wall{};
+   /** @brief CPU time charged to the whole process, all threads included. */
+   std::chrono::nanoseconds process{};
+   /** @brief CPU time charged to the calling thread only. */
+   std::chrono::nanoseconds thread{};
+   /** @brief Number of measured iterations. */
+   std::size_t iterations{};
+};
+
+/** @brief CPU time consumed by every thread of this process so far. */
+std::chrono::nanoseconds
+ProcessCpuTime() noexcept {
+#ifdef _WIN32
+   FILETIME creation{};
+   FILETIME exit{};
+   FILETIME kernel{};
+   FILETIME user{};
+   if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user)) {
+      return {};
+   }
+
+   auto const to_nanoseconds = [](FILETIME const& time) {
+      ULARGE_INTEGER value{};
+      value.LowPart  = time.dwLowDateTime;
+      value.HighPart = time.dwHighDateTime;
+      return std::chrono::nanoseconds{value.QuadPart * 100};
+   };
+
+   return to_nanoseconds(kernel) + to_nanoseconds(user);
+#else
+   timespec time{};
+   if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &time) != 0) {
+      return {};
+   }
+
+   return std::chrono::seconds{time.tv_sec} + std::chrono::nanoseconds{time.tv_nsec};
+#endif
+}
+
+/** @brief CPU time consumed by the calling thread so far. */
+std::chrono::nanoseconds
+ThreadCpuTime() noexcept {
+#ifdef _WIN32
+   FILETIME creation{};
+   FILETIME exit{};
+   FILETIME kernel{};
+   FILETIME user{};
+   if (!GetThreadTimes(GetCurrentThread(), &creation, &exit, &kernel, &user)) {
+      return {};
+   }
+
+   auto const to_nanoseconds = [](FILETIME const& time) {
+      ULARGE_INTEGER value{};
+      value.LowPart  = time.dwLowDateTime;
+      value.HighPart = time.dwHighDateTime;
+      return std::chrono::nanoseconds{value.QuadPart * 100};
+   };
+
+   return to_nanoseconds(kernel) + to_nanoseconds(user);
+#else
+   timespec time{};
+   if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) != 0) {
+      return {};
+   }
+
+   return std::chrono::seconds{time.tv_sec} + std::chrono::nanoseconds{time.tv_nsec};
+#endif
+}
+
+/**
+ * @brief Time a body until CPU accounting is well above the clock's granularity.
+ *
+ * The operating system updates process CPU counters on a coarse timer (about 15 ms on Windows), so
+ * a single fast call would read as zero. Running until a fixed amount of CPU time has accumulated
+ * and dividing keeps the per-operation figure accurate, and the wall-clock ceiling stops a slow
+ * body from running forever.
+ *
+ * @param body Operation to repeat.
+ *
+ * @return Wall and CPU time per iteration, and the iteration count.
+ */
+CpuTiming
+MeasureCpu(std::function<void()> const& body) {
+   constexpr auto kMinimumCpu  = 60ms;
+   constexpr auto kMaximumWall = 4s;
+
+   auto const process_before = ProcessCpuTime();
+   auto const thread_before  = ThreadCpuTime();
+   auto const wall_before    = std::chrono::steady_clock::now();
+
+   CpuTiming timing{};
+   do {
+      for (int i = 0; i < 32; ++i) {
+         body();
+         ++timing.iterations;
+      }
+   } while (
+     (ProcessCpuTime() - process_before) < kMinimumCpu
+     && (std::chrono::steady_clock::now() - wall_before) < kMaximumWall
+   );
+
+   timing.wall    = std::chrono::steady_clock::now() - wall_before;
+   timing.process = ProcessCpuTime() - process_before;
+   timing.thread  = ThreadCpuTime() - thread_before;
+   return timing;
+}
+
+/** @brief Print one CPU-measurement row, normalised per iteration. */
+void
+ReportCpuRow(std::string_view name, CpuTiming const& timing) {
+   auto const per_iteration = [&](std::chrono::nanoseconds total) {
+      return static_cast<double>(total.count()) / static_cast<double>(timing.iterations);
+   };
+
+   auto const wall    = per_iteration(timing.wall);
+   auto const process = per_iteration(timing.process);
+   auto const thread  = per_iteration(timing.thread);
+   auto const per_core =
+     process > 0 ? 1e9 / process : 0.0;  // operations one fully busy core can sustain
+
+   Catch::cout() << std::left << std::setw(42) << name << std::right << std::fixed
+                 << std::setprecision(1) << std::setw(12) << wall << std::setw(12) << process
+                 << std::setprecision(2) << std::setw(10) << (wall > 0 ? process / wall : 0.0)
+                 << std::setprecision(1) << std::setw(12) << thread << std::setprecision(0)
+                 << std::setw(14) << per_core << '\n';
+}
+
+/** @brief Print the header that ReportCpuRow() aligns to. */
+void
+ReportCpuHeader() {
+   Catch::cout() << std::left << std::setw(42) << "benchmark" << std::right << std::setw(12)
+                 << "wall ns" << std::setw(12) << "cpu ns" << std::setw(10) << "cpu/wall"
+                 << std::setw(12) << "thread ns" << std::setw(14) << "ops/core-s" << '\n';
+}
+
 }  // namespace
 
 TEST_CASE("Protocol encoding and decoding", "[benchmark]") {
-   BENCHMARK("HttpRequestParser::Feed, 2 KiB request") {
-      transport::HttpRequestParser parser{};
-      auto const                consumed = parser.Feed(std::span<char const>{kRequest});
-      return consumed + parser.Request().headers_.size();
-   };
+   BENCHMARK("HttpRequestParser::Feed, 2 KiB request") { return ParseRequestOnce(); };
 
    BENCHMARK("HttpRequestParser::Feed, 2 KiB request in 64 B chunks") {
-      transport::HttpRequestParser parser{};
-      auto const                request = std::span<char const>{kRequest};
-      for (std::size_t offset = 0; offset < request.size(); offset += 64) {
-         static_cast<void>(parser.Feed(request.subspan(offset, std::min<std::size_t>(64, request.size() - offset))));
-      }
-      return parser.Request().headers_.size();
+      return ParseRequestChunkedOnce();
    };
 
-   BENCHMARK("WebSocketHandshake::Accept, SHA-1 + Base64") {
-      transport::HttpRequestParser parser{};
-      static_cast<void>(parser.Feed(std::span<char const>{kRequest}));
-      return transport::WebSocketHandshake::Accept(parser.Request()).size();
-   };
+   BENCHMARK("WebSocketHandshake::Accept, SHA-1 + Base64") { return HandshakeOnce(); };
 
-   BENCHMARK("WebSocketProtocol::Feed, 1 KiB text frame") {
-      transport::WebSocketProtocol protocol{};
-      return protocol.Feed(std::span<char const>{kFrame}).size();
-   };
+   BENCHMARK("WebSocketProtocol::Feed, 1 KiB text frame") { return FeedFrameOnce(); };
 
-   BENCHMARK("WebSocketProtocol::QueueText, 1 KiB payload") {
-      transport::WebSocketProtocol protocol{};
-      protocol.QueueText(std::string(1024, 'x'));
-      return protocol.TakeOutput().size();
-   };
+   BENCHMARK("WebSocketProtocol::QueueText, 1 KiB payload") { return QueueTextOnce(); };
 
-   BENCHMARK("HttpResponse::Serialize, 4 KiB body") {
-      auto const response = MakeResponse();
-      return response.Serialize().size();
-   };
+   BENCHMARK("HttpResponse::Serialize, 4 KiB body") { return SerializeOnce(); };
 }
 
 TEST_CASE("Loopback transport", "[benchmark]") {
-   Pool<true, 2>              pool{"benchmark pool"};
-   transport::SocketReadiness readiness{pool};
+   Pool<true, 2>               pool{"benchmark pool"};
+   transport::SocketReadiness  readiness{pool};
    std::unique_ptr<StreamPair> pair;
    try {
       pair = std::make_unique<StreamPair>();
@@ -260,19 +447,94 @@ TEST_CASE("Loopback transport", "[benchmark]") {
    auto server = transport::AsyncSocket::Adopt(readiness, pair->ReleaseServer());
    auto client = transport::AsyncSocket::Adopt(readiness, pair->ReleaseClient());
 
-   BENCHMARK("AsyncSocket round trip, 64 B echo") {
-      Settle(client->Write(std::string(64, 'p')));
-      auto const echo = SettleValue(server->Read());
-      Settle(server->Write(echo));
+   auto const echo = [&](std::size_t size) {
+      Settle(client->Write(std::string(size, 'p')));
+      auto const payload = SettleValue(server->Read());
+      Settle(server->Write(payload));
       return SettleValue(client->Read()).size();
    };
 
-   BENCHMARK("AsyncSocket round trip, 16 KiB echo") {
-      Settle(client->Write(std::string(16 * 1024, 'p')));
-      auto const echo = SettleValue(server->Read());
-      Settle(server->Write(echo));
-      return SettleValue(client->Read()).size();
+   BENCHMARK("AsyncSocket round trip, 64 B echo") { return echo(64); };
+
+   BENCHMARK("AsyncSocket round trip, 16 KiB echo") { return echo(16 * 1024); };
+
+   client->Stop();
+   server->Stop();
+}
+
+TEST_CASE("CPU usage per operation", "[cpu][benchmark]") {
+   // Validate the counters before trusting the table: a sleeping thread burns no CPU, a busy one
+   // burns wall-clock-equivalent CPU, and work dispatched to another thread shows up as process CPU
+   // without being charged to this thread.
+   {
+      auto const process_before = ProcessCpuTime();
+      auto const thread_before  = ThreadCpuTime();
+      std::this_thread::sleep_for(50ms);
+      auto const process = ProcessCpuTime() - process_before;
+      auto const thread  = ThreadCpuTime() - thread_before;
+      REQUIRE(process < 15ms);
+      REQUIRE(thread < 15ms);
+   }
+   {
+      auto const process_before = ProcessCpuTime();
+      auto const thread_before  = ThreadCpuTime();
+      auto const until          = std::chrono::steady_clock::now() + 50ms;
+      while (std::chrono::steady_clock::now() < until) {
+      }
+      auto const process = ProcessCpuTime() - process_before;
+      auto const thread  = ThreadCpuTime() - thread_before;
+      REQUIRE(process > 30ms);
+      REQUIRE(thread > 30ms);
+   }
+
+   Catch::cout() << "\nCPU time per operation (process = all threads, thread = calling thread)\n";
+   ReportCpuHeader();
+
+   ReportCpuRow("HttpRequestParser::Feed, 2 KiB request", MeasureCpu([] {
+                   static_cast<void>(ParseRequestOnce());
+                }));
+   ReportCpuRow("HttpRequestParser::Feed, 64 B chunks", MeasureCpu([] {
+                   static_cast<void>(ParseRequestChunkedOnce());
+                }));
+   ReportCpuRow("WebSocketHandshake::Accept", MeasureCpu([] {
+                   static_cast<void>(HandshakeOnce());
+                }));
+   ReportCpuRow("WebSocketProtocol::Feed, 1 KiB frame", MeasureCpu([] {
+                   static_cast<void>(FeedFrameOnce());
+                }));
+   ReportCpuRow("WebSocketProtocol::QueueText, 1 KiB", MeasureCpu([] {
+                   static_cast<void>(QueueTextOnce());
+                }));
+   ReportCpuRow("HttpResponse::Serialize, 4 KiB body", MeasureCpu([] {
+                   static_cast<void>(SerializeOnce());
+                }));
+
+   Pool<true, 2>               pool{"cpu benchmark pool"};
+   transport::SocketReadiness  readiness{pool};
+   std::unique_ptr<StreamPair> pair;
+   try {
+      pair = std::make_unique<StreamPair>();
+   } catch (LoopbackUnavailable const& error) {
+      Catch::cout() << "(loopback rows skipped: " << error.what() << ")\n";
+      return;
+   }
+
+   auto server = transport::AsyncSocket::Adopt(readiness, pair->ReleaseServer());
+   auto client = transport::AsyncSocket::Adopt(readiness, pair->ReleaseClient());
+
+   auto const echo = [&](std::size_t size) {
+      Settle(client->Write(std::string(size, 'p')));
+      auto const payload = SettleValue(server->Read());
+      Settle(server->Write(payload));
+      static_cast<void>(SettleValue(client->Read()));
    };
+
+   ReportCpuRow("AsyncSocket round trip, 64 B echo", MeasureCpu([&] { echo(64); }));
+   ReportCpuRow("AsyncSocket round trip, 16 KiB echo", MeasureCpu([&] { echo(16 * 1024); }));
+
+   // Two threads (the pool worker running the coroutine and the poller) are busy per round trip, so
+   // a cpu/wall above 1 is expected here and is the number that says how much CPU one echo costs.
+   Catch::cout() << "cpu/wall > 1 means several threads were busy at once.\n\n";
 
    client->Stop();
    server->Stop();

@@ -195,30 +195,16 @@ std::array<std::uint8_t, 20>
 WebSocketHandshake::Digest(std::string_view input) {
    std::array<std::uint8_t, 20> result{};
 #ifdef _WIN32
-   class Provider {
-   public:
-      /** @brief Open the Windows SHA-1 provider. */
-      Provider() {
-         auto const status =
-           BCryptOpenAlgorithmProvider(&handle_, BCRYPT_SHA1_ALGORITHM, nullptr, 0);
-         if (status < 0) {
-            throw std::runtime_error("Unable to open SHA-1 provider: " + std::to_string(status));
-         }
-      }
-
-      /** @brief Release the provider. */
-      ~Provider() { BCryptCloseAlgorithmProvider(handle_, 0); }
-      BCRYPT_ALG_HANDLE handle_{};
-   };
-
-   Provider                  provider;
-   std::vector<std::uint8_t> data(input.begin(), input.end());
-   auto const                status = BCryptHash(
-     provider.handle_,
+   // `BCryptHash` is stateless and accepts the predefined SHA-1 pseudohandle, so opening and
+   // closing a provider per handshake - which costs several times the digest itself - is
+   // unnecessary. The caller's bytes are hashed in place: the digest input is the
+   // `Sec-WebSocket-Key`, which is never mutated here.
+   auto const status = BCryptHash(
+     BCRYPT_SHA1_ALG_HANDLE,
      nullptr,
      0,
-     data.data(),
-     static_cast<ULONG>(data.size()),
+     reinterpret_cast<PUCHAR>(const_cast<char*>(input.data())),
+     static_cast<ULONG>(input.size()),
      result.data(),
      static_cast<ULONG>(result.size())
    );

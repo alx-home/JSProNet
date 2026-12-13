@@ -115,7 +115,9 @@ AsyncSocket::Stop() {
 
 Promise<std::string>
 AsyncSocket::ReadImpl(std::shared_ptr<AsyncSocket> self) {
-   std::array<char, 16384> buffer{};
+   // Deliberately not zero-initialised: `recv` fills the first `count` bytes and nothing else is
+   // ever read, so clearing 16 KiB on every read would be pure overhead on the hot path.
+   std::array<char, 16384> buffer;
    int                     count = 0;
    {
       Operation operation{*self, self->reading_};
