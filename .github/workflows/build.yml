@@ -69,6 +69,10 @@ jobs:
 
   test-coverage:
     name: Test, coverage and analyze
+    # This job consumes SONAR_* and CODECOV_TOKEN secrets plus a write-capable Pages deploy, so it
+    # only runs on the canonical repository. The workflow trigger is push/tag/workflow_dispatch,
+    # none of which an external contributor can reach.
+    if: github.repository == 'alx-home/JSProNet'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -301,13 +305,34 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Ninja and LLVM
-        run: |
-          choco install -y ninja
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          choco upgrade -y llvm --version=22.1.7 --no-progress
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Ensure Ninja and LLVM
         shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Ninja and LLVM ship with the hosted Windows images; only fall back to Chocolatey when
+          # missing, so CI does not pull mutable community packages on every run.
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+             choco install -y ninja --no-progress
+             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          # JSProNet needs LLVM >= 22.1.7; only install/upgrade when the image is older or missing.
+          $required = [version]"22.1.7"
+          $current  = $null
+          if (Test-Path "C:\Program Files\LLVM\bin\clang-cl.exe") {
+             $version = (& "C:\Program Files\LLVM\bin\clang-cl.exe" --version) |
+                Select-String -Pattern 'version\s+([0-9]+\.[0-9]+\.[0-9]+)' |
+                ForEach-Object { $_.Matches[0].Groups[1].Value } |
+                Select-Object -First 1
+             if ($version) { $current = [version]$version }
+          }
+          if (-not $current -or $current -lt $required) {
+             choco upgrade -y llvm --version=22.1.7 --no-progress
+             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $env:Path = "C:\Program Files\LLVM\bin;$env:Path"
+          ninja --version
+          clang-cl --version
 
       - name: Verify clang-cl
         run: |
@@ -359,9 +384,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Ninja
-        run: choco install -y ninja
+      - name: Ensure Ninja
         shell: powershell
+        run: |
+          # Ninja ships with the hosted Windows images; only fall back to Chocolatey when missing,
+          # so CI does not pull a mutable community package on every run.
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+             choco install -y ninja --no-progress
+          }
+          ninja --version
 
       - name: Configure Windows Release with cl.exe (Ninja + MSVC)
         shell: cmd
