@@ -100,6 +100,10 @@ if(JSPRONET_BUILD_TESTS)
     transport_test(http_response_test HttpResponseTest)
     transport_test(websocket_protocol_test WebSocketProtocolTest)
     transport_test(transport_integration_test TransportIntegrationTest)
+    # Benchmarks are opt-in: built with the tests, never registered with CTest, so CI keeps its
+    # runtime and the numbers are only produced when someone asks for them.
+    add_executable(transport_benchmark tests/BenchmarkTest.cpp)
+    target_link_libraries(transport_benchmark PRIVATE JSProNet Catch2::Catch2WithMain)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         transport_test(socket_fault_test SocketFaultTest)
         target_link_libraries(socket_fault_test PRIVATE wslay)
