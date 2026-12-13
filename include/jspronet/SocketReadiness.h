@@ -54,15 +54,18 @@ public:
     * @tparam SIZE Number of worker threads in the completion pool.
     *
     * @param pool Pool used to dispatch completions; it must outlive this object and remain running.
+    *
+    * @throws std::bad_alloc if the poller state or its thread cannot be allocated.
+    * @throws std::system_error if the poller thread cannot be started.
     */
    template <std::size_t SIZE>
-   explicit SocketReadiness(Pool<true, SIZE>& pool)
+   explicit SocketReadiness(Pool<true, SIZE>& pool) noexcept(false)
       : SocketReadiness([&pool](std::function<void()> completion) {
          pool.Dispatch(std::move(completion));
       }) {}
    /** @brief Stop and join the poller. Pending continuations must also finish before pool teardown.
     */
-   ~SocketReadiness();
+   ~SocketReadiness() noexcept;
 
    /** @brief Readiness services cannot be copied. */
    SocketReadiness(SocketReadiness const&) = delete;
@@ -77,9 +80,11 @@ public:
     *
     * @return A promise resolved on readiness or rejected on cancellation or error.
     *
+    * @throws std::bad_alloc if the wait cannot be registered.
+    *
     * @note Readiness is a hint; the subsequent I/O operation can still return would-block.
     */
-   [[nodiscard]] WPromise<void> Wait(NativeSocket socket, Event event);
+   [[nodiscard]] WPromise<void> Wait(NativeSocket socket, Event event) noexcept(false);
    /**
     * @brief Cancel pending waits and retire the poll snapshot containing the socket.
     *
@@ -87,13 +92,13 @@ public:
     *
     * @note Already-completed waits cannot be undone. Coordinate their continuations before close.
     */
-   void Cancel(NativeSocket socket);
+   void Cancel(NativeSocket socket) noexcept;
    /**
     * @brief Stop the poller and dispatch rejection of pending waits.
     *
     * @note Callers must await pending continuations before destroying their dependencies.
     */
-   void Stop();
+   void Stop() noexcept;
 
 private:
    using CompletionDispatcher = std::function<void(std::function<void()>)>;
@@ -101,8 +106,11 @@ private:
     * @brief Construct the poller with a completion dispatcher.
     *
     * @param dispatcher Schedules completion work on the pool.
+    *
+    * @throws std::bad_alloc if the poller state or its thread cannot be allocated.
+    * @throws std::system_error if the poller thread cannot be started.
     */
-   explicit SocketReadiness(CompletionDispatcher dispatcher);
+   explicit SocketReadiness(CompletionDispatcher dispatcher) noexcept(false);
    class Impl;
    std::shared_ptr<Impl> impl_;
 };

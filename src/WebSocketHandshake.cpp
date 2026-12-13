@@ -94,8 +94,10 @@ WebSocketHandshake::RecordKey(Upgrade& upgrade, std::string_view value) {
 
 void
 WebSocketHandshake::RequireCompleteUpgrade(Upgrade const& upgrade) {
-   if (!upgrade.connection || !upgrade.upgrade || !upgrade.host || !upgrade.version
-       || upgrade.key.empty()) {
+   if (
+     !upgrade.connection || !upgrade.upgrade || !upgrade.host || !upgrade.version
+     || upgrade.key.empty()
+   ) {
       throw std::runtime_error("Incomplete WebSocket upgrade");
    }
 }

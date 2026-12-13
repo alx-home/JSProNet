@@ -68,7 +68,8 @@ private:
    /** @brief Reject anything that is not an HTTP/1.1 GET. */
    static void RequireUpgradeRequest(HttpRequest const& request);
    /** @brief Record one request header into `upgrade`. */
-   static void RecordUpgradeHeader(Upgrade& upgrade, std::string_view name, std::string_view rawValue);
+   static void
+   RecordUpgradeHeader(Upgrade& upgrade, std::string_view name, std::string_view rawValue);
    /** @brief Record a `Host` header. */
    static void RecordHost(Upgrade& upgrade, std::string_view value);
    /** @brief Record a `Sec-WebSocket-Version` header. */

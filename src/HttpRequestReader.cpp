@@ -44,10 +44,12 @@ HttpRequestReader::ReadImpl(std::shared_ptr<AsyncSocket> socket) {
       if (input.empty()) {
          throw std::runtime_error("EOF before HTTP request was complete");
       }
+
       auto const consumed = parser.Feed(std::span<char const>{input});
       if (!consumed) {
          throw std::runtime_error("HTTP parser made no progress");
       }
+
       if (parser.Complete()) {
          auto request       = parser.Request();
          request.remaining_ = input.substr(consumed);

@@ -44,6 +44,427 @@ SOFTWARE.
 #include <vector>
 
 namespace transport {
+namespace {
+
+/** @brief A single registered readiness wait. */
+struct Waiter {
+   NativeSocket                            socket_;
+   SocketReadiness::Event                  event_;
+   std::shared_ptr<promise::Resolve<void>> resolve_;
+   std::shared_ptr<promise::Reject>        reject_;
+};
+
+/** @brief Outcome of one reactor cycle. */
+enum class CycleOutcome {
+   /** @brief Sockets were polled, ready waiters must be completed. */
+   READY,
+   /** @brief The interrupt was spurious, poll again immediately. */
+   RETRY,
+   /** @brief The reactor must shut down. */
+   STOP,
+};
+
+/** @brief Descriptors and ids collected for one poll cycle. */
+struct Cycle {
+   /** @brief Descriptors handed to `poll`, the wake socket first. */
+   std::vector<SocketPlatform::PollDescriptor> descriptors{};
+   /** @brief Pending waiter ids, aligned with `descriptors[1..]`. */
+   std::vector<std::uint64_t> ids{};
+   /** @brief Whether the reactor was asked to stop. */
+   bool stop{};
+};
+
+/**
+ * @brief Create the exception used for cancelled readiness waits.
+ *
+ * @return The exception to reject a cancelled wait with.
+ *
+ * @throws std::bad_alloc if the exception object cannot be allocated.
+ */
+std::exception_ptr
+Cancelled() noexcept(false) {
+   return std::make_exception_ptr(std::runtime_error("Socket readiness wait cancelled"));
+}
+
+/**
+ * @brief Name the poller thread so it shows up in a debugger and in crash dumps.
+ *
+ * Writes diagnostics to `std::cerr`, whose default exception mask is `goodbit`, so the failures it
+ * reports cannot escape as exceptions.
+ */
+void
+NamePollerThread() noexcept {
+#ifndef NDEBUG
+#   if defined(_WIN32)
+   HRESULT const result{SetThreadDescription(GetCurrentThread(), L"SocketReadiness")};
+   if (FAILED(result)) {
+      std::cerr << "Failed to name socket readiness thread: " << result << std::endl;
+   }
+#   elif (defined(__linux__) || defined(__APPLE__))
+#      ifdef __APPLE__
+   int const result{pthread_setname_np("SocketReadiness")};
+#      else
+   int const result{pthread_setname_np(pthread_self(), "SocketReadiness")};
+#      endif
+
+   if (result != 0) {
+      std::cerr << "Failed to name socket readiness thread: "
+                << std::error_code(result, std::generic_category()).message() << std::endl;
+   }
+#   endif
+#endif
+}
+
+/**
+ * @brief Translate a negative poll result.
+ *
+ * @param failure Receives the failure to report on shutdown.
+ *
+ * @return `RETRY` for a spurious interrupt, `STOP` otherwise.
+ *
+ * @throws std::bad_alloc if the failure cannot be stored.
+ */
+CycleOutcome
+PollFailure(std::exception_ptr& failure) noexcept(false) {
+   int const error = SocketPlatform::LastError();
+   if (SocketPlatform::Interrupted(error)) {
+      return CycleOutcome::RETRY;
+   }
+
+   failure = std::make_exception_ptr(
+     std::system_error(error, std::system_category(), "socket readiness poll")
+   );
+   return CycleOutcome::STOP;
+}
+
+/**
+ * @brief Clear the wake socket when it is readable.
+ *
+ * @param platform Poller primitives owning the wake socket.
+ * @param cycle Polled descriptors.
+ * @param failure Receives the failure to report on shutdown.
+ *
+ * @return `READY` when the cycle can continue, `STOP` when draining failed.
+ *
+ * @throws std::bad_alloc if the drain failure cannot be stored.
+ */
+CycleOutcome
+DrainWake(SocketPlatform& platform, Cycle const& cycle, std::exception_ptr& failure) noexcept(false) {
+   if (!cycle.descriptors.front().revents) {
+      return CycleOutcome::READY;
+   }
+
+   try {
+      platform.DrainWake();
+      return CycleOutcome::READY;
+   } catch (std::system_error const&) {
+      failure = std::current_exception();
+      return CycleOutcome::STOP;
+   }
+}
+
+/**
+ * @brief Error implied by the poll events of a ready waiter.
+ *
+ * @param events Reported poll events.
+ *
+ * @return The error to report, or an empty pointer when the socket is still usable.
+ *
+ * @throws std::bad_alloc if the error object cannot be allocated.
+ */
+std::exception_ptr
+ReadinessError(short events) noexcept(false) {
+   if (events & POLLNVAL) {
+      return std::make_exception_ptr(std::runtime_error("Invalid polled socket"));
+   }
+
+   return {};
+}
+
+/**
+ * @brief Print the failure that stopped the reactor.
+ *
+ * @param failure Failure to report, or an empty pointer.
+ *
+ * Writes to `std::cerr`, whose default exception mask is `goodbit`, and swallows non-standard
+ * exceptions, so it cannot throw.
+ */
+void
+ReportFailure(std::exception_ptr const& failure) noexcept {
+   if (!failure) {
+      return;
+   }
+
+   try {
+      std::rethrow_exception(failure);
+   } catch (std::exception const& error) {
+      std::cerr << error.what() << std::endl;
+   } catch (...) {
+      std::cerr << "Socket readiness poller stopped on an unknown failure" << std::endl;
+   }
+}
+
+/**
+ * @brief Pending readiness waits, with the revision handshake that keeps cancellation in step
+ *        with the poll cycle.
+ *
+ * Holding the shared state here leaves the poller with nothing but polling and completion logic.
+ */
+class WaitRegistry {
+public:
+   /**
+    * @brief Register a wait, rejecting it when it cannot be served.
+    *
+    * @param socket Socket to monitor.
+    * @param event Read or write readiness to monitor.
+    * @param resolve Resolution of the wait.
+    * @param reject Rejection of the wait.
+    *
+    * @return Whether the wait was registered; when it was not, `reject` has been called.
+    *
+    * @throws std::bad_alloc if the wait cannot be stored.
+    */
+   bool Register(
+     NativeSocket                            socket,
+     SocketReadiness::Event                  event,
+     std::shared_ptr<promise::Resolve<void>> resolve,
+     std::shared_ptr<promise::Reject>        reject
+   ) noexcept(false) {
+      std::scoped_lock lock{mutex_};
+
+      if (auto error = Rejection(socket, event)) {
+         (*reject)(error);
+         return false;
+      }
+
+      pending_.emplace(
+        next_id_++,
+        Waiter{
+          .socket_  = socket,
+          .event_   = event,
+          .resolve_ = std::move(resolve),
+          .reject_  = std::move(reject)
+        }
+      );
+
+      ++revision_;
+      return true;
+   }
+
+   /**
+    * @brief Remove every wait registered for a socket.
+    *
+    * @param socket Socket whose waits should be cancelled.
+    * @param revision Receives the revision that no longer contains them.
+    *
+    * @return The removed waits.
+    *
+    * @throws std::bad_alloc if the removed waits cannot be collected.
+    */
+   std::vector<Waiter> TakeCancelled(NativeSocket socket, std::uint64_t& revision) noexcept(false) {
+      std::vector<Waiter> cancelled{};
+      std::scoped_lock    lock{mutex_};
+
+      for (auto it = pending_.begin(); it != pending_.end();) {
+         if (it->second.socket_ == socket) {
+            cancelled.push_back(std::move(it->second));
+            it = pending_.erase(it);
+         } else {
+            ++it;
+         }
+      }
+
+      revision = ++revision_;
+      return cancelled;
+   }
+
+   /**
+    * @brief Wait until the poller has started a cycle that observed the given revision.
+    *
+    * @param revision Revision to wait for.
+    */
+   void WaitForRevision(std::uint64_t revision) noexcept {
+      std::unique_lock lock{mutex_};
+      if (std::this_thread::get_id() == reactor_id_) {
+         return;
+      }
+
+      cv_.wait(lock, [this, revision] { return observed_revision_ >= revision || finished_; });
+   }
+
+   /**
+    * @brief Snapshot the registered waits for one poll cycle.
+    *
+    * Publishes the current revision before blocking in `poll`, which is what `WaitForRevision()`
+    * waits for.
+    *
+    * @param wake_socket Descriptor the poller wakes on.
+    *
+    * @return The descriptors and ids to poll, flagged `stop` when shutdown was requested.
+    *
+    * @throws std::bad_alloc if the snapshot cannot be built.
+    */
+   Cycle Snapshot(NativeSocket wake_socket) noexcept(false) {
+      Cycle            cycle{};
+      std::scoped_lock lock{mutex_};
+
+      // Publish the revision *before* the stop check: a waiter must observe that this cycle has
+      // started even when it is the cycle that shuts the reactor down.
+      observed_revision_ = revision_;
+      cv_.notify_all();
+
+      if (stopped_) {
+         cycle.stop = true;
+         return cycle;
+      }
+
+      cycle.descriptors.push_back({.fd = wake_socket, .events = POLLIN, .revents = 0});
+      for (auto const& [id, waiter] : pending_) {
+         cycle.descriptors.push_back(
+           {.fd = waiter.socket_,
+            .events =
+              static_cast<short>(waiter.event_ == SocketReadiness::Event::READ ? POLLIN : POLLOUT),
+            .revents = 0}
+         );
+         cycle.ids.push_back(id);
+      }
+
+      return cycle;
+   }
+
+   /**
+    * @brief Remove the waits the poll reported as ready.
+    *
+    * @param cycle Polled descriptors.
+    *
+    * @return The removed waits, each with the error its events imply.
+    *
+    * @throws std::bad_alloc if the ready waits cannot be collected.
+    */
+   std::vector<std::pair<Waiter, std::exception_ptr>>
+   TakeReady(Cycle const& cycle) noexcept(false) {
+      std::vector<std::pair<Waiter, std::exception_ptr>> ready{};
+      std::scoped_lock                                   lock{mutex_};
+
+      for (std::size_t i = 0; i < cycle.ids.size(); ++i) {
+         auto const events = cycle.descriptors[i + 1].revents;
+         if (!events) {
+            continue;
+         }
+
+         auto const it = pending_.find(cycle.ids[i]);
+         if (it == pending_.end()) {
+            continue;
+         }
+
+         auto error = ReadinessError(events);
+         ready.emplace_back(std::move(it->second), std::move(error));
+         pending_.erase(it);
+      }
+
+      return ready;
+   }
+
+   /**
+    * @brief Mark the poller stopped and hand over whatever was still pending.
+    *
+    * @return The waits that still have to be completed.
+    *
+    * @throws std::bad_alloc if the pending waits cannot be handed over.
+    */
+   std::unordered_map<std::uint64_t, Waiter> TakePending() noexcept(false) {
+      std::unordered_map<std::uint64_t, Waiter> pending{};
+      std::scoped_lock                          lock{mutex_};
+
+      stopped_  = true;
+      finished_ = true;
+      pending.swap(pending_);
+      cv_.notify_all();
+
+      return pending;
+   }
+
+   /** @brief Record the poller thread, so waits can tell whether they run on it. */
+   void MarkReactor() noexcept {
+      std::scoped_lock lock{mutex_};
+      reactor_id_ = std::this_thread::get_id();
+   }
+
+   /**
+    * @brief Whether the calling thread is the poller thread.
+    *
+    * @return True when called from the poller thread.
+    */
+   [[nodiscard]] bool OnReactor() const noexcept {
+      std::scoped_lock lock{mutex_};
+      return reactor_id_ == std::this_thread::get_id();
+   }
+
+   /** @brief Ask the poller to shut down. */
+   void MarkStopped() noexcept {
+      std::scoped_lock lock{mutex_};
+      stopped_ = true;
+   }
+
+   /** @brief Record that the poller thread is about to exit. */
+   void MarkExited() noexcept {
+      {
+         std::scoped_lock lock{mutex_};
+         exited_ = true;
+      }
+
+      cv_.notify_all();
+   }
+
+   /** @brief Wait until the poller thread has exited. */
+   void WaitExited() noexcept {
+      std::unique_lock lock{mutex_};
+      cv_.wait(lock, [this] {
+         return exited_;
+      });
+   }
+
+private:
+   /**
+    * @brief Reason a wait request cannot be registered, if any.
+    *
+    * @param socket Socket to monitor.
+    * @param event Read or write readiness to monitor.
+    *
+    * @return The rejection to report, or an empty pointer when the wait is valid.
+    *
+    * @throws std::bad_alloc if the rejection object cannot be allocated.
+    */
+   [[nodiscard]] std::exception_ptr
+   Rejection(NativeSocket socket, SocketReadiness::Event event) const noexcept(false) {
+      if (stopped_) {
+         return std::make_exception_ptr(std::runtime_error("Socket readiness poller is stopped"));
+      }
+
+      if (!SocketPlatform::Valid(socket)) {
+         return std::make_exception_ptr(std::invalid_argument("Invalid socket"));
+      }
+
+      if (event != SocketReadiness::Event::READ && event != SocketReadiness::Event::WRITE) {
+         return std::make_exception_ptr(std::invalid_argument("Invalid socket readiness event"));
+      }
+
+      return {};
+   }
+
+   mutable std::mutex                        mutex_{};
+   std::condition_variable                   cv_{};
+   std::unordered_map<std::uint64_t, Waiter> pending_{};
+   std::uint64_t                             next_id_{};
+   std::uint64_t                             revision_{};
+   std::uint64_t                             observed_revision_{};
+   std::thread::id                           reactor_id_{};
+   bool                                      stopped_{};
+   bool                                      finished_{};
+   bool                                      exited_{};
+};
+
+}  // namespace
 
 class SocketReadiness::Impl : public std::enable_shared_from_this<SocketReadiness::Impl> {
 public:
@@ -51,40 +472,23 @@ public:
     * @brief Create the poller and start its thread.
     *
     * @param dispatcher Schedules readiness completions.
+    *
+    * @throws std::bad_alloc if the dispatcher cannot be stored.
     */
-   explicit Impl(CompletionDispatcher dispatcher)
+   explicit Impl(CompletionDispatcher dispatcher) noexcept(false)
       : dispatcher_(std::move(dispatcher)) {}
 
-   /** @brief Start the poller with shared state retained until its thread exits. */
-   void Start() {
+   /**
+    * @brief Start the poller with shared state retained until its thread exits.
+    *
+    * @throws std::system_error if the poller thread cannot be started.
+    */
+   void Start() noexcept(false) {
       thread_ = std::thread([self = shared_from_this()] {
-#ifndef NDEBUG
-#   if defined(_WIN32)
-         HRESULT const result{SetThreadDescription(GetCurrentThread(), L"SocketReadiness")};
-         if (FAILED(result)) {
-            std::cerr << "Failed to name socket readiness thread: " << result << std::endl;
-         }
-#   elif (defined(__linux__) || defined(__APPLE__))
-#      ifdef __APPLE__
-         int const result{pthread_setname_np("SocketReadiness")};
-#      else
-         int const result{pthread_setname_np(pthread_self(), "SocketReadiness")};
-#      endif
-
-         if (result != 0) {
-            std::cerr << "Failed to name socket readiness thread: "
-                      << std::error_code(result, std::generic_category()).message() << std::endl;
-         }
-#   endif
-#endif
-
+         NamePollerThread();
+         self->registry_.MarkReactor();
          self->Run();
-         {
-            std::scoped_lock lock{self->mutex_};
-            self->exited_ = true;
-         }
-
-         self->cv_.notify_all();
+         self->registry_.MarkExited();
       });
    }
 
@@ -95,42 +499,15 @@ public:
     * @param event Read or write readiness to monitor.
     *
     * @return A promise for the wait result.
+    *
+    * @throws std::bad_alloc if the wait or its promise cannot be allocated.
     */
-   WPromise<void> Wait(NativeSocket socket, Event event) {
+   WPromise<void> Wait(NativeSocket socket, Event event) noexcept(false) {
       auto [promise, resolve, reject] = Promise<void>::Create();
-
-      {
-         std::scoped_lock lock{mutex_};
-         if (stopped_) {
-            reject->Apply<std::runtime_error>("Socket readiness poller is stopped");
-            return std::move(promise);
-         }
-
-         if (!SocketPlatform::Valid(socket)) {
-            reject->Apply<std::invalid_argument>("Invalid socket");
-            return std::move(promise);
-         }
-
-         if (event != Event::READ && event != Event::WRITE) {
-            reject->Apply<std::invalid_argument>("Invalid socket readiness event");
-            return std::move(promise);
-         }
-
-         auto const id = next_id_++;
-         pending_.emplace(
-           id,
-           Waiter{
-             .socket_  = socket,
-             .event_   = event,
-             .resolve_ = std::move(resolve),
-             .reject_  = std::move(reject)
-           }
-         );
-
-         ++revision_;
+      if (registry_.Register(socket, event, std::move(resolve), std::move(reject))) {
+         platform_.Wake();
       }
 
-      platform_.Wake();
       return std::move(promise);
    }
 
@@ -138,27 +515,15 @@ public:
     * @brief Remove waits and wait for the corresponding poll snapshot to retire.
     *
     * @param socket Socket whose waits should be cancelled.
+    *
+    * @throws std::bad_alloc if the cancelled waits or their rejection cannot be allocated.
     */
-   void Cancel(NativeSocket socket) {
-      std::vector<Waiter> cancelled{};
+   void Cancel(NativeSocket socket) noexcept(false) {
+      std::uint64_t       revision{};
+      std::vector<Waiter> cancelled = registry_.TakeCancelled(socket, revision);
 
-      std::unique_lock lock{mutex_};
-      for (auto it = pending_.begin(); it != pending_.end();) {
-         if (it->second.socket_ == socket) {
-            cancelled.push_back(std::move(it->second));
-            it = pending_.erase(it);
-         } else {
-            ++it;
-         }
-      }
-
-      auto const revision = ++revision_;
       platform_.Wake();
-      if (std::this_thread::get_id() != reactor_id_) {
-         auto const processed = [&] { return observed_revision_ >= revision || finished_; };
-         cv_.wait(lock, processed);
-      }
-      lock.unlock();
+      registry_.WaitForRevision(revision);
 
       for (auto& waiter : cancelled) {
          Complete(std::move(waiter), Cancelled());
@@ -166,56 +531,54 @@ public:
    }
 
    /** @brief Stop and join the poller, scheduling rejection of remaining waits. */
-   void Stop() {
-      bool on_reactor = false;
-      {
-         std::scoped_lock lock{mutex_};
-         stopped_   = true;
-         on_reactor = reactor_id_ == std::this_thread::get_id();
-      }
-
-      platform_.Wake();
-      std::thread joiner;
-      {
-         std::scoped_lock lock{stop_mutex_};
-         if (thread_.joinable()) {
-            if (on_reactor) {
-               thread_.detach();
-            } else {
-               joiner = std::move(thread_);
-            }
-         }
-      }
-
-      if (on_reactor) {
-         // A reactor cannot join itself: the owner reports the failure on its next Stop().
+   void Stop() noexcept {
+      if (RequestStop()) {
          return;
       }
 
-      if (joiner.joinable()) {
-         joiner.join();
-      } else {
-         std::unique_lock lock{mutex_};
-         auto const       exited = [&] { return exited_; };
-         cv_.wait(lock, exited);
-      }
-
-      // Reported here rather than from the reactor thread: printing `what()` from the reactor
-      // races with the owner releasing the very same exception object once its wait completes.
+      AwaitExit();
       ReportStoredFailure();
    }
 
 private:
-   struct Waiter {
-      NativeSocket                            socket_;
-      Event                                   event_;
-      std::shared_ptr<promise::Resolve<void>> resolve_;
-      std::shared_ptr<promise::Reject>        reject_;
-   };
+   /**
+    * @brief Ask the poller to stop, detaching its thread when called from that thread.
+    *
+    * @return Whether the caller runs on the poller thread, which then cannot be joined.
+    */
+   bool RequestStop() noexcept {
+      registry_.MarkStopped();
+      platform_.Wake();
 
-   /** @brief Create the exception used for cancelled readiness waits. */
-   static std::exception_ptr Cancelled() {
-      return std::make_exception_ptr(std::runtime_error("Socket readiness wait cancelled"));
+      if (!registry_.OnReactor()) {
+         return false;
+      }
+
+      std::scoped_lock lock{stop_mutex_};
+      // A reactor cannot join itself: the owner reports the failure on its next Stop().
+      if (thread_.joinable()) {
+         thread_.detach();
+      }
+
+      return true;
+   }
+
+   /** @brief Join the poller thread, or wait for it to exit when it was detached. */
+   void AwaitExit() noexcept {
+      std::thread joiner{};
+      {
+         std::scoped_lock lock{stop_mutex_};
+         if (thread_.joinable()) {
+            joiner = std::move(thread_);
+         }
+      }
+
+      if (joiner.joinable()) {
+         joiner.join();
+         return;
+      }
+
+      registry_.WaitExited();
    }
 
    /**
@@ -223,10 +586,14 @@ private:
     *
     * @param waiter Waiter to complete.
     * @param error Error to report, or an empty exception pointer for success.
+    *
+    * @throws std::bad_alloc if the completion work cannot be allocated.
+    * @throws std::exception Whatever the completion dispatcher throws other than `QueueStopped`,
+    *         which is reported through the promise instead.
     */
-   void Complete(Waiter waiter, std::exception_ptr error = {}) {
+   void Complete(Waiter waiter, std::exception_ptr error = {}) noexcept(false) {
       auto               reject = waiter.reject_;
-      std::exception_ptr dispatch_error;
+      std::exception_ptr dispatch_error{};
       {
          std::scoped_lock lock{dispatch_mutex_};
          if (!dispatch_error_) {
@@ -252,66 +619,6 @@ private:
       }
    }
 
-   /** @brief Outcome of one reactor cycle. */
-   enum class CycleOutcome {
-      /** @brief Sockets were polled, ready waiters must be completed. */
-      READY,
-      /** @brief The interrupt was spurious, poll again immediately. */
-      RETRY,
-      /** @brief The reactor must shut down. */
-      STOP,
-   };
-
-   /** @brief Descriptors and ids collected for one poll cycle. */
-   struct Cycle {
-      /** @brief Descriptors handed to `poll`, the wake socket first. */
-      std::vector<SocketPlatform::PollDescriptor> descriptors{};
-      /** @brief Pending waiter ids, aligned with `descriptors[1..]`. */
-      std::vector<std::uint64_t> ids{};
-      /** @brief Whether the reactor was asked to stop. */
-      bool stop{};
-   };
-
-   /** @brief Record the reactor thread. */
-   void MarkReactor() {
-      std::scoped_lock lock{mutex_};
-      reactor_id_ = std::this_thread::get_id();
-   }
-
-   /**
-    * @brief Collect the descriptors to poll for the next cycle.
-    *
-    * Publishes the current revision before blocking in `poll`, which is what `Wake()` waits for.
-    *
-    * @return The cycle, flagged `stop` when shutdown was requested.
-    */
-   Cycle NextCycle() {
-      Cycle cycle{};
-      std::scoped_lock lock{mutex_};
-
-      // Publish the revision *before* the stop check: a waiter must observe that this cycle has
-      // started even when it is the cycle that shuts the reactor down.
-      observed_revision_ = revision_;
-      cv_.notify_all();
-
-      if (stopped_) {
-         cycle.stop = true;
-         return cycle;
-      }
-
-      cycle.descriptors.push_back({.fd = platform_.WakeSocket(), .events = POLLIN, .revents = 0});
-      for (auto const& [id, waiter] : pending_) {
-         cycle.descriptors.push_back(
-           {.fd      = waiter.socket_,
-            .events  = static_cast<short>(waiter.event_ == Event::READ ? POLLIN : POLLOUT),
-            .revents = 0}
-         );
-         cycle.ids.push_back(id);
-      }
-
-      return cycle;
-   }
-
    /**
     * @brief Poll once and report a fatal error, if any.
     *
@@ -319,119 +626,40 @@ private:
     * @param failure Receives the failure to report on shutdown.
     *
     * @return The cycle outcome.
+    *
+    * @throws std::bad_alloc if the failure cannot be stored.
     */
-   CycleOutcome PollOnce(Cycle& cycle, std::exception_ptr& failure) {
+   CycleOutcome PollOnce(Cycle& cycle, std::exception_ptr& failure) noexcept(false) {
       if (platform_.Poll(cycle.descriptors) < 0) {
          return PollFailure(failure);
       }
 
-      return DrainWake(cycle, failure);
-   }
-
-   /**
-    * @brief Translate a negative poll result.
-    *
-    * @param failure Receives the failure to report on shutdown.
-    *
-    * @return `RETRY` for a spurious interrupt, `STOP` otherwise.
-    */
-   static CycleOutcome PollFailure(std::exception_ptr& failure) {
-      int const error = SocketPlatform::LastError();
-      if (SocketPlatform::Interrupted(error)) {
-         return CycleOutcome::RETRY;
-      }
-
-      failure = std::make_exception_ptr(
-        std::system_error(error, std::system_category(), "socket readiness poll")
-      );
-      return CycleOutcome::STOP;
-   }
-
-   /**
-    * @brief Clear the wake socket when it is readable.
-    *
-    * @param cycle Polled descriptors.
-    * @param failure Receives the failure to report on shutdown.
-    *
-    * @return `READY` when the cycle can continue, `STOP` when draining failed.
-    */
-   CycleOutcome DrainWake(Cycle const& cycle, std::exception_ptr& failure) {
-      if (!cycle.descriptors.front().revents) {
-         return CycleOutcome::READY;
-      }
-
-      try {
-         platform_.DrainWake();
-         return CycleOutcome::READY;
-      } catch (std::system_error const&) {
-         failure = std::current_exception();
-         return CycleOutcome::STOP;
-      }
+      return DrainWake(platform_, cycle, failure);
    }
 
    /**
     * @brief Remove and complete every waiter the poll reported as ready.
     *
     * @param cycle Polled descriptors.
+    *
+    * @throws std::bad_alloc if the ready waits cannot be collected.
     */
-   void CompleteReady(Cycle const& cycle) {
-      std::vector<std::pair<Waiter, std::exception_ptr>> ready{};
-      {
-         std::scoped_lock lock{mutex_};
-         for (std::size_t i = 0; i < cycle.ids.size(); ++i) {
-            auto const events = cycle.descriptors[i + 1].revents;
-            if (events) {
-               TakeReady(cycle.ids[i], events, ready);
-            }
-         }
-      }
-
+   void CompleteReady(Cycle const& cycle) noexcept(false) {
+      auto ready = registry_.TakeReady(cycle);
       for (auto& [waiter, error] : ready) {
          Complete(std::move(waiter), std::move(error));
       }
    }
 
    /**
-    * @brief Move one pending waiter out of the registry, with the error its events imply.
-    *
-    * @param id Waiter id.
-    * @param events Reported poll events.
-    * @param ready Destination list.
-    */
-   void TakeReady(
-     std::uint64_t                                       id,
-     short                                               events,
-     std::vector<std::pair<Waiter, std::exception_ptr>>& ready
-   ) {
-      auto const it = pending_.find(id);
-      if (it == pending_.end()) {
-         return;
-      }
-
-      std::exception_ptr error;
-      if (events & POLLNVAL) {
-         error = std::make_exception_ptr(std::runtime_error("Invalid polled socket"));
-      }
-
-      ready.emplace_back(std::move(it->second), std::move(error));
-      pending_.erase(it);
-   }
-
-   /**
     * @brief Mark the reactor stopped and fail whatever was still pending.
     *
     * @param failure Failure to report to the remaining waiters and on the console.
+    *
+    * @throws std::bad_alloc if the pending waits or their rejection cannot be allocated.
     */
-   void Shutdown(std::exception_ptr const& failure) {
-      std::unordered_map<std::uint64_t, Waiter> pending{};
-      {
-         std::scoped_lock lock{mutex_};
-         stopped_  = true;
-         finished_ = true;
-         pending.swap(pending_);
-         cv_.notify_all();
-      }
-
+   void Shutdown(std::exception_ptr const& failure) noexcept(false) {
+      auto pending = registry_.TakePending();
       for (auto& [id, waiter] : pending) {
          Complete(std::move(waiter), failure ? failure : Cancelled());
       }
@@ -440,10 +668,10 @@ private:
    }
 
    /** @brief Report the failure that stopped the reactor, if any, exactly once. */
-   void ReportStoredFailure() {
+   void ReportStoredFailure() noexcept {
       std::exception_ptr failure{};
       {
-         std::scoped_lock lock{mutex_};
+         std::scoped_lock lock{failure_mutex_};
          failure  = failure_;
          failure_ = {};
       }
@@ -452,29 +680,19 @@ private:
    }
 
    /**
-    * @brief Print the failure that stopped the reactor.
+    * @brief Poll registered sockets until stopped or a fatal polling error occurs.
     *
-    * @param failure Failure to report, or an empty pointer.
+    * @note Runs on the poller thread. A `noexcept(false)` signature is required because poll
+    *       bookkeeping allocates, but an exception escaping a `std::thread` entry point terminates
+    *       the process, so every failure is funnelled into `Shutdown()` instead.
+    *
+    * @throws std::bad_alloc if poll bookkeeping cannot be allocated.
     */
-   static void ReportFailure(std::exception_ptr const& failure) {
-      if (!failure) {
-         return;
-      }
-
-      try {
-         std::rethrow_exception(failure);
-      } catch (std::exception const& error) {
-         std::cerr << error.what() << std::endl;
-      }
-   }
-
-   /** @brief Poll registered sockets until stopped or a fatal polling error occurs. */
-   void Run() {
+   void Run() noexcept(false) {
       std::exception_ptr failure{};
-      MarkReactor();
 
       for (;;) {
-         auto cycle = NextCycle();
+         auto cycle = registry_.Snapshot(platform_.WakeSocket());
          if (cycle.stop) {
             break;
          }
@@ -494,46 +712,38 @@ private:
       Shutdown(failure);
    }
 
-   SocketPlatform                            platform_{};
-   CompletionDispatcher                      dispatcher_{};
-   std::mutex                                mutex_{};
-   std::mutex                                stop_mutex_{};
-   std::mutex                                dispatch_mutex_{};
-   std::exception_ptr                        dispatch_error_{};
-   std::condition_variable                   cv_{};
-   std::unordered_map<std::uint64_t, Waiter> pending_{};
-   std::uint64_t                             next_id_{};
-   std::uint64_t                             revision_{};
-   std::uint64_t                             observed_revision_{};
-   std::exception_ptr                        failure_{};
-   bool                                      stopped_{};
-   bool                                      finished_{};
-   bool                                      exited_{};
-   std::thread::id                           reactor_id_{};
-   std::thread                               thread_{};
+   SocketPlatform       platform_{};
+   CompletionDispatcher dispatcher_{};
+   WaitRegistry         registry_{};
+   std::mutex           stop_mutex_{};
+   std::mutex           dispatch_mutex_{};
+   std::mutex           failure_mutex_{};
+   std::exception_ptr   dispatch_error_{};
+   std::exception_ptr   failure_{};
+   std::thread          thread_{};
 };
 
-SocketReadiness::SocketReadiness(CompletionDispatcher dispatcher)
+SocketReadiness::SocketReadiness(CompletionDispatcher dispatcher) noexcept(false)
    : impl_(std::make_shared<Impl>(std::move(dispatcher))) {
    impl_->Start();
 }
 
-SocketReadiness::~SocketReadiness() { impl_->Stop(); }
+SocketReadiness::~SocketReadiness() noexcept { impl_->Stop(); }
 
 WPromise<void>
-SocketReadiness::Wait(NativeSocket socket, Event event) {
+SocketReadiness::Wait(NativeSocket socket, Event event) noexcept(false) {
    auto impl = impl_;
    return impl->Wait(socket, event);
 }
 
 void
-SocketReadiness::Cancel(NativeSocket socket) {
+SocketReadiness::Cancel(NativeSocket socket) noexcept {
    auto impl = impl_;
    impl->Cancel(socket);
 }
 
 void
-SocketReadiness::Stop() {
+SocketReadiness::Stop() noexcept {
    auto impl = impl_;
    impl->Stop();
 }
