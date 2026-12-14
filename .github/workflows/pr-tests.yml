@@ -23,8 +23,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  COVERAGE_LINE_MIN: "75"
-  COVERAGE_BRANCH_MIN: "33"
+  # Enforced floors, not the current numbers. Line coverage is 94% and branch 64% on Linux with
+  # gcc-14; the gap is deliberately held so a small refactor does not fail the build, while a
+  # genuine regression - a new untested source file - does.
+  COVERAGE_LINE_MIN: "90"
+  COVERAGE_BRANCH_MIN: "55"
 
 jobs:
   jspronet-tests:

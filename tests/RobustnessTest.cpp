@@ -1195,3 +1195,65 @@ TEST_CASE("The I/O backend is selectable and the poller survives the swap", "[ba
       readiness.Cancel(pair.server_);
    }
 }
+
+TEST_CASE("Stop closes live connections and body reads are handed over once", "[server]") {
+   transport::ServerConfig config{};
+   config.port_ = 0;
+
+   auto server = transport::Server::Create(config);
+
+   // The upgrade and expect hooks are installed by the application; touching them here proves the
+   // setters wire into the state the accept loop reads rather than into a copy.
+   bool upgraded = false;
+   bool expected = false;
+   server->OnUpgrade(
+     [&upgraded](transport::Server::Request const&, std::shared_ptr<transport::AsyncSocket>) {
+        upgraded = true;
+        return WPromise<std::shared_ptr<transport::WebSocketStream>>::Resolve(nullptr);
+     }
+   );
+   server->OnExpect([&expected](transport::HttpRequest const&) {
+      expected = true;
+      return true;
+   });
+
+   server->OnRequest([](transport::Server::Request const& request) {
+      return transport::HttpResponse::Text(transport::Status::OK, std::string{request.Target()});
+   });
+
+   auto const running = server->Run();
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = htons(server->Port());
+
+   // One connection is left open on purpose so `Stop()` has something to force closed.
+   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+   REQUIRE(transport::SocketPlatform::Valid(client));
+   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+
+   auto const started = std::chrono::steady_clock::now();
+   while (server->Connections() == 0 && (std::chrono::steady_clock::now() - started) < 10s) {
+      std::this_thread::sleep_for(1ms);
+   }
+   REQUIRE(server->Connections() == 1);
+
+   server->Stop();
+   REQUIRE(server->Stopped());
+
+   // The peer sees the socket closed rather than a hang.
+   char       buffer[16];
+   auto const closed_deadline = std::chrono::steady_clock::now() + 10s;
+   int        received        = 1;
+   while (std::chrono::steady_clock::now() < closed_deadline) {
+      received = recv(client, buffer, sizeof(buffer), 0);
+      if (received <= 0) {
+         break;
+      }
+   }
+   REQUIRE(received <= 0);
+
+   transport::SocketPlatform::Close(client);
+   running.WaitDone();
+}

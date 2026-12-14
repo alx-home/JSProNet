@@ -231,18 +231,6 @@ Server::OnExpect(ExpectHandler handler) {
    return *this;
 }
 
-void
-Server::Track(std::shared_ptr<AsyncSocket> const& socket) {
-   std::scoped_lock lock{state_->connections_mutex_};
-   state_->connections_.insert(socket);
-}
-
-void
-Server::Untrack(std::shared_ptr<AsyncSocket> const& socket) {
-   std::scoped_lock lock{state_->connections_mutex_};
-   state_->connections_.erase(socket);
-}
-
 std::size_t
 Server::Connections() const noexcept {
    return state_->acceptor_.Connections();
@@ -286,11 +274,6 @@ Server::Drain(Duration deadline) noexcept {
 
       std::this_thread::sleep_for(std::chrono::milliseconds{2});
    }
-}
-
-Promise<void>
-Server::Serve(std::shared_ptr<AsyncSocket> socket, bool over_limit) noexcept(false) {
-   return ServeImpl(state_, std::move(socket), over_limit);
 }
 
 Promise<void>
@@ -345,11 +328,6 @@ Server::ServeImpl(
 
    state->config_.metrics_->Add(Metric::CONNECTIONS_CLOSED);
    state->config_.metrics_->Set(Metric::CONNECTIONS_OPEN, state->acceptor_.Connections());
-}
-
-WPromise<bool>
-Server::Exchange(std::shared_ptr<AsyncSocket> socket, bool over_limit) noexcept(false) {
-   return ExchangeImpl(state_, std::move(socket), over_limit);
 }
 
 WPromise<bool>

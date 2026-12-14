@@ -198,10 +198,10 @@ private:
  * @brief Severity of a log record.
  */
 enum class LogLevel : std::uint8_t {
-   /** @brief Verbose detail, off in production. */
    /** @brief Verbose detail, off in production. Spelled `DBG` because `DEBUG` is a Windows macro.
     */
    DBG,
+   /** @brief Normal operation: one line per notable event. */
    INFO,
    /** @brief Something recoverable went wrong. */
    WARNING,

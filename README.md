@@ -1250,7 +1250,7 @@ Measured on both platforms, **Release**, 100 samples per benchmark. In-memory nu
 | `Send`, 16 small parts one call each, 1 KiB total | 78.0 us | **8.0 us** |
 | `SendVectored`, the same 16 parts in one call | **5.2 us** | **2.8 us** |
 
-The same test suite runs on both (`65` cases on Linux, `59` on Windows - the epoll and fault-injection cases only exist there), and the CPU column from `transport_benchmark "[cpu]"` shows `cpu/wall` of 1.00 for every in-memory row on both platforms.
+The same test suite runs on both (`69` cases on Linux, `63` on Windows - the epoll and fault-injection cases only exist there), and the CPU column from `transport_benchmark "[cpu]"` shows `cpu/wall` of 1.00 for every in-memory row on both platforms.
 
 Three things the cross-platform numbers say, which a single-machine table could not:
 

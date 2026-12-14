@@ -55,25 +55,6 @@ struct ExchangeResult {
    bool keep_alive_{};
 };
 
-/**
- * @brief One-call HTTP/1.1 and WebSocket server.
- *
- * It owns the pool, the readiness poller and the listener, then runs an accept loop that applies
- * the configured limits, deadlines, connection caps and graceful shutdown. A handler only has to
- * return a response; everything a production server needs is already wired:
- *
- * ```cpp
- * auto server = transport::Server::Create(config);
- * server->OnRequest([](transport::Request const& request) {
- *    return transport::HttpResponse::Text(transport::Status::OK, "hello");
- * });
- * co_await server->Run();
- * server->Drain(5s);
- * ```
- *
- * `Pool`, `SocketReadiness`, `Acceptor` and `AsyncSocket` stay public for callers that need the
- * lower layers, but this is the documented entry point.
- */
 /** @brief Everything the server needs to start. */
 struct ServerConfig {
    /** @brief Port to listen on; `0` picks an ephemeral port. */
@@ -121,6 +102,25 @@ struct ServerConfig {
    std::shared_ptr<LogSink> log_{};
 };
 
+/**
+ * @brief One-call HTTP/1.1 and WebSocket server.
+ *
+ * It owns the pool, the readiness poller and the listener, then runs an accept loop that applies
+ * the configured limits, deadlines, connection caps and graceful shutdown. A handler only has to
+ * return a response; everything a production server needs is already wired:
+ *
+ * ```cpp
+ * auto server = transport::Server::Create(config);
+ * server->OnRequest([](transport::Request const& request) {
+ *    return transport::HttpResponse::Text(transport::Status::OK, "hello");
+ * });
+ * co_await server->Run();
+ * server->Drain(5s);
+ * ```
+ *
+ * `Pool`, `SocketReadiness`, `Acceptor` and `AsyncSocket` stay public for callers that need the
+ * lower layers, but this is the documented entry point.
+ */
 class Server {
 public:
    /**
@@ -298,16 +298,6 @@ private:
    explicit Server(ServerConfig config) noexcept(false);
 
    /**
-    * @brief Serve one accepted connection until it closes or the server drains.
-    *
-    * @param socket Adopted connection.
-    * @param over_limit Whether the connection exceeded the ceiling and must be answered with 503.
-    *
-    * @return A promise resolved when the connection is finished.
-    */
-   Promise<void> Serve(std::shared_ptr<AsyncSocket> socket, bool over_limit) noexcept(false);
-
-   /**
     * @brief Session body, taking the state by value so a detached session cannot outlive it.
     *
     * @param state Server state, kept alive for the whole session.
@@ -357,16 +347,6 @@ private:
    ) noexcept(false);
 
    /**
-    * @brief Read one request and answer it, honouring keep-alive.
-    *
-    * @param socket Connection to serve.
-    * @param over_limit Whether to answer 503 without reading further requests.
-    *
-    * @return `false` when the connection must close.
-    */
-   WPromise<bool> Exchange(std::shared_ptr<AsyncSocket> socket, bool over_limit) noexcept(false);
-
-   /**
     * @brief Read one request, writing the failure response if the peer cannot be read.
     *
     * @param state Server state.
@@ -390,10 +370,6 @@ private:
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket
    ) noexcept(false);
-
-   /** @brief Register and unregister a live connection for draining. */
-   void Track(std::shared_ptr<AsyncSocket> const& socket);
-   void Untrack(std::shared_ptr<AsyncSocket> const& socket);
 
    /**
     * @brief Shared so a session coroutine that outlives this handle cannot touch freed memory.

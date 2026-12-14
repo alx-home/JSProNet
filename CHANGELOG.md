@@ -38,7 +38,7 @@ pieces a production server needs. See *Migrating from 1.x* below.
   slowloris peer harmless.
 - **`Expect: 100-continue`**: `HttpRequestReader::Read` takes an optional decision callback and answers the peer after the headers, before the body arrives, so an unwanted upload can be refused with `417` without receiving it. `HttpRequestParser::HeaderBlockComplete()` and `Headers()` expose the same window.
 - **Request bodies**: `HttpRequest::body_` now carries the body (bounded by `Limits::body_bytes_`, chunked bodies de-chunked), and `Server::Request::ReadBody()` returns it. Previously bodies were counted and discarded, so POST and REST workloads were impossible.
-- **I/O backends**: `IIoBackend` seam with `PollBackend` (portable) and `EpollBackend` (Linux). `SocketReadiness` takes a backend, so the reactor is no longer welded to `poll`; `BackendName()` reports the choice. `MakeEpollBackend()` is only declared where epoll exists (`JSPRONET_HAS_EPOLL`), so a portability mistake is a compile error. Verified on both platforms: 65/65 tests on Linux with epoll as the default backend, 59/59 on Windows. IOCP is not implemented - it needs a proactor architecture, not another readiness backend.
+- **I/O backends**: `IIoBackend` seam with `PollBackend` (portable) and `EpollBackend` (Linux). `SocketReadiness` takes a backend, so the reactor is no longer welded to `poll`; `BackendName()` reports the choice. `MakeEpollBackend()` is only declared where epoll exists (`JSPRONET_HAS_EPOLL`), so a portability mistake is a compile error. Verified on both platforms: 69/69 tests on Linux with epoll as the default backend, 63/63 on Windows. IOCP is not implemented - it needs a proactor architecture, not another readiness backend.
 - **Batched completions**: every waiter found in one poll cycle is completed by a single dispatched task instead of one task each, so a busy cycle costs one queue push and one worker wake. Measured on 64 sockets becoming ready together: **14.8 us -> 6.3 us per socket on Linux**; unchanged wall time on Windows with less CPU spent on dispatch. Each waiter still receives its own result and its own error, which the suite asserts.
 - **Sharded pollers**: `ServerConfig::pollers_` starts N poller threads, each with its own `SocketReadiness` and backend instance, and hands accepted connections to them round-robin. `Server::Pollers()` reports the count. The listener, the connection ceiling, the metrics and shutdown stay global; `1` is the default and is exactly the previous behaviour. Accepts deliberately stay on one poller instead of using `SO_REUSEPORT`, which would buy nothing for a one-syscall accept path and would split the backlog.
 - **Gathered writes**: `ITransport::WriteMany`, `AsyncSocket::WriteMany` and `WebSocketStream`'s coalescing. `PlainTransport` sends the parts with `writev`/`WSASend` and tracks a `(part, offset)` resume point, so a header and a body cost one syscall and no copy, and a run of queued frames retires with one send. Measured for 16 parts totalling 1 KiB: **78 us -> 5.2 us on Windows, 8.0 us -> 2.8 us on Linux**. The default `ITransport::WriteMany` awaits `Write()` per part, so a third-party transport written against 2.0 keeps working without implementing it.
@@ -81,6 +81,18 @@ pieces a production server needs. See *Migrating from 1.x* below.
 - `co_await` on a bare `Promise` is not supported by the promise library and crashed at run time.
   Every coroutine is now split into a `Promise` body plus a `WPromise` wrapper, and only handles are
   awaited.
+- **`PlainTransport` closed its descriptor while the poller could still act on it.** The poller
+  keeps every watched descriptor in its registration set and calls `epoll_ctl`/`poll` on it from
+  another thread, so a transport destroyed without first cancelling left a window where the
+  descriptor was closed and then used - and, once the kernel reused the number, acted on an
+  unrelated socket. `~PlainTransport` now cancels before closing, which waits for the poller to
+  publish a revision that no longer contains the socket. Found by running the suite under
+  ThreadSanitizer, which reports it as a race between `close` and `epoll_ctl`.
+- Enumerators, a class comment and the `LogLevel::INFO` entry were missing from the public headers,
+  and the `Server` class comment had been left attached to `ServerConfig`.
+- `Server::Serve`, `Server::Exchange`, `Server::Track` and `Server::Untrack` were private and never
+  called; the accept loop uses the `*Impl` bodies directly. Removed rather than tested.
+- One-line lambda bodies violated the project's one-statement-per-line rule in six places.
 
 ### Migrating from 1.x
 
