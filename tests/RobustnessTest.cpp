@@ -1310,9 +1310,9 @@ TEST_CASE("An upgrade handler owns the stream and its messages reach only it", "
      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
    );
 
-   // Two masked text frames: "one" and "two".
-   send_all("\x81\x83\x01\x02\x03\x04\x6f\x6d\x6e");
-   send_all("\x81\x83\x01\x02\x03\x04\x77\x75\x71");
+   // Two masked text frames: "one" and "two", each masked with 01 02 03 04.
+   send_all("\x81\x83\x01\x02\x03\x04\x6e\x6c\x66");
+   send_all("\x81\x83\x01\x02\x03\x04\x75\x75\x6c");
 
    std::string response{};
    auto const  deadline = std::chrono::steady_clock::now() + 10s;
@@ -1327,20 +1327,22 @@ TEST_CASE("An upgrade handler owns the stream and its messages reach only it", "
       }
    }
 
-   // The handshake and both echoes came back, in order.
-   REQUIRE(response.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
-   REQUIRE(response.find("\x81\x03one") != std::string::npos);
-   REQUIRE(response.find("\x81\x03two") != std::string::npos);
-   REQUIRE(received == 2);
-
-   // Closing the peer ends the read loop, which is what lets the handler's promise settle.
+   // Closing the peer ends the read loop, which is what lets the handler's promise settle. Tear
+   // the server down before asserting so a failure cannot leave a session parked on a live socket.
    transport::SocketPlatform::Close(client);
    auto const started = std::chrono::steady_clock::now();
    while (!finished && (std::chrono::steady_clock::now() - started) < 10s) {
       std::this_thread::sleep_for(1ms);
    }
-   REQUIRE(finished);
 
-   REQUIRE(server->Drain(2s) == 0);
+   auto const open_at_drain = server->Drain(2s);
    running.WaitDone();
+
+   // The handshake and both echoes came back, in order.
+   REQUIRE(response.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
+   REQUIRE(response.find("\x81\x03one") != std::string::npos);
+   REQUIRE(response.find("\x81\x03two") != std::string::npos);
+   REQUIRE(received == 2);
+   REQUIRE(finished);
+   REQUIRE(open_at_drain == 0);
 }
