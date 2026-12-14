@@ -25,6 +25,7 @@ SOFTWARE.
 #pragma once
 
 #include "NativeSocket.h"
+#include "Observability.h"
 
 #include <promise/promise.h>
 #include <utils/Pool.h>
@@ -64,6 +65,24 @@ public:
       : SocketReadiness([&pool](std::function<void()> completion) {
          pool.Dispatch(std::move(completion));
       }) {}
+
+   /**
+    * @brief Start the poller and report readiness counters.
+    *
+    * @tparam SIZE Number of worker threads in the completion pool.
+    *
+    * @param pool Pool used to dispatch completions; it must outlive this object.
+    * @param metrics Counters receiving completed and expired waits; may be null.
+    *
+    * @throws std::bad_alloc if the poller state or its thread cannot be allocated.
+    * @throws std::system_error if the poller thread cannot be started.
+    */
+   template <std::size_t SIZE>
+   SocketReadiness(Pool<true, SIZE>& pool, std::shared_ptr<Metrics> metrics) noexcept(false)
+      : SocketReadiness(
+          [&pool](std::function<void()> completion) { pool.Dispatch(std::move(completion)); },
+          std::move(metrics)
+        ) {}
    /** @brief Stop and join the poller. Pending continuations must also finish before pool teardown.
     */
    ~SocketReadiness() noexcept;
@@ -132,6 +151,18 @@ private:
     * @throws std::system_error if the poller thread cannot be started.
     */
    explicit SocketReadiness(CompletionDispatcher dispatcher) noexcept(false);
+   /**
+    * @brief Construct the poller with a completion dispatcher and metrics.
+    *
+    * @param dispatcher Schedules completion work on the pool.
+    * @param metrics Counters that receive completed and expired waits; may be null.
+    *
+    * @throws std::bad_alloc if the poller state or its thread cannot be allocated.
+    * @throws std::system_error if the poller thread cannot be started.
+    */
+   SocketReadiness(CompletionDispatcher dispatcher, std::shared_ptr<Metrics> metrics) noexcept(
+     false
+   );
    class Impl;
    std::shared_ptr<Impl> impl_;
 };

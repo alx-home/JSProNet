@@ -39,6 +39,7 @@ SOFTWARE.
 #include <jspronet/HttpRequestParser.h>
 #include <jspronet/HttpRequestReader.h>
 #include <jspronet/SocketPlatform.h>
+#include <jspronet/Observability.h>
 #include <jspronet/Server.h>
 #include <jspronet/Tls.h>
 #include <jspronet/SocketReadiness.h>
@@ -843,4 +844,120 @@ TEST_CASE("The default engine does no TLS and links no crypto", "[tls]") {
    // The default config must already carry the null engine, so opting out of TLS is implicit.
    REQUIRE(config.tls_);
    REQUIRE_FALSE(config.tls_->Secured());
+}
+TEST_CASE("Metrics count real traffic through the server", "[observability]") {
+   transport::ServerConfig config{};
+   config.port_ = 0;
+
+   auto server = transport::Server::Create(config);
+
+   server->OnRequest([](transport::Server::Request const&) {
+      return transport::HttpResponse::Text(transport::Status::OK, "hello");
+   });
+
+   auto const running = server->Run();
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = htons(server->Port());
+
+   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+   REQUIRE(transport::SocketPlatform::Valid(client));
+   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+
+   // One exchange on one connection.
+   std::array<char, 4096> const request{"GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"};
+   REQUIRE(send(client, request.data(), request.size() - 1, 0) == request.size() - 1);
+
+   std::string response{};
+   auto const  deadline = std::chrono::steady_clock::now() + 10s;
+   while (response.find("\r\n\r\n") == std::string::npos
+          && std::chrono::steady_clock::now() < deadline) {
+      std::array<char, 4096> buffer;
+      auto const             count = recv(client, buffer.data(), buffer.size(), 0);
+      if (count > 0) {
+         response.append(buffer.data(), static_cast<std::size_t>(count));
+      } else {
+         std::this_thread::sleep_for(1ms);
+      }
+   }
+
+   REQUIRE(response.starts_with("HTTP/1.1 200 OK"));
+
+   // Give the session a moment to unwind so the close is counted.
+   transport::SocketPlatform::Close(client);
+   server->Drain(1s);
+   running.WaitDone();
+
+   auto const& metrics = *config.metrics_;
+   REQUIRE(metrics.Get(transport::Metric::CONNECTIONS_ACCEPTED) >= 1);
+   REQUIRE(metrics.Get(transport::Metric::REQUESTS_TOTAL) >= 1);
+   REQUIRE(metrics.Get(transport::Metric::CONNECTIONS_CLOSED) >= 1);
+   REQUIRE(metrics.Get(transport::Metric::BYTES_OUT) >= response.size());
+   REQUIRE(metrics.Get(transport::Metric::WAITS_COMPLETED) >= 1);
+   REQUIRE(metrics.Get(transport::Metric::CONNECTIONS_SHED) == 0);
+}
+
+TEST_CASE("A metrics sink observes every counter change", "[observability]") {
+   // The sink is how an application publishes without scraping: assert it is actually called, and
+   // that the values it sees agree with the counters.
+   class RecordingSink final : public transport::Metrics::Sink {
+   public:
+      void Observe(transport::Metric metric, std::uint64_t value) noexcept override {
+         ++calls_;
+         last_metric_ = metric;
+         last_value_  = value;
+         if (metric == transport::Metric::REQUESTS_TOTAL) {
+            requests_ = value;
+         }
+      }
+
+      std::size_t       calls_{};
+      transport::Metric last_metric_{transport::Metric::COUNT};
+      std::uint64_t     last_value_{};
+      std::uint64_t     requests_{};
+   };
+
+   auto sink    = std::make_shared<RecordingSink>();
+   auto metrics = std::make_shared<transport::Metrics>(sink);
+
+   // No sink notification happens on construction, so zero calls before the first add.
+   REQUIRE(sink->calls_ == 0);
+
+   metrics->Add(transport::Metric::REQUESTS_TOTAL);
+   REQUIRE(sink->calls_ == 1);
+   REQUIRE(sink->last_metric_ == transport::Metric::REQUESTS_TOTAL);
+   REQUIRE(sink->last_value_ == 1);
+
+   metrics->Add(transport::Metric::REQUESTS_TOTAL, 4);
+   REQUIRE(sink->calls_ == 2);
+   REQUIRE(sink->requests_ == 5);
+   REQUIRE(metrics->Get(transport::Metric::REQUESTS_TOTAL) == 5);
+
+   metrics->Set(transport::Metric::CONNECTIONS_OPEN, 3);
+   REQUIRE(sink->calls_ == 3);
+   REQUIRE(sink->last_metric_ == transport::Metric::CONNECTIONS_OPEN);
+
+   // A metrics object with no sink still counts, so a server is observable even by scraping.
+   transport::Metrics quiet{};
+   quiet.Add(transport::Metric::BYTES_IN, 42);
+   REQUIRE(quiet.Get(transport::Metric::BYTES_IN) == 42);
+}
+
+TEST_CASE("Metric and log-level names are stable", "[observability]") {
+   // These strings appear in dashboards and log queries, so they are part of the contract.
+   REQUIRE(transport::MetricName(transport::Metric::CONNECTIONS_OPEN) == "connections_open");
+   REQUIRE(transport::MetricName(transport::Metric::REQUESTS_TOTAL) == "requests_total");
+   REQUIRE(transport::MetricName(transport::Metric::WAITS_EXPIRED) == "waits_expired");
+   REQUIRE(transport::MetricName(transport::Metric::COUNT).empty());
+
+   REQUIRE(transport::LogLevelName(transport::LogLevel::DBG) == "DEBUG");
+   REQUIRE(transport::LogLevelName(transport::LogLevel::ERR) == "ERROR");
+
+   // The system clock must be non-null and monotonic.
+   auto const clock = transport::MakeSystemClock();
+   REQUIRE(clock);
+   auto const first = clock->Now();
+   REQUIRE(clock->Now() >= first);
 }

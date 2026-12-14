@@ -545,8 +545,9 @@ public:
     *
     * @throws std::bad_alloc if the dispatcher cannot be stored.
     */
-   explicit Impl(CompletionDispatcher dispatcher) noexcept(false)
-      : dispatcher_(std::move(dispatcher)) {}
+   explicit Impl(CompletionDispatcher dispatcher, std::shared_ptr<Metrics> metrics) noexcept(false)
+      : metrics_(std::move(metrics))
+      , dispatcher_(std::move(dispatcher)) {}
 
    /**
     * @brief Start the poller with shared state retained until its thread exits.
@@ -727,6 +728,10 @@ private:
     */
    void CompleteExpired() noexcept(false) {
       auto expired = registry_.TakeExpired();
+      if (metrics_ && !expired.empty()) {
+         metrics_->Add(Metric::WAITS_EXPIRED, expired.size());
+      }
+
       for (auto& [waiter, error] : expired) {
          Complete(std::move(waiter), std::move(error));
       }
@@ -741,6 +746,10 @@ private:
     */
    void CompleteReady(Cycle const& cycle) noexcept(false) {
       auto ready = registry_.TakeReady(cycle);
+      if (metrics_ && !ready.empty()) {
+         metrics_->Add(Metric::WAITS_COMPLETED, ready.size());
+      }
+
       for (auto& [waiter, error] : ready) {
          Complete(std::move(waiter), std::move(error));
       }
@@ -810,19 +819,26 @@ private:
       Shutdown(failure);
    }
 
-   SocketPlatform       platform_{};
-   CompletionDispatcher dispatcher_{};
-   WaitRegistry         registry_{};
-   std::mutex           stop_mutex_{};
-   std::mutex           dispatch_mutex_{};
-   std::mutex           failure_mutex_{};
-   std::exception_ptr   dispatch_error_{};
-   std::exception_ptr   failure_{};
-   std::thread          thread_{};
+   std::shared_ptr<Metrics> metrics_{};
+   SocketPlatform           platform_{};
+   CompletionDispatcher     dispatcher_{};
+   WaitRegistry             registry_{};
+   std::mutex               stop_mutex_{};
+   std::mutex               dispatch_mutex_{};
+   std::mutex               failure_mutex_{};
+   std::exception_ptr       dispatch_error_{};
+   std::exception_ptr       failure_{};
+   std::thread              thread_{};
 };
 
 SocketReadiness::SocketReadiness(CompletionDispatcher dispatcher) noexcept(false)
-   : impl_(std::make_shared<Impl>(std::move(dispatcher))) {
+   : SocketReadiness(std::move(dispatcher), nullptr) {}
+
+SocketReadiness::SocketReadiness(
+  CompletionDispatcher     dispatcher,
+  std::shared_ptr<Metrics> metrics
+) noexcept(false)
+   : impl_(std::make_shared<Impl>(std::move(dispatcher), std::move(metrics))) {
    impl_->Start();
 }
 

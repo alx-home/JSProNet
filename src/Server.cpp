@@ -56,8 +56,8 @@ struct Server::State {
     */
    explicit State(ServerConfig settings)
       : config_{std::move(settings)}
+      , readiness_{pool_, config_.metrics_}
       , acceptor_{readiness_, SocketPlatform::Listen(config_.port_), config_.policy_} {}
-
    /** @brief Configuration, kept here so a detached session never reads a dead `Server`. */
    ServerConfig config_;
 
@@ -68,7 +68,7 @@ struct Server::State {
 
    /** @brief Run handlers on a bounded pool, so one slow handler cannot starve accepts. */
    Pool<true, 4>   pool_{"jspronet server"};
-   SocketReadiness readiness_{pool_};
+   SocketReadiness readiness_;
    Acceptor        acceptor_;
 
    /** @brief Live connections, so `Drain()` can close whatever is left. */
@@ -282,6 +282,9 @@ Server::ServeImpl(
    }
 
    state->acceptor_.Released();
+
+   state->config_.metrics_->Add(Metric::CONNECTIONS_CLOSED);
+   state->config_.metrics_->Set(Metric::CONNECTIONS_OPEN, state->acceptor_.Connections());
 }
 
 WPromise<bool>
@@ -362,7 +365,12 @@ Server::ExchangeBody(
       response.SetHeader("Connection", "close");
    }
 
-   co_await socket->Write(response.Serialize());
+   auto const serialized = response.Serialize();
+   auto&      metrics    = *state->config_.metrics_;
+   metrics.Add(Metric::REQUESTS_TOTAL);
+   metrics.Add(Metric::BYTES_OUT, serialized.size());
+
+   co_await socket->Write(serialized);
    co_return keep_alive && !state->stopping_.load();
 }
 
@@ -395,6 +403,14 @@ Server::Run() noexcept(false) {
                  state->readiness_, result.socket_, state->config_.limits_, state->config_.timeouts_
                );
                auto socket = AsyncSocket::Wrap(transport, result.socket_);
+
+               auto& metrics = *state->config_.metrics_;
+               metrics.Add(Metric::CONNECTIONS_ACCEPTED);
+               if (result.over_limit_) {
+                  metrics.Add(Metric::CONNECTIONS_SHED);
+               }
+
+               metrics.Set(Metric::CONNECTIONS_OPEN, state->acceptor_.Connections());
 
                // The session outlives this accept iteration and keeps the state alive through its
                // own capture, so nothing here can dangle.

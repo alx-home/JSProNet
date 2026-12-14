@@ -80,6 +80,7 @@ The promise layer costs little because it does little: a wait that can be satisf
 | WebSocket server streams | `WebSocketStream::Accept`, `Read`, `WriteText`, `Stop`, `Stopped` |
 | Socket-free protocol pieces | `HttpRequestParser`, `WebSocketHandshake::Accept`, `WebSocketProtocol` |
 | Pluggable transport | `ITransport` / `PlainTransport`, injected per connection through `ITlsEngine` |
+| Observability | `Metrics` counters (always on), `Metrics::Sink`, `LogSink`, injectable `Clock` |
 | TLS seam | `ServerConfig::tls_`: `NullTlsEngine` by default (no crypto linked), your engine to negotiate TLS |
 | Runtime limits | `Limits`, `Timeouts`, `ConnectionPolicy` - all configurable, no rebuild |
 | Benchmarks | `transport_benchmark`: wall-clock **and** CPU time per operation, per-core throughput |
@@ -1134,6 +1135,44 @@ The remaining messages report internal failures: `HTTP parser made no progress` 
 - IPv4 only, always bound to all interfaces.
 - One poller thread using `poll`/`WSAPoll`. There is no epoll or IOCP backend yet, so the poller is O(n) per cycle and a single thread: it fits thousands of connections, not hundreds of thousands. See the measured ceiling in [Performance](#performance).
 
+## Observability
+
+A server you cannot see into is not operable. The counters are **always maintained** (cheap atomics); a sink only decides where they go.
+
+```cpp
+#include <jspronet/Observability.h>
+
+class MySink final : public transport::Metrics::Sink {
+public:
+	void Observe(transport::Metric metric, std::uint64_t value) noexcept override {
+		// On the hot path: publish to a queue or a lock-free buffer. Never block here.
+		export_gauge(transport::MetricName(metric), value);
+	}
+};
+
+auto config      = transport::ServerConfig{};
+config.metrics_  = std::make_shared<transport::Metrics>(std::make_shared<MySink>());
+config.log_      = my_logger;   // optional, null silences the library
+```
+
+| Counter | Meaning |
+| --- | --- |
+| `connections_open` | Gauge: connections currently served |
+| `connections_accepted` | Accepted since start |
+| `connections_shed` | Refused past `max_connections_` |
+| `connections_closed` | Closed by peer, error or timeout |
+| `requests_total` | Requests that produced a response |
+| `requests_rejected` | Rejected instead of handled (503, 417, parse error) |
+| `bytes_in`, `bytes_out` | Byte throughput |
+| `waits_completed` | Readiness waits that fired |
+| `waits_expired` | Readiness waits that hit their deadline |
+| `accept_exhausted` | Accept attempts that ran out of descriptors |
+
+Names come from `MetricName()`, which is a stable contract: dashboards can key on them.
+
+- **`LogSink`** replaces the library's own `std::cerr` writes, so diagnostics route into your logger. `LogLevel` is `DBG`/`INFO`/`WARNING`/`ERR` - spelled that way because `DEBUG` and `ERROR` are Windows macros.
+- **`Clock`** is the time source for deadlines. Injecting a fake clock lets a test expire a timeout without sleeping.
+- Reading without a sink works too: `metrics.Get(Metric::REQUESTS_TOTAL)` from anywhere.
 ## Performance
 
 This library is fast where it matters, and the design is the reason: a request is validated in a single pass, a response is written with one allocation, a wait costs one promise and one poll registration, and nothing is copied that the caller already owns. Measured on Windows 11 24H2, MSVC 19.52, x86-64, **Release** (`/O2`), 100 samples per benchmark:

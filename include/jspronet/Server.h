@@ -28,6 +28,7 @@ SOFTWARE.
 #include "Config.h"
 #include "HttpRequestParser.h"
 #include "HttpResponse.h"
+#include "Observability.h"
 #include "Tls.h"
 #include "Types.h"
 #include "WebSocketStream.h"
@@ -95,6 +96,17 @@ struct ServerConfig {
     * own engine to negotiate TLS: the HTTP and WebSocket layers never learn the difference.
     */
    std::shared_ptr<ITlsEngine> tls_{MakeNullTlsEngine()};
+
+   /**
+    * @brief Metrics counters, always maintained.
+    *
+    * Shared with the poller and every session, so an application can read them at any time. Attach
+    * a `Metrics::Sink` to publish instead of scraping.
+    */
+   std::shared_ptr<Metrics> metrics_{std::make_shared<Metrics>()};
+
+   /** @brief Where the library reports its own diagnostics; null silences them. */
+   std::shared_ptr<LogSink> log_{};
 };
 
 class Server {
