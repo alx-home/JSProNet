@@ -25,6 +25,7 @@ SOFTWARE.
 #define CATCH_CONFIG_ENABLE_BENCHMARKING
 
 #include <jspronet/AsyncSocket.h>
+#include <jspronet/Compression.h>
 #include <jspronet/HttpRequestParser.h>
 #include <jspronet/HttpResponse.h>
 #include <jspronet/SocketPlatform.h>
@@ -37,6 +38,9 @@ SOFTWARE.
 #include <catch2/internal/catch_stdstreams.hpp>
 
 #include <chrono>
+#if JSPRONET_HAS_COMPRESSION
+#   include <format>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -812,6 +816,52 @@ TEST_CASE("CPU usage per operation", "[cpu][benchmark]") {
    ReportCpuRow("HttpResponse::Serialize, 4 KiB body", MeasureCpu([] {
                    static_cast<void>(SerializeOnce());
                 }));
+
+#if JSPRONET_HAS_COMPRESSION
+   // Content coding, reported both ways: the ratio is what the client stops downloading, the time
+   // is what the server pays. A 100 KiB HTML body is representative of a UI server's assets.
+   auto const compressible_body = [] {
+      std::string html{};
+      while (html.size() < 100 * 1024) {
+         html.append(
+           "<div class=\"panel\"><span class=\"label\">Altitude</span>"
+           "<span class=\"value\">35000 ft</span></div>\n"
+         );
+      }
+
+      return html;
+   }();
+
+   for (auto const encoding : {transport::Encoding::GZIP, transport::Encoding::BROTLI}) {
+      auto const supported = encoding == transport::Encoding::GZIP
+                               ? transport::CompressionSupport::Gzip()
+                               : transport::CompressionSupport::Brotli();
+      if (!supported) {
+         continue;
+      }
+
+      auto const encoded =
+        transport::Compress(encoding, compressible_body, transport::CompressionPolicy::Default());
+
+      Catch::cout() << std::format(
+        "{}: {} KiB -> {} KiB ({:.1f} % of the original)\n",
+        transport::EncodingName(encoding),
+        compressible_body.size() / 1024,
+        encoded.size() / 1024,
+        100.0 * static_cast<double>(encoded.size()) / static_cast<double>(compressible_body.size())
+      );
+
+      ReportCpuRow(
+        std::string{"Compress 100 KiB HTML, "} + std::string{transport::EncodingName(encoding)},
+        MeasureCpu([&] {
+           auto const out = transport::Compress(
+             encoding, compressible_body, transport::CompressionPolicy::Default()
+           );
+           static_cast<void>(out);
+        })
+      );
+   }
+#endif
 
    Pool<true, 2>               pool{"cpu benchmark pool"};
    transport::SocketReadiness  readiness{pool};

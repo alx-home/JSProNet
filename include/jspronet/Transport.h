@@ -256,12 +256,14 @@ private:
     *
     * @return The deadline, or an epoch time point meaning "no deadline".
     */
-   [[nodiscard]] static std::chrono::steady_clock::time_point Deadline(Duration budget) noexcept {
+   [[nodiscard]] std::chrono::steady_clock::time_point Deadline(Duration budget) const noexcept {
       if (budget <= Duration::zero()) {
          return {};
       }
 
-      return std::chrono::steady_clock::now()
+      // Read through the poller so the transport and its deadlines share one clock: a test that
+      // advances a fake clock moves both, instead of leaving the deadline on the real one.
+      return readiness_.Now()
              + std::chrono::duration_cast<std::chrono::steady_clock::duration>(budget);
    }
 

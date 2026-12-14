@@ -24,6 +24,10 @@ SOFTWARE.
 
 #include <jspronet/Observability.h>
 
+#include <iostream>
+#include <mutex>
+#include <utility>
+
 namespace transport {
 namespace {
 
@@ -36,12 +40,59 @@ public:
    }
 };
 
+/**
+ * @brief The installed sink, or null for `std::cerr`.
+ *
+ * Held behind a mutex rather than an atomic `shared_ptr`: a diagnostic is rare enough that the lock
+ * costs nothing measurable, and reading the pointer while another thread replaces it needs the
+ * stronger guarantee anyway (the sink must stay alive for the duration of `Write`).
+ */
+std::mutex&
+SinkMutex() noexcept {
+   static std::mutex s__mutex{};
+   return s__mutex;
+}
+
+std::shared_ptr<LogSink>&
+InstalledSink() noexcept {
+   static std::shared_ptr<LogSink> s__sink{};
+   return s__sink;
+}
+
 }  // namespace
 
 std::shared_ptr<Clock>
 MakeSystemClock() {
    static std::shared_ptr<Clock> const CLOCK = std::make_shared<SystemClock>();
    return CLOCK;
+}
+
+void
+SetLogSink(std::shared_ptr<LogSink> sink) {
+   std::scoped_lock lock{SinkMutex()};
+   InstalledSink() = std::move(sink);
+}
+
+void
+ReportDiagnostic(LogLevel level, std::string_view message) noexcept {
+   try {
+      // The sink is copied under the lock and written outside it, so a sink that logs from another
+      // thread cannot deadlock against `SetLogSink`.
+      std::shared_ptr<LogSink> sink{};
+      {
+         std::scoped_lock lock{SinkMutex()};
+         sink = InstalledSink();
+      }
+
+      if (sink) {
+         sink->Write(level, message);
+         return;
+      }
+
+      std::cerr << '[' << LogLevelName(level) << "] " << message << std::endl;
+   } catch (...) {
+      // A diagnostic is never worth taking the process down for.
+   }
 }
 
 }  // namespace transport

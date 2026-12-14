@@ -134,3 +134,53 @@ TEST_CASE("HTTP reader handles concurrent clients and preserves upgrade bytes", 
    REQUIRE(slow_future.wait_for(5s) == std::future_status::ready);
    REQUIRE(slow_future.get() == "/slow");
 }
+
+TEST_CASE("A request with a body but no Expect gets no interim response", "[transport]") {
+   // The Expect decision only runs when the header block completes separately from the message,
+   // which is exactly the case of a request that declares a body. Without an `Expect` header it
+   // must skip: writing `100 Continue` to a client that never asked would corrupt the response
+   // stream, since the client is not expecting an interim status.
+   using namespace std::chrono_literals;
+   Pool<true, 2>              pool{"HTTP reader expect test"};
+   transport::SocketReadiness readiness{pool};
+   SocketOwner                listener{.value_ = transport::SocketPlatform::Listen(0)};
+   sockaddr_in                address{};
+#ifdef _WIN32
+   int length = sizeof(address);
+#else
+   socklen_t length = sizeof(address);
+#endif
+   REQUIRE(getsockname(listener.value_, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+   SocketOwner client{.value_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+   REQUIRE(transport::SocketPlatform::Valid(client.value_));
+   REQUIRE(connect(client.value_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   SocketOwner server{.value_ = transport::SocketPlatform::Accept(listener.value_)};
+   REQUIRE(transport::SocketPlatform::Valid(server.value_));
+
+   auto socket = transport::AsyncSocket::Adopt(readiness, server.Release());
+
+   bool decided = false;
+   auto read =
+     transport::HttpRequestReader::Read(socket, [&decided](transport::HttpRequest const&) {
+        decided = true;
+        return true;
+     });
+
+   // Headers and body are separated in time so the header block is processed on its own. Arriving
+   // in one segment they would complete the message in a single `Feed` and the decision would never
+   // be reached - which is exactly why a bodyless request does not go through it either.
+   SendAll(client.value_, "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n");
+   std::this_thread::sleep_for(100ms);
+   SendAll(client.value_, "body");
+
+   auto const deadline = std::chrono::steady_clock::now() + 5s;
+   while (!read.Done() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+   }
+
+   REQUIRE(read.Done());
+   REQUIRE_FALSE(decided);
+   REQUIRE(read.Value().body_ == "body");
+}

@@ -380,6 +380,48 @@ jobs:
           name: jspronet-release-linux-clang
           path: release-artifacts/
 
+  linux-optional-features:
+    name: Linux tests with compression and HTTP/2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # zlib comes from the distro (`find_package` first), while zlib-ng, brotli and nghttp2 are
+      # fetched and built from source - the same path a consumer without system packages takes.
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gcc-14 g++-14 libssl-dev zlib1g-dev
+
+      - name: Configure with compression and HTTP/2
+        run: |
+          cmake -S . -B build-full -G Ninja \
+            -DCMAKE_C_COMPILER=gcc-14 \
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DJSPRONET_BUILD_TESTS=ON \
+            -DJSPRONET_COMPRESSION=zlib \
+            -DJSPRONET_BROTLI=ON \
+            -DJSPRONET_HTTP2=ON
+
+      - name: Build
+        run: cmake --build build-full
+
+      - name: Run tests
+        run: ctest --test-dir build-full --output-on-failure --timeout 300
+
   windows-release-clang-cl:
     name: Windows Release with clang-cl
     runs-on: windows-latest
@@ -483,6 +525,57 @@ jobs:
         shell: cmd
         run: |
           ctest --test-dir build-win-test --output-on-failure --timeout 300
+
+  windows-optional-features:
+    name: Windows tests with compression and HTTP/2
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Ninja
+        run: choco install -y ninja
+        shell: powershell
+
+      # The default configuration links no coder and no protocol engine, so without this job the
+      # compression and HTTP/2 paths are only ever compiled by whoever turns them on. Everything
+      # optional is enabled at once on purpose: that is the combination a release ships with.
+      - name: Configure with compression and HTTP/2
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          if not defined VSINSTALL (
+            echo Visual Studio not found
+            exit /b 1
+          )
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build-win-full -G "Ninja" ^
+            -DCMAKE_C_COMPILER=cl.exe ^
+            -DCMAKE_CXX_COMPILER=cl.exe ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DJSPRONET_BUILD_TESTS=ON ^
+            -DJSPROCPP_BUILD_TESTS=OFF ^
+            -DJSPRONET_COMPRESSION=zlib-ng ^
+            -DJSPRONET_BROTLI=ON ^
+            -DJSPRONET_HTTP2=ON
+
+      - name: Build tests
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake --build build-win-full
+
+      - name: Run tests
+        shell: cmd
+        run: |
+          ctest --test-dir build-win-full --output-on-failure --timeout 300
 
   windows-release-msvc:
     name: Windows Release with cl.exe (MSVC)

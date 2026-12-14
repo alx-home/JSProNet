@@ -154,13 +154,26 @@ public:
    [[nodiscard]] std::string_view BackendName() const noexcept;
 
    /**
-    * @brief Construct the poller with an explicit I/O backend.
+    * @brief Read the clock this poller measures deadlines with.
     *
-    * The injection point for phase 5: the reactor is identical whichever backend it waits with.
+    * @return A monotonic instant from the injected clock.
+    *
+    * @note Exposed so the transports attached to this poller derive their deadlines from the same
+    *       clock: a test that advances a fake clock must move the transport deadlines with it, not
+    *       leave them on the real one.
+    */
+   [[nodiscard]] std::chrono::steady_clock::time_point Now() const noexcept;
+
+   /**
+    * @brief Construct the poller with an explicit I/O backend and clock.
+    *
+    * The injection point for phase 5: the reactor is identical whichever backend it waits with,
+    * and deadlines are measured with whatever clock is supplied.
     *
     * @param dispatcher Schedules completion work on the pool.
     * @param metrics Counters that receive completed and expired waits; may be null.
     * @param backend How to wait for readiness, for example `MakeEpollBackend()`.
+    * @param clock Time source for deadlines; null uses `MakeSystemClock()`.
     *
     * @throws std::bad_alloc if the poller state or its thread cannot be allocated.
     * @throws std::system_error if the poller thread or the backend cannot start.
@@ -168,7 +181,8 @@ public:
    SocketReadiness(
      CompletionDispatcher        dispatcher,
      std::shared_ptr<Metrics>    metrics,
-     std::shared_ptr<IIoBackend> backend
+     std::shared_ptr<IIoBackend> backend,
+     std::shared_ptr<Clock>      clock = {}
    ) noexcept(false);
 
 private:

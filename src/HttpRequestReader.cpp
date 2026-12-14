@@ -53,52 +53,78 @@ HttpRequestReader::DecideExpect(
 }
 
 WPromise<HttpRequest>
-HttpRequestReader::Read(std::shared_ptr<AsyncSocket> socket, ContinueHandler on_continue) {
-   auto task = [socket = std::move(socket), on_continue = std::move(on_continue)]() {
-      return ReadImpl(socket, on_continue);
+HttpRequestReader::Read(
+  std::shared_ptr<AsyncSocket> socket,
+  ContinueHandler              on_continue,
+  std::string                  prefix
+) {
+   auto task = [socket      = std::move(socket),
+                on_continue = std::move(on_continue),
+                prefix      = std::move(prefix)]() mutable {
+      return ReadImpl(socket, on_continue, std::move(prefix));
    };
 
    return WPromise<HttpRequest>{std::move(task)};
 }
 
 Promise<HttpRequest>
-HttpRequestReader::ReadImpl(std::shared_ptr<AsyncSocket> socket, ContinueHandler on_continue) {
+HttpRequestReader::ReadImpl(
+  std::shared_ptr<AsyncSocket> socket,
+  ContinueHandler              on_continue,
+  std::string                  prefix
+) {
    HttpRequestParser parser;
    bool              continued = false;
 
+   // Bytes the previous request left in the socket belong to this one: a pipelined peer sends
+   // several requests in one segment. Feeding them before touching the socket is what makes that
+   // work instead of stalling the peer for ever.
+   auto pending = std::move(prefix);
+
    for (;;) {
-      auto input = co_await socket->Read();
-      if (input.empty()) {
-         throw TransportError{ErrorCode::END_OF_STREAM, "EOF before HTTP request was complete"};
-      }
-
-      auto const consumed = parser.Feed(std::span<char const>{input});
-      if (!consumed) {
-         throw TransportError{ErrorCode::INVALID_HTTP, "HTTP parser made no progress"};
-      }
-
-      if (!continued && parser.HeaderBlockComplete()) {
-         continued = true;
-
-         HttpResponse refusal{};
-         switch (DecideExpect(parser, on_continue, refusal)) {
-            case ExpectDecision::SKIP:
-               break;
-
-            case ExpectDecision::REFUSE:
-               co_await socket->Write(refusal.Serialize());
-               throw TransportError{ErrorCode::INVALID_HTTP, "Expect: 100-continue was refused"};
-
-            case ExpectDecision::CONTINUE:
-               co_await socket->Write(std::string{"HTTP/1.1 100 Continue\r\n\r\n"});
-               break;
+      std::string input{};
+      if (!pending.empty()) {
+         input   = std::move(pending);
+         pending = {};
+      } else {
+         input = co_await socket->Read();
+         if (input.empty()) {
+            throw TransportError{ErrorCode::END_OF_STREAM, "EOF before HTTP request was complete"};
          }
       }
 
-      if (parser.Complete()) {
-         auto request       = parser.Request();
-         request.remaining_ = input.substr(consumed);
-         co_return request;
+      std::size_t offset = 0;
+      while (offset < input.size()) {
+         auto const consumed = parser.Feed(std::span<char const>{input}.subspan(offset));
+         if (!consumed) {
+            throw TransportError{ErrorCode::INVALID_HTTP, "HTTP parser made no progress"};
+         }
+
+         offset += consumed;
+
+         if (!continued && parser.HeaderBlockComplete()) {
+            continued = true;
+
+            HttpResponse refusal{};
+            switch (DecideExpect(parser, on_continue, refusal)) {
+               case ExpectDecision::SKIP:
+                  break;
+
+               case ExpectDecision::REFUSE:
+                  co_await socket->Write(refusal.Serialize());
+                  throw TransportError{ErrorCode::INVALID_HTTP, "Expect: 100-continue was refused"};
+
+               case ExpectDecision::CONTINUE:
+                  co_await socket->Write(std::string{"HTTP/1.1 100 Continue\r\n\r\n"});
+                  break;
+            }
+         }
+
+         if (parser.Complete()) {
+            auto request       = parser.Request();
+            request.remaining_ = input.substr(offset);
+            co_return request;
+         }
       }
    }
 }

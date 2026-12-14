@@ -22,6 +22,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
+#include <jspronet/Observability.h>
 #include <jspronet/Error.h>
 #include <jspronet/SocketPlatform.h>
 #include <jspronet/Transport.h>
@@ -30,7 +31,6 @@ SOFTWARE.
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
-#include <iostream>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -87,7 +87,9 @@ PlainTransport::~PlainTransport() {
       readiness_.Cancel(socket_);
    } catch (std::exception const& error) {
       // Nothing useful can be done from a destructor, but a silent no-op would hide a leak.
-      std::cerr << "Socket cancellation on destruction failed: " << error.what() << std::endl;
+      ReportDiagnostic(
+        LogLevel::ERR, std::string{"Socket cancellation on destruction failed: "} + error.what()
+      );
    }
 
    SocketPlatform::Close(socket_);

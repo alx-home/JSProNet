@@ -203,6 +203,28 @@ TEST_CASE("WebSocket framing refuses input and writes after close", "[transport]
    REQUIRE_THROWS_AS(protocol.QueueText("late"), std::runtime_error);
 }
 
+TEST_CASE("WebSocket framing moves without losing its context", "[transport]") {
+   // The framing object is movable so it can live in whatever container a caller picks. A move that
+   // duplicated the wslay context instead of transferring it would double-free on destruction, and
+   // one that dropped it would leave the moved-to value unusable - so both operations are exercised
+   // and the moved-to object has to still frame correctly.
+   transport::WebSocketProtocol original;
+   original.QueueText("moved");
+   auto const expected = original.TakeOutput();
+   REQUIRE_FALSE(expected.empty());
+
+   transport::WebSocketProtocol moved{std::move(original)};
+   REQUIRE(moved.WantsInput());
+   moved.QueueText("after");
+   REQUIRE_FALSE(moved.TakeOutput().empty());
+
+   transport::WebSocketProtocol assigned{};
+   assigned = std::move(moved);
+   REQUIRE(assigned.WantsInput());
+   assigned.QueueText("again");
+   REQUIRE_FALSE(assigned.TakeOutput().empty());
+}
+
 TEST_CASE("WebSocket framing rejects unmasked client frames", "[transport]") {
    transport::WebSocketProtocol protocol;
    auto const                   invalid = "\x81\x01x"s;

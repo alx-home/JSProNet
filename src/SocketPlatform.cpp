@@ -22,6 +22,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
+#include <jspronet/Observability.h>
 #include <jspronet/SocketPlatform.h>
 #include <algorithm>
 #include <array>
@@ -331,7 +332,9 @@ SocketPlatform::Wake() const {
    if (send(wake_write_.socket_, &byte, 1, 0) < 0) {
       auto const error = LastError();
       if (!WouldBlock(error)) {
-         std::cerr << "Socket readiness wake failed: " << error << std::endl;
+         ReportDiagnostic(
+           LogLevel::WARNING, "Socket readiness wake failed: " + std::to_string(error)
+         );
       }
    }
 }

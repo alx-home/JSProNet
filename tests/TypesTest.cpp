@@ -82,6 +82,12 @@ TEST_CASE("Status codes round-trip and classify", "[transport]") {
       REQUIRE_FALSE(transport::ParseStatusCode("2x0 OK").has_value());
       REQUIRE_FALSE(transport::ParseStatusCode("20").has_value());
    }
+
+   SECTION("an out-of-range status has no phrase") {
+      // The switch covers every enumerator; the trailing fallback keeps a value that was never
+      // meant to exist - a cast from an int, a corrupted field - from reading past the table.
+      REQUIRE(transport::ReasonPhrase(static_cast<transport::Status>(999)) == "Unknown");
+   }
 }
 
 TEST_CASE("Methods map to and from their wire tokens", "[transport]") {
@@ -93,6 +99,8 @@ TEST_CASE("Methods map to and from their wire tokens", "[transport]") {
    REQUIRE(transport::MethodFromName("PURGE") == transport::Method::PURGE);
    REQUIRE(transport::MethodFromName("BREW") == transport::Method::UNKNOWN);
    REQUIRE(transport::MethodName(transport::Method::UNKNOWN).empty());
+   // Out of range: an unnamed method has no token, and the table must not be overrun.
+   REQUIRE(transport::MethodName(static_cast<transport::Method>(999)).empty());
 
    SECTION("every named method round-trips") {
       for (std::uint8_t raw = 0; raw < static_cast<std::uint8_t>(transport::Method::UNKNOWN);
@@ -107,6 +115,8 @@ TEST_CASE("Header names are lowercase and comparable without case", "[transport]
    REQUIRE(transport::HeaderName(transport::Header::CONTENT_LENGTH) == "content-length");
    REQUIRE(transport::HeaderName(transport::Header::SEC_WEB_SOCKET_KEY) == "sec-websocket-key");
    REQUIRE(transport::HeaderName(transport::Header::COUNT).empty());
+   // Out of range: nothing names it, and the table must not be read past its end.
+   REQUIRE(transport::HeaderName(static_cast<transport::Header>(999)).empty());
 
    REQUIRE(transport::EqualsAsciiNoCase("Content-Length", "content-length"));
    REQUIRE(transport::EqualsAsciiNoCase("UPGRADE", "upgrade"));
@@ -144,6 +154,13 @@ TEST_CASE("Transport errors expose a switchable code", "[transport]") {
      transport::StatusFor(transport::ErrorCode::TIMEOUT) == transport::Status::REQUEST_TIMEOUT
    );
    REQUIRE(transport::StatusFor(transport::ErrorCode::CANCELLED) == std::nullopt);
+
+   SECTION("an out-of-range code is named Unknown") {
+      // The switch is exhaustive over the enumerators; the fallback exists so a cast-from-int code
+      // produces a readable log line instead of undefined behaviour.
+      auto const unknown = static_cast<transport::ErrorCode>(999);
+      REQUIRE(transport::ErrorCodeName(unknown) == "Unknown");
+   }
 }
 
 TEST_CASE("Requests expose typed header lookups and keep-alive", "[transport]") {
@@ -166,6 +183,7 @@ TEST_CASE("Requests expose typed header lookups and keep-alive", "[transport]") 
    REQUIRE(request.Get(transport::Header::CONTENT_LENGTH) == "0");
    REQUIRE_FALSE(request.Get(transport::Header::AUTHORIZATION).has_value());
    REQUIRE(request.Get("HOST") == "localhost");
+   REQUIRE_FALSE(request.Get("X-Absent").has_value());
    REQUIRE(request.WantsKeepAlive());
 
    SECTION("Connection: close opts out") {
@@ -242,13 +260,30 @@ TEST_CASE("Parser limits are configurable per request", "[transport]") {
 }
 
 TEST_CASE("Response builders set consistent status, type and length", "[transport]") {
+   // The `Date` header changes every second, so an exact-byte assertion strips it first; a
+   // dedicated case in `http_response_test` checks the header itself.
+   auto const without_date = [](std::string serialized) {
+      auto const at = serialized.find("Date: ");
+      if (at == std::string::npos) {
+         return serialized;
+      }
+
+      auto const end = serialized.find("\r\n", at);
+      if (end == std::string::npos) {
+         return serialized;
+      }
+
+      serialized.erase(at, end + 2 - at);
+      return serialized;
+   };
+
    SECTION("text") {
       auto const text = transport::HttpResponse::Text(transport::Status::OK, "hello");
       REQUIRE(text.Code() == 200);
       REQUIRE(text.Phrase() == "OK");
       REQUIRE(text.body_ == "hello");
       REQUIRE(
-        text.Serialize()
+        without_date(text.Serialize())
         == "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
            "Content-Length: 5\r\n\r\nhello"
       );
@@ -256,14 +291,16 @@ TEST_CASE("Response builders set consistent status, type and length", "[transpor
 
    SECTION("json") {
       auto const json = transport::HttpResponse::Json(transport::Status::CREATED, "{}");
-      REQUIRE(
-        json.Serialize().starts_with("HTTP/1.1 201 Created\r\nContent-Type: application/json")
-      );
+      // `Date` sits between the status line and the entity headers, so the check is on the parts
+      // rather than on one contiguous prefix.
+      REQUIRE(json.Serialize().starts_with("HTTP/1.1 201 Created\r\n"));
+      REQUIRE(json.Serialize().find("Content-Type: application/json\r\n") != std::string::npos);
+      REQUIRE(json.Serialize().find("Content-Length: 2\r\n") != std::string::npos);
    }
 
    SECTION("empty") {
       auto const empty = transport::HttpResponse::Empty(transport::Status::NO_CONTENT);
-      REQUIRE(empty.Serialize() == "HTTP/1.1 204 No Content\r\n\r\n");
+      REQUIRE(without_date(empty.Serialize()) == "HTTP/1.1 204 No Content\r\n\r\n");
    }
 
    SECTION("redirect normalises a non-3xx status") {
@@ -464,4 +501,11 @@ TEST_CASE("Every error code and metric has a distinct, stable name", "[transport
    }
 
    REQUIRE(level_names.size() == 4);
+
+   SECTION("an out-of-range metric or level still names something") {
+      // Both tables are indexed by enumerator, so the fallback is what keeps a bad cast from
+      // reading past the end. The level fallback picks the least alarming name on purpose.
+      REQUIRE(transport::MetricName(static_cast<transport::Metric>(999)).empty());
+      REQUIRE(transport::LogLevelName(static_cast<transport::LogLevel>(999)) == "INFO");
+   }
 }

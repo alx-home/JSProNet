@@ -24,6 +24,7 @@ SOFTWARE.
 
 #include <jspronet/Error.h>
 #include <jspronet/SocketPlatform.h>
+#include <jspronet/Observability.h>
 #include <jspronet/SocketReadiness.h>
 
 #ifndef NDEBUG
@@ -36,7 +37,6 @@ SOFTWARE.
 
 #include <condition_variable>
 #include <exception>
-#include <iostream>
 #include <mutex>
 #include <stdexcept>
 #include <system_error>
@@ -94,8 +94,8 @@ Cancelled() noexcept(false) {
 /**
  * @brief Name the poller thread so it shows up in a debugger and in crash dumps.
  *
- * Writes diagnostics to `std::cerr`, whose default exception mask is `goodbit`, so the failures it
- * reports cannot escape as exceptions.
+ * Reports through `ReportDiagnostic`, which never throws, so a failure to name the thread cannot
+ * escape as an exception.
  */
 void
 NamePollerThread() noexcept {
@@ -103,7 +103,9 @@ NamePollerThread() noexcept {
 #   if defined(_WIN32)
    HRESULT const result{SetThreadDescription(GetCurrentThread(), L"SocketReadiness")};
    if (FAILED(result)) {
-      std::cerr << "Failed to name socket readiness thread: " << result << std::endl;
+      ReportDiagnostic(
+        LogLevel::WARNING, "Failed to name socket readiness thread: " + std::to_string(result)
+      );
    }
 #   elif (defined(__linux__) || defined(__APPLE__))
 #      ifdef __APPLE__
@@ -113,8 +115,12 @@ NamePollerThread() noexcept {
 #      endif
 
    if (result != 0) {
-      std::cerr << "Failed to name socket readiness thread: "
-                << std::error_code(result, std::generic_category()).message() << std::endl;
+
+      ReportDiagnostic(
+        LogLevel::WARNING,
+        "Failed to name socket readiness thread: "
+          + std::error_code(result, std::generic_category()).message()
+      );
    }
 #   endif
 #endif
@@ -193,8 +199,8 @@ ReadinessError(short events) noexcept(false) {
  *
  * @param failure Failure to report, or an empty pointer.
  *
- * Writes to `std::cerr`, whose default exception mask is `goodbit`, and swallows non-standard
- * exceptions, so it cannot throw.
+ * Reports through `ReportDiagnostic`, which never throws, and swallows non-standard exceptions
+ * so it cannot throw either.
  */
 void
 ReportFailure(std::exception_ptr const& failure) noexcept {
@@ -205,9 +211,9 @@ ReportFailure(std::exception_ptr const& failure) noexcept {
    try {
       std::rethrow_exception(failure);
    } catch (std::exception const& error) {
-      std::cerr << error.what() << std::endl;
+      ReportDiagnostic(LogLevel::ERR, error.what());
    } catch (...) {
-      std::cerr << "Socket readiness poller stopped on an unknown failure" << std::endl;
+      ReportDiagnostic(LogLevel::ERR, "Socket readiness poller stopped on an unknown failure");
    }
 }
 
@@ -219,6 +225,17 @@ ReportFailure(std::exception_ptr const& failure) noexcept {
  */
 class WaitRegistry {
 public:
+   /**
+    * @brief Install the clock deadlines are measured with.
+    *
+    * @param clock Time source; must not be null.
+    *
+    * @note Called once, before the poller thread starts, so no synchronisation is needed.
+    */
+   void SetClock(std::shared_ptr<Clock> clock) noexcept { clock_ = std::move(clock); }
+
+   /** @brief Read the deadline clock. */
+   std::chrono::steady_clock::time_point Now() const noexcept { return clock_->Now(); }
    /**
     * @brief Register a wait, rejecting it when it cannot be served.
     *
@@ -359,7 +376,7 @@ public:
       // Wake up in time to reject the nearest deadline, instead of sleeping through it: this is
       // what turns a registered timeout into an actual bound rather than a best effort.
       if (nearest != std::chrono::steady_clock::time_point::max()) {
-         auto const remaining = nearest - std::chrono::steady_clock::now();
+         auto const remaining = nearest - clock_->Now();
          auto const budget    = std::chrono::duration_cast<std::chrono::milliseconds>(remaining);
          cycle.timeout_       = std::clamp(budget, std::chrono::milliseconds{0}, cycle.timeout_);
       }
@@ -381,7 +398,7 @@ public:
       std::vector<std::pair<Waiter, std::exception_ptr>> expired{};
       std::scoped_lock                                   lock{mutex_};
 
-      auto const now = std::chrono::steady_clock::now();
+      auto const now = clock_->Now();
       for (auto it = pending_.begin(); it != pending_.end();) {
          if (
            it->second.deadline_ != std::chrono::steady_clock::time_point{}
@@ -524,7 +541,10 @@ private:
       return {};
    }
 
-   mutable std::mutex                        mutex_{};
+   mutable std::mutex mutex_{};
+   /** @brief Time source for deadlines; set by the owning poller before it starts. */
+   std::shared_ptr<Clock> clock_{MakeSystemClock()};
+
    std::condition_variable                   cv_{};
    std::unordered_map<std::uint64_t, Waiter> pending_{};
    std::uint64_t                             next_id_{};
@@ -552,15 +572,19 @@ public:
    Impl(
      CompletionDispatcher        dispatcher,
      std::shared_ptr<Metrics>    metrics,
-     std::shared_ptr<IIoBackend> backend
+     std::shared_ptr<IIoBackend> backend,
+     std::shared_ptr<Clock>      clock
    ) noexcept(false)
       : io_(backend ? std::move(backend) : MakeDefaultIoBackend())
       , metrics_(std::move(metrics))
-      , dispatcher_(std::move(dispatcher)) {}
-
-   /** @brief Backend in use, for logs and tests. */
+      , dispatcher_(std::move(dispatcher)) {
+      // The registry measures deadlines, so it must read the same clock as the poller.
+      registry_.SetClock(clock ? std::move(clock) : MakeSystemClock());
+   }
    std::string_view BackendName() const noexcept { return io_ ? io_->Name() : "none"; }
 
+   /** @brief Read the clock this poller measures deadlines with. */
+   std::chrono::steady_clock::time_point Now() const noexcept { return registry_.Now(); }
    /**
     * @brief Start the poller with shared state retained until its thread exits.
     *
@@ -729,7 +753,9 @@ private:
                }
             });
          } catch (QueueStopped const& exception) {
-            std::cerr << "Socket readiness completion failed: " << exception.what() << std::endl;
+            ReportDiagnostic(
+              LogLevel::ERR, std::string{"Socket readiness completion failed: "} + exception.what()
+            );
             dispatch_error_ = std::make_exception_ptr(exception);
          }
       }
@@ -762,7 +788,10 @@ private:
                   }
                });
             } catch (QueueStopped const& exception) {
-               std::cerr << "Socket readiness completion failed: " << exception.what() << std::endl;
+               ReportDiagnostic(
+                 LogLevel::ERR,
+                 std::string{"Socket readiness completion failed: "} + exception.what()
+               );
                dispatch_error_ = std::make_exception_ptr(exception);
             }
          }
@@ -923,16 +952,29 @@ SocketReadiness::SocketReadiness(
 SocketReadiness::SocketReadiness(
   CompletionDispatcher        dispatcher,
   std::shared_ptr<Metrics>    metrics,
-  std::shared_ptr<IIoBackend> backend
+  std::shared_ptr<IIoBackend> backend,
+  std::shared_ptr<Clock>      clock
 ) noexcept(false)
-   : impl_(std::make_shared<Impl>(std::move(dispatcher), std::move(metrics), std::move(backend))) {
+   : impl_(
+       std::make_shared<Impl>(
+         std::move(dispatcher),
+         std::move(metrics),
+         std::move(backend),
+         std::move(clock)
+       )
+     ) {
    impl_->Start();
 }
-
 std::string_view
 SocketReadiness::BackendName() const noexcept {
    auto const impl = impl_;
    return impl->BackendName();
+}
+
+std::chrono::steady_clock::time_point
+SocketReadiness::Now() const noexcept {
+   auto const impl = impl_;
+   return impl->Now();
 }
 
 SocketReadiness::~SocketReadiness() noexcept { impl_->Stop(); }

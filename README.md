@@ -81,6 +81,9 @@ The promise layer costs little because it does little: a wait that can be satisf
 | Socket-free protocol pieces | `HttpRequestParser`, `WebSocketHandshake::Accept`, `WebSocketProtocol` |
 | Pluggable transport | `ITransport` / `PlainTransport`, injected per connection through `ITlsEngine` |
 | Observability | `Metrics` counters (always on), `Metrics::Sink`, `LogSink`, injectable `Clock` |
+| Content coding | `CompressionPolicy`: gzip (zlib or zlib-ng) and optional brotli, RFC 9110 negotiation, `Vary` |
+| HTTP/2 | `JSPRONET_HTTP2`: cleartext `h2c` through nghttp2 on the same port, multiplexed streams |
+| HTTP conformance | `HEAD` returns `GET` headers with no body on both protocols; `Expect: 100-continue`; `Date`; request smuggling rejected |
 | I/O backends | `IIoBackend`: portable `poll`/`WSAPoll`, or `epoll` on Linux |
 | TLS seam | `ServerConfig::tls_`: `NullTlsEngine` by default (no crypto linked), your engine to negotiate TLS |
 | Runtime limits | `Limits`, `Timeouts`, `ConnectionPolicy` - all configurable, no rebuild |
@@ -108,6 +111,8 @@ The promise layer costs little because it does little: a wait that can be satisf
 - [Lifetime and shutdown](#lifetime-and-shutdown)
 - [Error reference](#error-reference)
 - [Scope and non-goals](#scope-and-non-goals)
+- [Compression](#compression)
+- [HTTP/2](#http2)
 - [Performance](#performance)
 - [Testing and coverage](#testing-and-coverage)
 - [Build](#build)
@@ -189,8 +194,9 @@ target_link_libraries(your_target PRIVATE alx-home::jspronet)
 ### Useful cache variables
 
 - `JSPRONET_BUILD_TESTS` builds the Catch2 tests. It exists only when `JSProNet` is the top-level project, where it defaults to `BUILD_TESTING` (`ON` unless you turn it off). As a subproject, the tests are not built unless you set it to `ON`.
+- `JSPRONET_COMPRESSION` (`none`/`zlib`/`zlib-ng`), `JSPRONET_BROTLI` and `JSPRONET_HTTP2` add content coding and cleartext HTTP/2; see [Compression](#compression) and [HTTP/2](#http2).
 - `JSPROCPP_FETCH_BUILD_TOOLS`, `JSPROCPP_BUILD_TOOLS_GIT_REPOSITORY`, `JSPROCPP_BUILD_TOOLS_GIT_TAG`, `JSPROCPP_FETCH_CPP_UTILS`, `JSPROCPP_CPP_UTILS_GIT_REPOSITORY` and `JSPROCPP_CPP_UTILS_GIT_TAG` apply when `JSProNet` fetches JSProCpp (see the [JSProCpp README](https://github.com/alx-home/JSProCpp#useful-cache-variables)).
-- CMake's `FETCHCONTENT_SOURCE_DIR_<NAME>` variables point a dependency at a local checkout for offline or mirrored builds: `JSPROCPP`, `LLHTTP`, `WSLAY` and `CATCH2`, plus JSProCpp's `ALX_HOME_BUILD_TOOLS` and `ALX_HOME_CPP_UTILS`. A local llhttp checkout needs the release layout (a `release/*` branch, which contains the generated C sources).
+- CMake's `FETCHCONTENT_SOURCE_DIR_<NAME>` variables point a dependency at a local checkout for offline or mirrored builds: `JSPROCPP`, `LLHTTP`, `WSLAY`, `NGHTTP2` and `CATCH2`, plus JSProCpp's `ALX_HOME_BUILD_TOOLS` and `ALX_HOME_CPP_UTILS`. A local llhttp checkout needs the release layout (a `release/*` branch, which contains the generated C sources).
 
 ## Quick start
 
@@ -1076,7 +1082,7 @@ config.limits_ = limits;
 
 ### Connection policy
 
-`ConnectionPolicy` controls admission: `max_connections_` (default 10 000), `max_per_peer_` (100), `accept_backoff_` (1 s, the ceiling for the exponential back-off), `shed_with_503_` (answer overload with 503 instead of a bare close), `keep_alive_` and `pipelining_depth_`.
+`ConnectionPolicy` controls admission: `max_connections_` (default 10 000), `max_per_peer_` (100), `accept_backoff_` (1 s, the ceiling for the exponential back-off), `shed_with_503_` (answer overload with 503 instead of a bare close) and `keep_alive_`. Pipelined requests are always accepted - a peer may send several requests in one segment and each is answered in order - so there is no depth knob to tune.
 
 ## Lifetime and shutdown
 
@@ -1137,8 +1143,8 @@ The remaining messages report internal failures: `HTTP parser made no progress` 
 `JSProNet` is a transport, not a web framework:
 
 - Server side only: no HTTP or WebSocket client.
-- HTTP/1.x without HTTP/2. No TLS backend is shipped or linked; a TLS transport is something you implement against `ITransport`, or terminate at a reverse proxy.
-- No routing, URL decoding, query parsing, cookies or compression: `target_` and `headers_` are raw.
+- HTTP/1.1 and cleartext HTTP/2 (`h2c`, [opt-in](#http2)); no HTTP/3. No TLS backend is shipped or linked; a TLS transport is something you implement against `ITransport`, or terminate at a reverse proxy.
+- No routing, URL decoding, query parsing or cookies: `target_` and `headers_` are raw.
 - Request bodies are retained up to `Limits::body_bytes_` (1 MiB by default) and delivered whole; they are not streamed, so a very large upload should use the lower layers.
 - Keep-alive is managed by `Server` (idle timeout, `Connection: close` in both directions). When using `HttpRequestReader` directly, the application decides when to close a connection and whether to read another request.
 - WebSocket output is text only: no binary messages, no application pings, no extensions such as permessage-deflate, no subprotocol negotiation, and no close frame on `Stop()`.
@@ -1268,9 +1274,59 @@ config.log_      = my_logger;   // optional, null silences the library
 
 Names come from `MetricName()`, which is a stable contract: dashboards can key on them.
 
-- **`LogSink`** replaces the library's own `std::cerr` writes, so diagnostics route into your logger. `LogLevel` is `DBG`/`INFO`/`WARNING`/`ERR` - spelled that way because `DEBUG` and `ERROR` are Windows macros.
-- **`Clock`** is the time source for deadlines. Injecting a fake clock lets a test expire a timeout without sleeping.
+- **`LogSink`** receives every diagnostic the library emits - thread naming, reactor failures, completion dispatch, socket cancellation, wake failures - so they route into your logger instead of `std::cerr`. `ServerConfig::log_` installs it; leaving it null keeps the `std::cerr` default. `LogLevel` is `DBG`/`INFO`/`WARNING`/`ERR` - spelled that way because `DEBUG` and `ERROR` are Windows macros.
+- **`Clock`** is the time source for deadlines, wired through `ServerConfig::clock_` into every poller and read by the transports attached to it. Injecting a fake clock expires a timeout without sleeping.
 - Reading without a sink works too: `metrics.Get(Metric::REQUESTS_TOTAL)` from anywhere.
+
+## Compression
+
+A server facing clients directly has no proxy to encode its responses, so content coding is built in. It is off only when the build links no coder:
+
+```powershell
+cmake -S . -B build -DJSPRONET_COMPRESSION=zlib-ng -DJSPRONET_BROTLI=ON
+```
+
+- **`JSPRONET_COMPRESSION`**: `none` (default, zero new dependencies), `zlib` or `zlib-ng`. `zlib-ng` is ABI-compatible with zlib and faster at the same level, which is why nginx ships it.
+- **`JSPRONET_BROTLI`**: adds `br`. Browsers prefer it via `Accept-Encoding`, and it is 15-25 % smaller than gzip on text at equal CPU.
+
+When the surrounding build already provides zlib - a parent project that fetches it, or a dependency that ran `find_package(ZLIB)` - that one is used and the choice is reported at configure time. zlib-ng's compatibility mode creates a target named `zlib`, so fetching it into such a build would fail the configure with a duplicate target; one deflate implementation per binary is also the right outcome. A static target is preferred when the provider defines one, because linking a shared zlib from a static library makes every consumer require the DLL at run time. Nothing is written into the parent's cache with `FORCE` either way.
+
+The server negotiates per request through `HttpResponse`:
+
+```cpp
+auto config = transport::ServerConfig{};
+config.compression_ = transport::CompressionPolicy::Default();  // 1 KiB threshold, gzip 6, br 5
+// or, for a CPU-bound server:
+config.compression_ = transport::CompressionPolicy::Fast();
+```
+
+What it does, and what it deliberately does not:
+
+- **Negotiation follows RFC 9110 12.5.3.** `q=0` is a refusal, unlisted codings need a `*` wildcard, and the stronger accepted coding of the two wins. An absent or empty `Accept-Encoding` gets identity.
+- **Only worth it.** Bodies under `threshold_bytes_` are left alone: compressing 200 bytes costs more CPU than it saves, and a tiny gzip can be larger than its input.
+- **Never twice, never for nothing.** A response that already carries `Content-Encoding` is untouched, and an encoding that did not shrink the body is discarded. `image/*`, `video/*`, `audio/*`, `font/woff2`, `zip` and `pdf` are skipped: re-compressing them costs CPU and can grow the body.
+- **`Vary: Accept-Encoding` is added whenever compression is possible**, not only when applied. That is what stops a shared cache handing a compressed body to a client that cannot decode it - the bug that makes a correct implementation look broken.
+
+Measured on Release, 100 KiB of repetitive HTML: **gzip 175 us, brotli 225 us**, and the ratio is unrealistically good there (0.4 % and 0.1 %) because the body is one repeated string. Realistic mixed markup lands at 10-20 %. The `CompressionTest` suite covers the negotiation corner cases, the skip rules, double-encoding and the bodyless-status case.
+
+## HTTP/2
+
+`JSPRONET_HTTP2=ON` serves cleartext HTTP/2 on the same port as HTTP/1.1, so one listener and one `OnRequest` handler cover both protocols:
+
+```powershell
+cmake -S . -B build -DJSPRONET_HTTP2=ON
+```
+
+- **nghttp2 owns the protocol.** HPACK, stream state, flow control, `CONTINUATION` and the settings handshake are its code; this library owns the socket, the handler seam and the access log. A hand-written state machine is how a server acquires a request-smuggling bug, which is why this is a dependency rather than code.
+- **One read decides the protocol.** The HTTP/2 preface is not a valid HTTP/1.1 request line, so `Server` reads once before parsing: a buffer starting with `PRI * HTTP/2.0` goes to `ServeHttp2`, and anything else is handed to the HTTP/1.1 parser unchanged. Without TLS there is no ALPN, so sniffing is the only signal available.
+- **The same handler answers both.** `OnRequest` is called for a multiplexed stream exactly as for a request on its own connection, and `Head`/`Date`/compression are applied on both paths from the same objects - a client should not be able to tell which protocol it got.
+- **Limits apply per stream.** `Limits::body_bytes_`, `header_bytes_` and 128 concurrent streams are advertised in `SETTINGS` and enforced as data arrives, not after the handler returns.
+- **Flow control is released as it is consumed.** Credits are returned while the body is still arriving, so one slow request cannot stall the connection behind it.
+
+What it does not do: no `Upgrade: h2c` from an HTTP/1.1 request, no server push, no trailers, no priority scheduling of its own, and no `SETTINGS` tuning beyond the defaults. Streams are answered in arrival order on the connection's own coroutine: the multiplexing is on the wire, the handler work is not parallel per stream.
+
+`Http2Test` drives a real nghttp2 **client** session against a loopback server - HPACK-encoded headers in, response frames out - and asserts on what a client observes: status, body, `Date`, `content-length`, gzip when asked for it, a HEAD response with no `DATA` frame, three streams multiplexed over one connection, and an HTTP/1.1 request still being answered on the same server.
+
 ## Performance
 
 This library is fast where it matters, and the design is the reason: a request is validated in a single pass, a response is written with one allocation, a wait costs one promise and one poll registration, and nothing is copied that the caller already owns.
@@ -1293,7 +1349,7 @@ Measured on both platforms, **Release**, 100 samples per benchmark. In-memory nu
 | `Send`, 16 small parts one call each, 1 KiB total | 78.0 us | **8.0 us** |
 | `SendVectored`, the same 16 parts in one call | **5.2 us** | **2.8 us** |
 
-The same test suite runs on both (`71` cases on Linux, `65` on Windows - the epoll and fault-injection cases only exist there), and the CPU column from `transport_benchmark "[cpu]"` shows `cpu/wall` of 1.00 for every in-memory row on both platforms.
+The same test suite runs on both (`75` cases on Linux, `75` on Windows; `iocp_transport_test` only exists on Windows and `socket_fault_test` only on Linux, so the totals happen to match), and the CPU column from `transport_benchmark "[cpu]"` shows `cpu/wall` of 1.00 for every in-memory row on both platforms.
 
 Three things the cross-platform numbers say, which a single-machine table could not:
 

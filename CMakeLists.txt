@@ -21,6 +21,216 @@ FetchContent_Declare(wslay
     GIT_TAG release-1.1.1 GIT_SHALLOW TRUE SOURCE_SUBDIR unused)
 FetchContent_MakeAvailable(llhttp wslay)
 
+# Content coding for responses. `none` keeps the dependency list at zero, which is what makes a
+# minimal build possible; otherwise a deflate implementation is linked and `Compression.h` reports
+# what it can produce.
+set(JSPRONET_COMPRESSION "none" CACHE STRING "Response compression: none, zlib or zlib-ng")
+set_property(CACHE JSPRONET_COMPRESSION PROPERTY STRINGS none zlib zlib-ng)
+option(JSPRONET_BROTLI "Enable Brotli ('br') content coding" OFF)
+
+# A cache from before the option existed can hold an empty value; treat it as the default rather
+# than failing the configure with a message about a variable the user never set.
+if(JSPRONET_COMPRESSION STREQUAL "")
+    set(JSPRONET_COMPRESSION "none" CACHE STRING "Response compression: none, zlib or zlib-ng" FORCE)
+endif()
+
+# --- response compression ---------------------------------------------------------------------
+#
+# Both codings are off unless asked for, so the default build still links nothing extra. Each one
+# sets a compile definition that `Compression.h` reports through `CompressionSupport`, which is what
+# lets the negotiation collapse to identity instead of failing at run time.
+#
+# A zlib provider is often already part of the build: a parent project that fetches zlib itself, or a
+# dependency that ran `find_package(ZLIB)`. zlib-ng's compatibility mode creates a target named
+# `zlib`, so fetching it into such a build fails the configure with a duplicate target - which is a
+# worse outcome than using the deflate implementation that is already there.
+#
+# A static target is preferred whenever the provider defines one. `madler/zlib` defines both `zlib`
+# (shared) and `zlibstatic`, and linking the shared one from a static library makes every consumer -
+# including the test executables, which CTest runs during the build to discover cases - require the
+# DLL at run time. That fails where the DLL is not on the path, with a code that says nothing about
+# the cause.
+set(JSPRONET_ZLIB_PROVIDED OFF)
+if(TARGET ZLIB::ZLIB)
+    # From `find_package`, so the runtime is the package manager's problem, not this library's.
+    set(JSPRONET_ZLIB_TARGET ZLIB::ZLIB)
+    set(JSPRONET_ZLIB_PROVIDED ON)
+elseif(TARGET zlibstatic)
+    set(JSPRONET_ZLIB_TARGET zlibstatic)
+    set(JSPRONET_ZLIB_PROVIDED ON)
+elseif(TARGET zlibngstatic)
+    set(JSPRONET_ZLIB_TARGET zlibngstatic)
+    set(JSPRONET_ZLIB_PROVIDED ON)
+elseif(TARGET zlib)
+    set(JSPRONET_ZLIB_TARGET zlib)
+    set(JSPRONET_ZLIB_PROVIDED ON)
+endif()
+
+# A shared provider means the consumer has a runtime dependency this library cannot deploy. Say so
+# once at configure time: the failure it otherwise produces is the test executable not starting with
+# a code that names no cause.
+if(JSPRONET_ZLIB_PROVIDED)
+    get_target_property(JSPRONET_ZLIB_TYPE ${JSPRONET_ZLIB_TARGET} TYPE)
+    if(JSPRONET_ZLIB_TYPE STREQUAL "SHARED_LIBRARY")
+        message(STATUS
+            "JSProNet: ${JSPRONET_ZLIB_TARGET} is a shared zlib and was linked anyway; "
+            "its DLL/SO must be on the library path wherever the binary runs")
+    endif()
+endif()
+
+set(JSPRONET_COMPRESSION_ENABLED OFF)
+if(JSPRONET_COMPRESSION STREQUAL "zlib-ng")
+    if(JSPRONET_ZLIB_PROVIDED)
+        message(STATUS "JSProNet: zlib is already provided by this build; using it instead of zlib-ng")
+    else()
+        # zlib-ng is API- and ABI-compatible with zlib but noticeably faster at the same level, which
+        # is why nginx and others ship it. `ZLIB_COMPAT` keeps the classic header and symbol names.
+        FetchContent_Declare(zlib_ng
+            GIT_REPOSITORY https://github.com/zlib-ng/zlib-ng.git
+            GIT_TAG 2.2.4 GIT_SHALLOW TRUE)
+        # `set(... CACHE BOOL ...)` without `FORCE`: the value applies when nothing else has set it,
+        # and an existing choice in the parent build is left alone instead of being rewritten. A
+        # plain variable would be cleaner but relies on CMP0077, which zlib-ng's own
+        # `cmake_minimum_required` range does not guarantee on older CMake.
+        set(ZLIB_COMPAT ON CACHE BOOL "Compile with zlib compatible API")
+        set(ZLIB_ENABLE_TESTS OFF CACHE BOOL "Build test binaries")
+        set(WITH_GTEST OFF CACHE BOOL "Build gtest_zlib")
+        set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "Enable Zlib Examples")
+        # Not an `option()`: `add_library` reads it directly, so a directory-scoped variable always
+        # wins and the rest of the build keeps its own choice.
+        set(BUILD_SHARED_LIBS OFF)
+        FetchContent_MakeAvailable(zlib_ng)
+        set(JSPRONET_ZLIB_TARGET zlib)
+        if(NOT TARGET zlib)
+            # zlib-ng only creates `zlib` in compatibility mode; without it the target is `zlib-ng`
+            # and the header is `zlib-ng.h`, neither of which this library compiles against.
+            message(FATAL_ERROR
+                "zlib-ng was configured without ZLIB_COMPAT, so it provides no `zlib` target. "
+                "Set JSPRONET_COMPRESSION=zlib, or clear the stale ZLIB_COMPAT cache entry.")
+        endif()
+    endif()
+    set(JSPRONET_COMPRESSION_ENABLED ON)
+elseif(JSPRONET_COMPRESSION STREQUAL "zlib")
+    if(NOT JSPRONET_ZLIB_PROVIDED)
+        # Prefer a system zlib; fall back to fetching the reference implementation. `find_package`
+        # first keeps a distro-packaged zlib from being duplicated.
+        find_package(ZLIB QUIET)
+        if(ZLIB_FOUND)
+            set(JSPRONET_ZLIB_TARGET ZLIB::ZLIB)
+        else()
+            FetchContent_Declare(zlib_ref
+                GIT_REPOSITORY https://github.com/madler/zlib.git
+                GIT_TAG v1.3.1 GIT_SHALLOW TRUE)
+            set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "Enable Zlib Examples")
+            set(BUILD_SHARED_LIBS OFF)
+            FetchContent_MakeAvailable(zlib_ref)
+            # madler/zlib defines plain targets; `ZLIB::ZLIB` only exists once `find_package` has
+            # created it, so linking the imported name here would fail at link time.
+            if(TARGET zlibstatic)
+                set(JSPRONET_ZLIB_TARGET zlibstatic)
+            else()
+                set(JSPRONET_ZLIB_TARGET zlib)
+            endif()
+        endif()
+    endif()
+    set(JSPRONET_COMPRESSION_ENABLED ON)
+elseif(NOT JSPRONET_COMPRESSION STREQUAL "none")
+    message(FATAL_ERROR
+        "JSPRONET_COMPRESSION must be none, zlib or zlib-ng (got '${JSPRONET_COMPRESSION}')")
+endif()
+
+if(JSPRONET_BROTLI)
+    FetchContent_Declare(brotli
+        GIT_REPOSITORY https://github.com/google/brotli.git
+        GIT_TAG v1.2.0 GIT_SHALLOW TRUE)
+    # Same reasoning as the zlib-ng block: fill in a default, never overwrite the caller's choice.
+    set(BROTLI_DISABLE_TESTS ON CACHE BOOL "Build Brotli tests")
+    set(BUILD_SHARED_LIBS OFF)
+    FetchContent_MakeAvailable(brotli)
+    set(JSPRONET_COMPRESSION_ENABLED ON)
+endif()
+
+# --- HTTP/2 -----------------------------------------------------------------------------------
+#
+# nghttp2 owns the protocol: HPACK, stream state, flow control, CONTINUATION handling and the
+# settings handshake. This library owns the socket and the handler seam. Writing that state machine
+# by hand is how a server acquires a request-smuggling bug, which is why it is a dependency rather
+# than code.
+if(JSPRONET_HTTP2)
+    # Built as a plain static library from its sources, like llhttp and wslay, rather than through
+    # its own CMake project: that project sets `BUILD_SHARED_LIBS` globally, which silently turns the
+    # other dependencies into DLLs and breaks their import libraries.
+    FetchContent_Declare(nghttp2
+        GIT_REPOSITORY https://github.com/nghttp2/nghttp2.git
+        GIT_TAG v1.64.0 GIT_SHALLOW TRUE
+        SOURCE_SUBDIR unused)
+    FetchContent_MakeAvailable(nghttp2)
+
+    # `nghttp2ver.h` is generated by its build system from a template; only the version macros
+    # matter, so it is written here instead of pulling the whole configure step in.
+    set(NGHTTP2_GENERATED "${CMAKE_CURRENT_BINARY_DIR}/nghttp2-generated/nghttp2")
+    file(MAKE_DIRECTORY "${NGHTTP2_GENERATED}")
+    if(NOT EXISTS "${NGHTTP2_GENERATED}/nghttp2ver.h")
+        file(WRITE "${NGHTTP2_GENERATED}/nghttp2ver.h"
+"#ifndef NGHTTP2VER_H
+#define NGHTTP2VER_H
+#define NGHTTP2_VERSION \"1.64.0\"
+#define NGHTTP2_VERSION_NUM 0x014000
+#endif
+")
+    endif()
+
+    add_library(nghttp2 STATIC
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_alpn.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_buf.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_callbacks.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_debug.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_extpri.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_frame.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_hd.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_hd_huffman.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_hd_huffman_data.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_helper.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_http.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_map.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_mem.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_option.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_outbound_item.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_pq.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_priority_spec.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_queue.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_ratelim.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_rcbuf.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_session.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_stream.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_submit.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_time.c"
+        "${nghttp2_SOURCE_DIR}/lib/nghttp2_version.c"
+        "${nghttp2_SOURCE_DIR}/lib/sfparse.c")
+    target_include_directories(nghttp2 SYSTEM PUBLIC
+        "${nghttp2_SOURCE_DIR}/lib/includes"
+        "${CMAKE_CURRENT_BINARY_DIR}/nghttp2-generated")
+    # Without this the header declares every symbol `dllimport` and linking a static library fails
+    # with `__imp_` unresolved externals. It is PUBLIC because consumers include the same header.
+    target_compile_definitions(nghttp2 PUBLIC NGHTTP2_STATICLIB)
+    # nghttp2 tests these with `#ifdef`, so only *defining* them matters: `=0` would still enable the
+    # `#include <arpa/inet.h>` and fail on Windows. Its configure step normally decides this; building
+    # from sources means deciding here, and the answer is the platform's.
+    if(WIN32)
+        target_compile_definitions(nghttp2 PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+        # `ssize_t` normally comes from its configure step; forced in so its headers parse.
+        if(MSVC)
+            target_compile_options(nghttp2 PRIVATE
+                "/FI${CMAKE_CURRENT_SOURCE_DIR}/src/Nghttp2Win32Compat.h")
+        endif()
+    else()
+        # Byte-order helpers come from the platform headers on POSIX. Without these it falls back to
+        # its own stubs, which are guarded out, and `htons` is then an implicit declaration.
+        target_compile_definitions(nghttp2 PRIVATE HAVE_ARPA_INET_H=1 HAVE_NETINET_IN_H=1)
+    endif()
+endif()
+
+
 add_library(llhttp STATIC
     "${llhttp_SOURCE_DIR}/src/api.c"
     "${llhttp_SOURCE_DIR}/src/http.c"
@@ -59,6 +269,8 @@ src/AsyncSocket.cpp
 src/IoBackendPoll.cpp
 src/IocpProactor.cpp
 src/Observability.cpp
+src/Compression.cpp
+src/Http2.cpp
 src/Tls.cpp
 src/Transport.cpp
 src/TransportIocp.cpp
@@ -74,6 +286,33 @@ add_library(alx-home::jspronet ALIAS JSProNet)
 target_compile_features(JSProNet PUBLIC cxx_std_23)
 target_include_directories(JSProNet PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(JSProNet PUBLIC alx-home::jsprocpp PRIVATE llhttp wslay)
+
+if(JSPRONET_COMPRESSION_ENABLED)
+    target_compile_definitions(JSProNet PUBLIC JSPRONET_HAS_COMPRESSION=1)
+else()
+    target_compile_definitions(JSProNet PUBLIC JSPRONET_HAS_COMPRESSION=0)
+endif()
+
+if(JSPRONET_COMPRESSION STREQUAL "zlib-ng" OR JSPRONET_COMPRESSION STREQUAL "zlib")
+    target_link_libraries(JSProNet PRIVATE ${JSPRONET_ZLIB_TARGET})
+    target_compile_definitions(JSProNet PRIVATE JSPRONET_HAS_ZLIB=1)
+else()
+    target_compile_definitions(JSProNet PRIVATE JSPRONET_HAS_ZLIB=0)
+endif()
+
+if(JSPRONET_BROTLI)
+    target_link_libraries(JSProNet PRIVATE brotlienc brotlidec brotlicommon)
+    target_compile_definitions(JSProNet PRIVATE JSPRONET_HAS_BROTLI=1)
+else()
+    target_compile_definitions(JSProNet PRIVATE JSPRONET_HAS_BROTLI=0)
+endif()
+
+if(JSPRONET_HTTP2)
+    target_link_libraries(JSProNet PRIVATE nghttp2)
+    target_compile_definitions(JSProNet PUBLIC JSPRONET_HAS_HTTP2=1)
+else()
+    target_compile_definitions(JSProNet PUBLIC JSPRONET_HAS_HTTP2=0)
+endif()
 if(WIN32)
     target_compile_definitions(JSProNet PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
     target_link_libraries(JSProNet PRIVATE ws2_32 bcrypt)
@@ -87,6 +326,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     option(JSPRONET_BUILD_TESTS "Build transport tests" ${BUILD_TESTING})
 endif()
 option(JSPRONET_BUILD_FUZZERS "Build libFuzzer targets" OFF)
+
+# HTTP/2 cleartext (h2c). Multiplexing is a protocol engine, not something worth re-implementing, so
+# nghttp2 does HPACK, stream state and flow control; this library supplies the I/O and the handler
+# seam.
+option(JSPRONET_HTTP2 "Enable HTTP/2 cleartext (h2c) through nghttp2" OFF)
 if(JSPRONET_BUILD_TESTS)
     if(NOT TARGET Catch2::Catch2WithMain)
         FetchContent_Declare(Catch2
@@ -112,6 +356,14 @@ if(JSPRONET_BUILD_TESTS)
     transport_test(robustness_test RobustnessTest)
     transport_test(websocket_protocol_test WebSocketProtocolTest)
     transport_test(transport_integration_test TransportIntegrationTest)
+    transport_test(compression_test CompressionTest)
+    if(JSPRONET_HTTP2)
+        # The HTTP/2 test drives a real nghttp2 *client* session, so it needs the headers that
+        # `JSProNet` links privately. Without nghttp2 there is no target at all rather than an empty
+        # suite that CTest would report as passing.
+        transport_test(http2_test Http2Test)
+        target_link_libraries(http2_test PRIVATE nghttp2)
+    endif()
     if(WIN32)
         # Completion ports only exist on Windows, and so does this suite.
         transport_test(iocp_transport_test IocpTransportTest)
@@ -130,8 +382,12 @@ if(JSPRONET_BUILD_TESTS)
         # Psapi for memory counters, DbgHelp for the crash backtrace.
         target_link_libraries(transport_load PRIVATE Psapi Dbghelp)
     endif()
+    # Fault injection wraps libc symbols, which needs GNU ld's `--wrap`: the suite only does real
+    # work on Linux. The target is still created everywhere so the source has a compile command in
+    # the compilation database - a file with no entry is analysed with guessed flags, and the whole
+    # of it then greys out because `wslay/wslay.h` cannot be found.
+    transport_test(socket_fault_test SocketFaultTest)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        transport_test(socket_fault_test SocketFaultTest)
         target_link_libraries(socket_fault_test PRIVATE wslay)
         target_link_options(socket_fault_test PRIVATE
             -Wl,--wrap=socket -Wl,--wrap=bind -Wl,--wrap=setsockopt

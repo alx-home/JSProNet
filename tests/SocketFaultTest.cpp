@@ -22,20 +22,29 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
-#include <jspronet/SocketPlatform.h>
-#include <jspronet/IoBackend.h>
-#include <functional>
-#include <jspronet/SocketReadiness.h>
-#include <jspronet/WebSocketProtocol.h>
-#include <catch2/catch_test_macros.hpp>
-#include <catch2/matchers/catch_matchers.hpp>
-#include <wslay/wslay.h>
-#include <atomic>
-#include <cerrno>
-#include <chrono>
-#include <system_error>
-#include <sys/socket.h>
-#include <thread>
+// Fault injection works by wrapping libc symbols with GNU ld's `--wrap`, so the suite only exists
+// where that linker feature does. The `#else` branch is not dead weight: it gives an editor a real
+// compile command with this library's include paths on the platforms that do not build the tests,
+// instead of a guessed one that cannot find `wslay/wslay.h` and greys the whole file out.
+#if defined(__linux__)
+
+#   include <jspronet/SocketPlatform.h>
+#   include <jspronet/Acceptor.h>
+#   include <jspronet/Config.h>
+#   include <jspronet/IoBackend.h>
+#   include <jspronet/SocketReadiness.h>
+#   include <jspronet/WebSocketProtocol.h>
+#   include <functional>
+#   include <utility>
+#   include <catch2/catch_test_macros.hpp>
+#   include <catch2/matchers/catch_matchers.hpp>
+#   include <wslay/wslay.h>
+#   include <atomic>
+#   include <cerrno>
+#   include <chrono>
+#   include <system_error>
+#   include <sys/socket.h>
+#   include <thread>
 
 namespace {
 
@@ -313,6 +322,47 @@ TEST_CASE("Readiness reports poller and wake failures", "[transport]") {
    }
 }
 
+TEST_CASE("Acceptor classifies accept failures", "[transport]") {
+   // `accept()` fails for three different reasons and each needs a different answer: a transient
+   // one is retried, exhaustion means back off, and anything else is a real listener fault that
+   // must surface rather than spin.
+   Pool<true, 2> pool{"acceptor fault"};
+   auto          poll = transport::MakePollBackend();
+
+   auto const listener = transport::SocketPlatform::Listen(0);
+   REQUIRE(transport::SocketPlatform::Valid(listener));
+
+   transport::SocketReadiness readiness{
+     [&pool](std::function<void()> completion) {
+        pool.Dispatch(std::move(completion));
+     },
+     nullptr,
+     poll
+   };
+
+   transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
+   policy.accept_backoff_ = std::chrono::milliseconds{64};
+
+   transport::Acceptor acceptor{readiness, listener, policy};
+
+   SECTION("exhaustion is reported as a back-off, not a failure") {
+      Failure failure{Call::ACCEPT, EMFILE};
+      REQUIRE(acceptor.Next().outcome_ == transport::AcceptOutcome::EXHAUSTED);
+
+      // The back-off doubles on each exhaustion but never exceeds the configured ceiling.
+      Failure second{Call::ACCEPT, ENFILE};
+      REQUIRE(acceptor.Next().outcome_ == transport::AcceptOutcome::EXHAUSTED);
+      REQUIRE(acceptor.Backoff() == policy.accept_backoff_);
+   }
+
+   SECTION("an unexpected failure is surfaced") {
+      Failure failure{Call::ACCEPT, EIO};
+      REQUIRE_THROWS_AS(acceptor.Next(), std::system_error);
+   }
+
+   acceptor.Stop();
+}
+
 TEST_CASE("WebSocket framing reports library failures", "[transport]") {
    SECTION("initialization") {
       Failure failure{Call::WS_INIT};
@@ -336,3 +386,16 @@ TEST_CASE("WebSocket framing reports library failures", "[transport]") {
       REQUIRE_THROWS_WITH(protocol.QueueText("hello"), "WebSocket queue failed: -500");
    }
 }
+
+#else
+
+#   include <catch2/catch_test_macros.hpp>
+
+TEST_CASE("Socket fault injection needs the GNU linker", "[transport]") {
+   // The fault-injection suites wrap libc symbols with `ld --wrap`, which MSVC and Apple's linker
+   // do not implement. Recorded as a skipped case rather than an absent file so the gap is visible
+   // in a test report instead of looking like coverage.
+   SUCCEED("ld --wrap is unavailable on this platform");
+}
+
+#endif

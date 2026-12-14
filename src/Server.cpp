@@ -26,6 +26,7 @@ SOFTWARE.
 
 #include <jspronet/Acceptor.h>
 #include <jspronet/Error.h>
+#include <jspronet/Http2.h>
 #include <jspronet/HttpRequestReader.h>
 #include <jspronet/SocketPlatform.h>
 #include <jspronet/SocketReadiness.h>
@@ -74,6 +75,46 @@ PeerGone(ErrorCode code) noexcept {
    }
 }
 
+/**
+ * @brief Enforce exactly one non-empty authority, or throw.
+ *
+ * RFC 9112 3.2 requires it of an HTTP/1.1 request and RFC 9113 8.3.1 of an HTTP/2 one, and a server
+ * that accepts a message without it is open to host-header attacks: a request that claims an
+ * arbitrary authority is what poisons a shared cache or resets a password on the wrong tenant.
+ * Without a reverse proxy in front, this check is the only thing standing between the handler and
+ * that. 400 rather than 421: the peer's message is malformed, not misdirected.
+ *
+ * @param request Request to check.
+ *
+ * @throws TransportError with `ErrorCode::INVALID_HTTP` when the authority is missing, empty or
+ *         supplied twice.
+ */
+void
+ValidateHost(HttpRequest const& request) noexcept(false) {
+   // HTTP/1.0 predates the requirement.
+   if (request.major_ < 1 || (request.major_ == 1 && request.minor_ < 1)) {
+      return;
+   }
+
+   auto hosts = std::size_t{0};
+   for (auto const& [name, value] : request.headers_) {
+      if (EqualsAsciiNoCase(name, HeaderName(Header::HOST))) {
+         ++hosts;
+         if (value.empty()) {
+            hosts = 2;  // an empty Host is as unusable as a missing one
+            break;
+         }
+      }
+   }
+
+   if (hosts != 1) {
+      throw TransportError{
+        ErrorCode::INVALID_HTTP,
+        hosts == 0 ? "Request is missing its Host header" : "Request carries an invalid Host header"
+      };
+   }
+}
+
 }  // namespace
 
 /** @brief Everything the server owns, kept out of the header so the ABI stays small. */
@@ -91,7 +132,8 @@ struct Server::State {
              accept_pool_.Dispatch(std::move(completion));
           },
           config_.metrics_,
-          MakeDefaultIoBackend()
+          MakeDefaultIoBackend(),
+          config_.clock_
         }
       , readiness_{BuildPollers(config_)}
       , acceptor_{accept_readiness_, SocketPlatform::Listen(config_.port_), config_.policy_} {
@@ -100,6 +142,11 @@ struct Server::State {
          proactor_ = MakeIocpProactor(config_.proactor_threads_);
       }
 #endif
+
+      // Makes `log_` real: the poller, the transports and the proactor have no `ServerConfig`, so
+      // the sink is installed process-wide. Null restores the default, which is what the field
+      // documents as "silences the library".
+      SetLogSink(config_.log_);
    }
    /** @brief Configuration, kept here so a detached session never reads a dead `Server`. */
    ServerConfig config_;
@@ -243,7 +290,8 @@ struct Server::State {
                 DispatchCompletion(std::move(completion));
              },
              settings.metrics_,
-             MakeDefaultIoBackend()
+             MakeDefaultIoBackend(),
+             settings.clock_
            )
          );
       }
@@ -431,16 +479,81 @@ Server::ServeImpl(
    }
 
    try {
-      for (;;) {
-         if (state->stopping_.load()) {
-            break;
+      // Bytes left over from the previous request, handed to the next read. A pipelined peer sends
+      // several requests per segment; dropping the remainder would leave it waiting for answers it
+      // already asked for.
+      std::string pending{};
+
+      // Set when the protocol decision already consumed this connection — either because it was
+      // served as HTTP/2 or because it closed during the sniff. The HTTP/1.1 loop is skipped while
+      // the shared cleanup below still runs.
+      bool skip_http1 = false;
+
+      // One read decides the protocol. An HTTP/2 client opens with a literal preface that llhttp
+      // would reject, so the branch has to happen before the HTTP/1.1 parser ever sees a byte.
+#if JSPRONET_HAS_HTTP2
+      if (!over_limit && state->config_.http2_) {
+         pending = co_await socket->Read();
+
+         if (pending.empty()) {
+            skip_http1 = true;
+         } else if (StartsWithHttp2Preface(pending)) {
+            co_await ServeHttp2(
+              socket,
+              [state](HttpRequest const& request) {
+                 // The same authority check as the HTTP/1.1 path: HTTP/2 carries it as
+                 // `:authority`, which the driver turns into a `Host` header. nghttp2 already
+                 // resets a stream that omits or empties the pseudo-header, so this runs as defence
+                 // in depth - it is what still holds if that validation is ever switched off.
+                 try {
+                    ValidateHost(request);
+                 } catch (TransportError const& error) {
+                    return HttpResponse::Text(
+                      StatusFor(error.Code()).value_or(Status::BAD_REQUEST), error.what()
+                    );
+                 }
+
+                 return state->on_request_ ? state->on_request_(Request{request, nullptr, 0})
+                                           : HttpResponse::Text(Status::NOT_FOUND, "Not Found");
+              },
+              state->config_.limits_,
+              state->config_.compression_,
+              std::move(pending),
+              [state](HttpRequest const& request, HttpResponse const& response) {
+                 if (state->config_.access_log_) {
+                    state->config_.access_log_(
+                      ExchangeResult{
+                        .status_     = response.status_,
+                        .bytes_      = response.body_.size(),
+                        .keep_alive_ = true,
+                      },
+                      request
+                    );
+                 }
+              }
+            );
+
+            // Not `co_return`: the cleanup below still has to untrack the connection, release the
+            // acceptor slot and update the metrics. Returning early leaves the server thinking a
+            // finished connection is still live, and `Drain()` then waits for it forever.
+            skip_http1 = true;
          }
+      }
+#endif
 
-         auto const keep_alive = co_await ExchangeImpl(state, socket, over_limit);
-         over_limit            = false;  // the 503 is only ever sent once
+      if (!skip_http1) {
+         for (;;) {
+            if (state->stopping_.load()) {
+               break;
+            }
 
-         if (!keep_alive) {
-            break;
+            auto outcome = co_await ExchangeImpl(state, socket, over_limit, std::move(pending));
+            over_limit   = false;  // the 503 is only ever sent once
+            pending      = std::move(outcome.leftover_);
+
+            if (!outcome.keep_alive_) {
+               break;
+            }
          }
       }
    } catch (TransportError const& error) {
@@ -465,37 +578,39 @@ Server::ServeImpl(
    state->config_.metrics_->Set(Metric::CONNECTIONS_OPEN, state->acceptor_.Connections());
 }
 
-WPromise<bool>
+WPromise<Server::ExchangeOutcome>
 Server::ExchangeImpl(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
-  bool                         over_limit
+  bool                         over_limit,
+  std::string                  pending
 ) noexcept(false) {
    // A coroutine cannot return `WPromise`, and `co_await` on a bare `Promise` is unsupported by the
    // promise library, so the body stays a `Promise` coroutine and this wraps it in a handle.
-   auto task = [state, socket, over_limit]() {
-      return ExchangeBody(state, socket, over_limit);
+   auto task = [state, socket, over_limit, pending = std::move(pending)]() mutable {
+      return ExchangeBody(state, socket, over_limit, std::move(pending));
    };
 
-   return WPromise<bool>{std::move(task)};
+   return WPromise<ExchangeOutcome>{std::move(task)};
 }
 
-Promise<bool>
+Promise<Server::ExchangeOutcome>
 Server::ExchangeBody(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
-  bool                         over_limit
+  bool                         over_limit,
+  std::string                  pending
 ) noexcept(false) {
    if (over_limit) {
       auto const response =
         HttpResponse::Text(Status::SERVICE_UNAVAILABLE, "Too many connections").Serialize();
       co_await socket->Write(response);
-      co_return false;
+      co_return ExchangeOutcome{};
    }
 
-   auto request = co_await ReadOrRefuse(state, socket);
+   auto request = co_await ReadOrRefuse(state, socket, std::move(pending));
    if (!request) {
-      co_return false;
+      co_return ExchangeOutcome{};
    }
 
    // An upgrade takes over the connection: the handler owns it until its promise settles. The
@@ -504,10 +619,13 @@ Server::ExchangeBody(
    if (request->upgrade_ && state->on_upgrade_) {
       Request const wrapped{*request, nullptr, 0};
       co_await state->on_upgrade_(wrapped, socket);
-      co_return false;
+      co_return ExchangeOutcome{};
    }
 
-   co_return co_await Respond(state, socket, *request);
+   auto const keep_alive = co_await Respond(state, socket, *request);
+   co_return ExchangeOutcome{
+     .keep_alive_ = keep_alive, .leftover_ = std::move(request->remaining_)
+   };
 }
 
 WPromise<bool>
@@ -535,6 +653,13 @@ Server::RespondBody(
    auto response = state->on_request_ ? state->on_request_(Request{request, nullptr, 0})
                                       : HttpResponse::Text(Status::NOT_FOUND, "Not Found");
 
+   // Applied before the keep-alive decision, so the log and `Content-Length` report the size that
+   // actually goes out. An absent `Accept-Encoding` negotiates identity but still adds `Vary`,
+   // which is what stops a shared cache handing a compressed body to a client that cannot decode
+   // it.
+   auto const accept = request.Get(Header::ACCEPT_ENCODING);
+   ApplyCompression(response, accept.value_or(std::string_view{}), state->config_.compression_);
+
    bool const keep_alive = request.WantsKeepAlive() && state->config_.keep_alive_;
    bool const closing    = state->stopping_.load();
 
@@ -543,21 +668,57 @@ Server::RespondBody(
    }
 
    auto const serialized = response.Serialize();
-   auto&      metrics    = *state->config_.metrics_;
-   metrics.Add(Metric::REQUESTS_TOTAL);
-   metrics.Add(Metric::BYTES_OUT, serialized.size());
+   auto const header_end = serialized.find("\r\n\r\n");
+   auto const head_bytes = header_end == std::string::npos ? serialized.size() : header_end + 4;
 
-   co_await socket->Write(serialized);
+   auto& metrics = *state->config_.metrics_;
+   metrics.Add(Metric::REQUESTS_TOTAL);
+
+   // RFC 9110 9.3.2: a HEAD response carries the headers a GET would - including Content-Length -
+   // but no body. Sending one makes caches and clients disagree with the origin about the message
+   // length, which is why this is a correctness fix rather than an optimisation.
+   bool const       head = request.method_ == Method::HEAD;
+   std::string_view written =
+     std::string_view{serialized}.substr(0, head ? head_bytes : serialized.size());
+
+   if (!head) {
+      metrics.Add(Metric::BYTES_OUT, serialized.size());
+   }
+
+   // Reported before the write, so the log records the decision the server made. A logging hook
+   // that ran after `Write` would lose the exchange whenever the peer disconnected mid-response -
+   // which is exactly the case worth knowing about.
+   if (state->config_.access_log_) {
+      try {
+         state->config_.access_log_(
+           ExchangeResult{
+             .status_ = response.status_, .bytes_ = written.size(), .keep_alive_ = keep_alive
+           },
+           request
+         );
+      } catch (...) {
+         // A logging hook must never break the response it is logging.
+      }
+   }
+
+   if (head) {
+      co_await socket->Write(std::string{written});
+   } else {
+      co_await socket->Write(serialized);
+   }
+
    co_return keep_alive && !closing;
 }
 
 WPromise<std::optional<HttpRequest>>
-Server::ReadOrRefuse(std::shared_ptr<State> state, std::shared_ptr<AsyncSocket> socket) noexcept(
-  false
-) {
+Server::ReadOrRefuse(
+  std::shared_ptr<State>       state,
+  std::shared_ptr<AsyncSocket> socket,
+  std::string                  pending
+) noexcept(false) {
    // Same split as `Exchange`: the body must be a `Promise` coroutine, the caller needs a handle.
-   auto task = [state, socket]() {
-      return ReadOrRefuseBody(state, socket);
+   auto task = [state, socket, pending = std::move(pending)]() mutable {
+      return ReadOrRefuseBody(state, socket, std::move(pending));
    };
 
    return WPromise<std::optional<HttpRequest>>{std::move(task)};
@@ -566,14 +727,19 @@ Server::ReadOrRefuse(std::shared_ptr<State> state, std::shared_ptr<AsyncSocket> 
 Promise<std::optional<HttpRequest>>
 Server::ReadOrRefuseBody(
   std::shared_ptr<State>       state,
-  std::shared_ptr<AsyncSocket> socket
+  std::shared_ptr<AsyncSocket> socket,
+  std::string                  pending
 ) noexcept(false) {
    std::optional<TransportError> failure{};
 
    try {
       // `co_await` is illegal inside a catch handler, so a failure is recorded here and answered
       // by `Refuse` after the handler has unwound.
-      auto request = co_await HttpRequestReader::Read(socket, state->on_expect_);
+      auto request =
+        co_await HttpRequestReader::Read(socket, state->on_expect_, std::move(pending));
+
+      ValidateHost(request);
+
       co_return request;
    } catch (TransportError const& error) {
       failure = error;

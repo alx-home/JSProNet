@@ -30,6 +30,7 @@ SOFTWARE.
 
 #include <functional>
 #include <memory>
+#include <string>
 
 namespace transport {
 
@@ -54,13 +55,21 @@ public:
     * @param on_continue Optional `Expect: 100-continue` decision, see `ContinueHandler`. When
     * empty, the interim response is sent automatically, which matches what every HTTP/1.1 server
     *        does by default.
+    * @param prefix Bytes already received for this request, consumed before anything is read from
+    *        the socket.
     *
     * @return The complete request, body included.
     *
+    * @note A pipelined peer sends several requests in one segment, so the bytes after the first
+    *       request's body are not garbage: they belong to the next request and must be handed back
+    *       as `prefix` on the following call. Dropping them stalls the peer for ever.
     * @note Rejects with `std::system_error`/`TransportError` on EOF or a parse error.
     */
-   static WPromise<HttpRequest>
-   Read(std::shared_ptr<AsyncSocket> socket, ContinueHandler on_continue = {});
+   static WPromise<HttpRequest> Read(
+     std::shared_ptr<AsyncSocket> socket,
+     ContinueHandler              on_continue = {},
+     std::string                  prefix      = {}
+   );
 
 private:
    /** @brief What the reader must do once it has the request headers of an `Expect` request. */
@@ -94,7 +103,7 @@ private:
 
    /** @brief Keep the socket and incremental parser alive across read suspensions. */
    static Promise<HttpRequest>
-   ReadImpl(std::shared_ptr<AsyncSocket> socket, ContinueHandler on_continue);
+   ReadImpl(std::shared_ptr<AsyncSocket> socket, ContinueHandler on_continue, std::string prefix);
 };
 
 }  // namespace transport

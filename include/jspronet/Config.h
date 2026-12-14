@@ -131,8 +131,6 @@ struct ConnectionPolicy {
    bool shed_with_503_{true};
    /** @brief Reuse a connection for the next request when the peer allows it. */
    bool keep_alive_{true};
-   /** @brief How many requests may be in flight on one connection at once. */
-   std::size_t pipelining_depth_{1};
 
    /**
     * @brief The defaults.

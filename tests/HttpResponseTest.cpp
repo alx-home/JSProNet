@@ -27,6 +27,33 @@ SOFTWARE.
 #include <catch2/matchers/catch_matchers.hpp>
 #include <string>
 
+namespace {
+
+/**
+ * @brief Remove the `Date` header, so an exact-byte assertion can ignore it.
+ *
+ * The serialized response is the wire format and carries a `Date` (RFC 9110 6.6.1), whose value
+ * changes every second. Tests that assert every other byte do not want to depend on the clock, and
+ * a separate case checks the header itself.
+ */
+std::string
+WithoutDate(std::string serialized) {
+   auto const at = serialized.find("Date: ");
+   if (at == std::string::npos) {
+      return serialized;
+   }
+
+   auto const end = serialized.find("\r\n", at);
+   if (end == std::string::npos) {
+      return serialized;
+   }
+
+   serialized.erase(at, end + 2 - at);
+   return serialized;
+}
+
+}  // namespace
+
 TEST_CASE("HTTP responses serialize headers and binary body lengths", "[transport]") {
    transport::HttpResponse response{
      .status_  = transport::Status::CREATED,
@@ -34,7 +61,7 @@ TEST_CASE("HTTP responses serialize headers and binary body lengths", "[transpor
      .body_    = std::string{"a\0b", 3}
    };
    REQUIRE(
-     response.Serialize()
+     WithoutDate(response.Serialize())
      == "HTTP/1.1 201 Created\r\nContent-Type: application/octet-stream\r\n"
         "Location: /item/42\r\nContent-Length: 3\r\n\r\n"
           + std::string{"a\0b", 3}
@@ -42,11 +69,50 @@ TEST_CASE("HTTP responses serialize headers and binary body lengths", "[transpor
 
    response.include_content_length_ = false;
    REQUIRE(
-     response.Serialize()
+     WithoutDate(response.Serialize())
      == "HTTP/1.1 201 Created\r\nContent-Type: application/octet-stream\r\n"
         "Location: /item/42\r\n\r\n"
           + std::string{"a\0b", 3}
    );
+}
+
+TEST_CASE("Every response carries a well-formed Date", "[transport]") {
+   // RFC 9110 6.6.1: a server generates a Date on every response except 1xx. Caches and clients use
+   // it to age an object, so a missing header is a conformance failure, not a nicety.
+   transport::HttpResponse response{};
+   auto const              serialized = response.Serialize();
+
+   auto const at = serialized.find("Date: ");
+   REQUIRE(at != std::string::npos);
+   REQUIRE(at < serialized.find("\r\n\r\n"));
+
+   auto const value = serialized.substr(at + 6, serialized.find("\r\n", at) - at - 6);
+
+   // IMF-fixdate is exactly 29 characters: "Sun, 06 Nov 1994 08:49:37 GMT".
+   REQUIRE(value.size() == 29);
+   REQUIRE(value.substr(25) == " GMT");
+
+   // The same second must produce the same value, or caching would flap.
+   REQUIRE(response.Serialize().find("Date: " + value) != std::string::npos);
+
+   SECTION("a caller-supplied Date is not duplicated") {
+      response.headers_.emplace_back("Date", "Sun, 06 Nov 1994 08:49:37 GMT");
+      auto const custom = response.Serialize();
+      REQUIRE(custom.find("Date: Sun, 06 Nov 1994 08:49:37 GMT") != std::string::npos);
+
+      // Exactly one Date line, whatever its value.
+      auto count = std::size_t{0};
+      for (auto pos = custom.find("Date: "); pos != std::string::npos;
+           pos      = custom.find("Date: ", pos + 1)) {
+         ++count;
+      }
+      REQUIRE(count == 1);
+   }
+
+   SECTION("interim responses carry none") {
+      response.status_ = transport::Status::CONTINUE;
+      REQUIRE(response.Serialize().find("Date: ") == std::string::npos);
+   }
 }
 
 TEST_CASE("HTTP responses reject status and header injection", "[transport]") {
@@ -63,6 +129,12 @@ TEST_CASE("HTTP responses reject status and header injection", "[transport]") {
    SECTION("vendor status code") {
       response.status_code_ = static_cast<std::uint16_t>(599);
       REQUIRE(response.Serialize().starts_with("HTTP/1.1 599 Unknown\r\n"));
+   }
+   SECTION("an overridden code keeps its registered phrase") {
+      // `status_code_` wins over `status_`, and a code that names a status must still produce the
+      // phrase for that status rather than the generic fallback.
+      response.status_code_ = static_cast<std::uint16_t>(404);
+      REQUIRE(response.Serialize().starts_with("HTTP/1.1 404 Not Found\r\n"));
    }
    SECTION("empty header name") {
       response.headers_.emplace_back("", "value");

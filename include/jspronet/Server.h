@@ -25,6 +25,7 @@ SOFTWARE.
 #pragma once
 
 #include "AsyncSocket.h"
+#include "Compression.h"
 #include "Config.h"
 #include "Error.h"
 #include "HttpRequestParser.h"
@@ -55,6 +56,20 @@ struct ExchangeResult {
    /** @brief Whether the connection stayed open afterwards. */
    bool keep_alive_{};
 };
+
+/**
+ * @brief Called once per completed exchange, on the handler thread.
+ *
+ * This is the access log. A server that faces clients directly has nothing in front of it to record
+ * what was served, so without this an incident leaves no trace beyond aggregate counters.
+ *
+ * @param result Status, size and keep-alive decision.
+ * @param request Request that was answered.
+ *
+ * @note Runs before the response is written, so it measures a decision rather than a delivery. Keep
+ *       it fast and non-blocking: it is on the request path.
+ */
+using AccessLog = std::function<void(ExchangeResult const&, HttpRequest const&)>;
 
 /** @brief Everything the server needs to start. */
 struct ServerConfig {
@@ -119,8 +134,50 @@ struct ServerConfig {
     */
    std::shared_ptr<Metrics> metrics_{std::make_shared<Metrics>()};
 
+   /**
+    * @brief Time source for every deadline in this server.
+    *
+    * Defaults to `MakeSystemClock()`. Replacing it makes timeouts testable without sleeping: a fake
+    * clock advanced by the test expires the poller waits and the transport deadlines together,
+    * because the transports read time through the poller they are attached to.
+    */
+   std::shared_ptr<Clock> clock_{MakeSystemClock()};
+
    /** @brief Where the library reports its own diagnostics; null silences them. */
    std::shared_ptr<LogSink> log_{};
+
+   /**
+    * @brief Per-request access log.
+    *
+    * Called once for every exchange the server completes, with the status it sent, the bytes it
+    * wrote and whether the connection stayed open. Direct-facing deployments need this: with no
+    * reverse proxy there is nothing else recording what was served.
+    */
+   AccessLog access_log_{};
+
+   /**
+    * @brief Response compression: threshold, levels and quality.
+    *
+    * Enabled by default when the build links a coder, because a server facing clients directly has
+    * no proxy to do it. Set `threshold_bytes_` above any body you serve to turn it off without
+    * rebuilding, or build with `JSPRONET_COMPRESSION=none`.
+    */
+   CompressionPolicy compression_{CompressionPolicy::Default()};
+
+#if JSPRONET_HAS_HTTP2
+   /**
+    * @brief Accept cleartext HTTP/2 alongside HTTP/1.1 on the same port.
+    *
+    * A connection that opens with the HTTP/2 preface is served as `h2c` with prior knowledge; every
+    * other connection stays HTTP/1.1. Direct-facing deployments want this: with no TLS there is no
+    * ALPN, so prior knowledge is the only negotiation available, and browsers will not use `h2c`
+    * without it being explicitly configured anyway.
+    *
+    * Only declared where nghttp2 is linked, so selecting it on a build without HTTP/2 is a compile
+    * error rather than a silent no-op.
+    */
+   bool http2_{true};
+#endif
 };
 
 /**
@@ -336,6 +393,19 @@ private:
 
    explicit Server(ServerConfig config) noexcept(false);
 
+   /** @brief Result of one request/response exchange on a keep-alive connection. */
+   struct ExchangeOutcome {
+      /** @brief Whether the connection should serve another request. */
+      bool keep_alive_{false};
+      /**
+       * @brief Bytes the peer already sent beyond this request.
+       *
+       * A pipelined peer sends several requests in one segment; the remainder belongs to the next
+       * request and is handed back on the following read. Discarding it stalls the peer.
+       */
+      std::string leftover_{};
+   };
+
    /**
     * @brief Session body, taking the state by value so a detached session cannot outlive it.
     *
@@ -352,18 +422,20 @@ private:
    ) noexcept(false);
 
    /**
-    * @brief One exchange, taking the state by value.
+    * @brief Body of one exchange: read a request, dispatch it, write the response.
     *
     * @param state Server state.
     * @param socket Connection to serve.
     * @param over_limit Whether to answer 503 without reading further requests.
+    * @param pending Bytes left over from the previous request.
     *
-    * @return `false` when the connection must close.
+    * @return The outcome, including any bytes belonging to the next request.
     */
-   static Promise<bool> ExchangeBody(
+   static Promise<ExchangeOutcome> ExchangeBody(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
-     bool                         over_limit
+     bool                         over_limit,
+     std::string                  pending
    ) noexcept(false);
 
    /**
@@ -376,13 +448,15 @@ private:
     * @param state Server state.
     * @param socket Connection to serve.
     * @param over_limit Whether to answer 503 without reading further requests.
+    * @param pending Bytes left over from the previous request.
     *
-    * @return A promise handle resolved with `true` to keep the connection open.
+    * @return A promise handle resolved with the outcome of the exchange.
     */
-   static WPromise<bool> ExchangeImpl(
+   static WPromise<ExchangeOutcome> ExchangeImpl(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
-     bool                         over_limit
+     bool                         over_limit,
+     std::string                  pending
    ) noexcept(false);
 
    /**
@@ -390,24 +464,30 @@ private:
     *
     * @param state Server state.
     * @param socket Connection to read from.
+    * @param pending Bytes left over from the previous request.
     *
     * @return A promise handle resolved with the request, or `std::nullopt` once an error response
     *         has already been written and the connection must close.
     */
-   static WPromise<std::optional<HttpRequest>>
-   ReadOrRefuse(std::shared_ptr<State> state, std::shared_ptr<AsyncSocket> socket) noexcept(false);
+   static WPromise<std::optional<HttpRequest>> ReadOrRefuse(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     std::string                  pending
+   ) noexcept(false);
 
    /**
     * @brief Body of `ReadOrRefuse`, split for the same reason as `ExchangeBody`.
     *
     * @param state Server state.
     * @param socket Connection to read from.
+    * @param pending Bytes left over from the previous request.
     *
     * @return The request, or `std::nullopt` after writing the failure response.
     */
    static Promise<std::optional<HttpRequest>> ReadOrRefuseBody(
      std::shared_ptr<State>       state,
-     std::shared_ptr<AsyncSocket> socket
+     std::shared_ptr<AsyncSocket> socket,
+     std::string                  pending
    ) noexcept(false);
 
    /**
@@ -462,14 +542,11 @@ private:
      HttpRequest const&           request
    ) noexcept(false);
 
-   /**
-    * @brief Shared so a session coroutine that outlives this handle cannot touch freed memory.
-    *
-    * Handlers and configuration live in `State` for the same reason: a detached session reads them
-    * long after `Server` itself may be gone.
-    */
+   /** @brief Server state, shared so a detached session cannot outlive it. */
    std::shared_ptr<State> state_;
-   std::uint16_t          port_{};
+
+   /** @brief Bound port, kept for `Port()`. */
+   std::uint16_t port_{0};
 };
 
 }  // namespace transport

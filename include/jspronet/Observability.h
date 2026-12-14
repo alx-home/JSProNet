@@ -24,6 +24,7 @@ SOFTWARE.
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -190,8 +191,10 @@ public:
    }
 
 private:
-   std::atomic<std::uint64_t> counters_[static_cast<std::size_t>(Metric::COUNT)]{};
-   std::shared_ptr<Sink>      sink_{};
+   using CounterArray =
+     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Metric::COUNT)>;
+   CounterArray          counters_{};
+   std::shared_ptr<Sink> sink_{};
 };
 
 /**
@@ -279,5 +282,33 @@ public:
  * @return A process-wide real clock.
  */
 [[nodiscard]] std::shared_ptr<Clock> MakeSystemClock();
+
+/**
+ * @brief Route the library's diagnostics into a sink.
+ *
+ * Until this is called, diagnostics go to `std::cerr` so a program that configures nothing still
+ * sees them. `ServerConfig::log_` calls it, and passing null restores the default - which keeps the
+ * "silence the library" behaviour that field documents.
+ *
+ * The setting is process-wide rather than per-server, because the poller, the transports and the
+ * proactor have no access to a `ServerConfig` and it would be worse to file every diagnostic under
+ * whichever server happened to be created first.
+ *
+ * @param sink Destination, or null for `std::cerr`.
+ *
+ * @note Thread-safe; may be called while other threads are logging.
+ */
+void SetLogSink(std::shared_ptr<LogSink> sink);
+
+/**
+ * @brief Report one diagnostic through the configured sink.
+ *
+ * This is what the library itself calls; applications do not need it, but a test can install a sink
+ * and assert on what the library said.
+ *
+ * @param level Severity.
+ * @param message Text, valid only for the duration of the call.
+ */
+void ReportDiagnostic(LogLevel level, std::string_view message) noexcept;
 
 }  // namespace transport

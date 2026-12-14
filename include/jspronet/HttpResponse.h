@@ -35,6 +35,24 @@ SOFTWARE.
 namespace transport {
 
 /**
+ * @brief Current time as an RFC 9110 IMF-fixdate.
+ *
+ * RFC 9110 6.6.1 requires a `Date` on every response a server generates (except 1xx), and a
+ * response without one is a conformance failure that caches and clients act on: they fall back to
+ * the `Last-Modified` of something else, or to their own clock, which is how a stale object gets
+ * served.
+ *
+ * Exposed because the HTTP/1.1 serializer is not the only place a response is written: the HTTP/2
+ * path builds its header block by hand and needs the same value, and an application building its
+ * own header list should not have to format the date again.
+ *
+ * @return The current time, for example `Sun, 06 Nov 1994 08:49:37 GMT`.
+ *
+ * @note Formatted at most once per second and shared between threads.
+ */
+[[nodiscard]] std::string_view HttpDate() noexcept;
+
+/**
  * @brief HTTP response to serialize back to the peer.
  *
  * Collected by the caller and sent as a single buffer by `Serialize()`. Prefer the named

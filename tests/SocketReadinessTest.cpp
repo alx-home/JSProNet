@@ -40,6 +40,8 @@ SOFTWARE.
 #include <jspronet/SocketPlatform.h>
 #include <jspronet/SocketReadiness.h>
 #include <jspronet/AsyncSocket.h>
+#include <jspronet/IoBackend.h>
+#include <jspronet/Observability.h>
 #include <catch2/catch_test_macros.hpp>
 #include <array>
 #include <atomic>
@@ -232,6 +234,60 @@ TEST_CASE("Invalid socket adoption and nonblocking setup fail explicitly", "[tra
    REQUIRE_THROWS_AS(
      transport::SocketPlatform::Nonblocking(transport::SocketPlatform::INVALID), std::system_error
    );
+}
+
+TEST_CASE("An expired wait is counted as expired", "[transport]") {
+   // A deadline that fires is normal traffic - a slow peer, a stopped handler - so it is a counter,
+   // not an error. Without this the metric would always read zero and an operator would have no
+   // signal that clients are timing out at all.
+   Pool<true, 4>              pool{"expiry counter"};
+   auto const                 metrics = std::make_shared<transport::Metrics>();
+   transport::SocketReadiness readiness{pool, metrics};
+
+   Datagram receiver;
+
+   auto const expired = readiness.Wait(
+     receiver.socket_,
+     transport::SocketReadiness::Event::READ,
+     std::chrono::steady_clock::now() + std::chrono::milliseconds{5}
+   );
+   REQUIRE(PromiseCheck::DoneWithin(expired));
+   REQUIRE(expired.Rejected());
+
+   REQUIRE(metrics->Get(transport::Metric::WAITS_EXPIRED) == 1);
+
+   readiness.Cancel(receiver.socket_);
+}
+
+TEST_CASE("A socket closed underneath the poller is reported as invalid", "[transport]") {
+   // `POLLNVAL` is what a registration sees when the descriptor went away without `Cancel`. It has
+   // to reject the wait rather than spin on a slot the kernel no longer recognises.
+   //
+   // Pinned to the poll backend on purpose: `POLLNVAL` is a `poll`/`WSAPoll` report. `epoll` drops
+   // a closed descriptor from the interest set silently, so on that backend there is nothing to
+   // observe and the wait would simply block until its deadline.
+   Pool<true, 4> pool{"pollnval"};
+
+   transport::SocketReadiness readiness{
+     [&pool](std::function<void()> completion) {
+        pool.Dispatch(std::move(completion));
+     },
+     nullptr,
+     transport::MakePollBackend()
+   };
+
+   Datagram receiver;
+
+   auto wait = readiness.Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
+
+   // Close the descriptor directly, leaving the poller still holding it.
+   transport::SocketPlatform::Close(receiver.socket_);
+   receiver.socket_ = transport::SocketPlatform::INVALID;
+
+   REQUIRE(PromiseCheck::DoneWithin(wait));
+   REQUIRE(wait.Rejected());
+
+   readiness.Stop();
 }
 
 TEST_CASE("A stopped pool can reject and destroy readiness on the poller thread", "[transport]") {

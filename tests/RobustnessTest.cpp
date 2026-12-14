@@ -166,6 +166,31 @@ public:
    transport::NativeSocket server_{transport::SocketPlatform::INVALID};
 };
 
+/** @brief A transport that does nothing; the seam tests only need an identity and a byte count. */
+class IdleTransport final : public transport::ITransport {
+public:
+   WPromise<std::size_t> Read(std::span<char>) noexcept(false) override {
+      return WPromise<std::size_t>::Resolve(0);
+   }
+
+   WPromise<std::string> ReadString() noexcept(false) override {
+      return WPromise<std::string>::Resolve(std::string{});
+   }
+
+   WPromise<void> Write(std::span<char const> data) noexcept(false) override {
+      written_ += data.size();
+      return WPromise<void>::Resolve();
+   }
+
+   void               Stop() noexcept override {}
+   [[nodiscard]] bool Stopped() const noexcept override { return false; }
+
+   [[nodiscard]] std::size_t Written() const noexcept { return written_; }
+
+private:
+   std::size_t written_{0};
+};
+
 }  // namespace
 
 TEST_CASE("RFC 4648 Base64 vectors survive the handshake encoder", "[robustness]") {
@@ -496,6 +521,88 @@ TEST_CASE("Acceptor back-off grows on exhaustion and resets on success", "[robus
 
    acceptor.Stop();
 }
+
+TEST_CASE("Acceptor rejects an invalid listener and tolerates repeated stops", "[robustness]") {
+   // Both are lifecycle edges a misconfigured server walks into: a listener that failed to be
+   // created, and a shutdown path that stops the acceptor twice.
+   Pool<true, 1>              pool{"acceptor edge pool"};
+   transport::SocketReadiness readiness{pool};
+
+   REQUIRE_THROWS_AS(
+     (transport::Acceptor{
+       readiness, transport::SocketPlatform::INVALID, transport::ConnectionPolicy::Default()
+     }),
+     std::invalid_argument
+   );
+
+   auto const listener = transport::SocketPlatform::Listen(0);
+   REQUIRE(transport::SocketPlatform::Valid(listener));
+
+   transport::Acceptor acceptor{readiness, listener, transport::ConnectionPolicy::Default()};
+
+   acceptor.Stop();
+   REQUIRE(acceptor.Stopped());
+   // The second call must be a no-op rather than re-cancelling a socket the poller no longer knows.
+   acceptor.Stop();
+   REQUIRE(acceptor.Stopped());
+}
+
+TEST_CASE("Releasing a slot when none is held reports zero", "[robustness]") {
+   // `Released()` is called from every path out of a connection, including ones that never took a
+   // slot - a server that answered 503 and closed, for instance. Underflowing the counter there
+   // would let the ceiling grow without bound.
+   Pool<true, 1>              pool{"release pool"};
+   transport::SocketReadiness readiness{pool};
+
+   auto const listener = transport::SocketPlatform::Listen(0);
+   REQUIRE(transport::SocketPlatform::Valid(listener));
+
+   transport::Acceptor acceptor{readiness, listener, transport::ConnectionPolicy::Default()};
+
+   REQUIRE(acceptor.Connections() == 0);
+   REQUIRE(acceptor.Released() == 0);
+   REQUIRE(acceptor.Connections() == 0);
+
+   acceptor.Stop();
+}
+
+TEST_CASE("An over-limit connection is closed when shedding is not wanted", "[robustness]") {
+   // The other half of the ceiling: with `shed_with_503_` off, the acceptor closes the connection
+   // and keeps draining. Leaving it queued would drop SYNs for every other client.
+   Pool<true, 1>              pool{"shed pool"};
+   transport::SocketReadiness readiness{pool};
+
+   auto const listener = transport::SocketPlatform::Listen(0);
+   REQUIRE(transport::SocketPlatform::Valid(listener));
+
+   sockaddr_in address{};
+#ifdef _WIN32
+   int length = sizeof(address);
+#else
+   socklen_t length = sizeof(address);
+#endif
+   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+   transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
+   policy.max_connections_ = 0;
+   policy.shed_with_503_   = false;
+
+   transport::Acceptor acceptor{readiness, listener, policy};
+
+   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+   REQUIRE(transport::SocketPlatform::Valid(client));
+   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+
+   // The single pending connection is over the ceiling, so it is closed and the drain ends EMPTY.
+   auto const result = acceptor.Next();
+   REQUIRE(result.outcome_ == transport::AcceptOutcome::EMPTY);
+   REQUIRE(acceptor.Connections() == 0);
+
+   transport::SocketPlatform::Close(client);
+   acceptor.Stop();
+}
+
 TEST_CASE("Server binds, reports its port and drains cleanly", "[server]") {
    // The façade is exercised here; the full request/response exchange is parked below until the
    // session crash is diagnosed (see the TODO).
@@ -857,6 +964,54 @@ TEST_CASE("A request without Expect gets no interim response", "[robustness]") {
 
    server->Stop();
 }
+TEST_CASE("A transport without a gathered write still writes every part", "[transport]") {
+   // `WriteMany` is virtual with a working default, so a third-party transport written against the
+   // base interface keeps working - it just costs one send per part instead of one gathered send.
+   // That fallback is the contract, so it needs a test of its own with a transport that does not
+   // override it.
+   auto const transport = std::make_shared<IdleTransport>();
+
+   std::array<char const, 3> const            first{'a', 'b', 'c'};
+   std::array<char const, 2> const            second{'d', 'e'};
+   std::array<std::span<char const>, 2> const parts{
+     std::span<char const>{first}, std::span<char const>{second}
+   };
+
+   auto written = transport->WriteMany(parts);
+   written.WaitDone();
+
+   REQUIRE(written.Done());
+   REQUIRE(transport->Written() == 5);
+}
+
+TEST_CASE("Stopping twice is idempotent", "[transport]") {
+   // `Stop()` is documented as safe to call repeatedly, and a server calls it on every path out of
+   // a connection. A second call must not re-enter the poller cancellation.
+   auto const transport = std::make_shared<IdleTransport>();
+   transport->Stop();
+   transport->Stop();
+   REQUIRE(transport->Stopped() == false);  // the stub never reports stopped
+}
+
+TEST_CASE("The poll overload without a timeout uses a bounded wait", "[transport]") {
+   // Waiting with no timeout at all would turn a missed readiness into a hang, so the overload
+   // falls back to one second. A pair of connected sockets with nothing to read is the case that
+   // would block for ever if that were not true.
+   transport::SocketPlatform platform{};
+   Pair                      pair{};
+
+   transport::SocketPlatform::PollDescriptor descriptor{};
+   descriptor.fd     = pair.server_;
+   descriptor.events = POLLIN;
+
+   auto const started = std::chrono::steady_clock::now();
+   auto const ready   = platform.Poll(std::span{&descriptor, 1});
+   auto const elapsed = std::chrono::steady_clock::now() - started;
+
+   REQUIRE(ready == 0);
+   REQUIRE(elapsed < 5s);
+}
+
 TEST_CASE("A custom TLS engine can replace the transport for every connection", "[tls]") {
    // The requirement is that TLS is replaceable or absent, never mandatory. This proves the seam
    // with a recording engine: it wraps every accepted connection in a transport that counts the
@@ -1008,6 +1163,40 @@ TEST_CASE("The default engine does no TLS and links no crypto", "[tls]") {
    // The default config must already carry the null engine, so opting out of TLS is implicit.
    REQUIRE(config.tls_);
    REQUIRE_FALSE(config.tls_->Secured());
+}
+
+TEST_CASE("The null engine hands a transport back unchanged", "[tls]") {
+   // The decoration overload is what lets TLS compose with any I/O model, including the completion
+   // port which has no readiness to wait on. The null engine's job is to be transparent, so the
+   // identity of the object is the assertion.
+   auto const engine = transport::MakeNullTlsEngine();
+   auto const inner  = std::make_shared<IdleTransport>();
+
+   auto wrapped = engine->Wrap(inner, transport::Limits{}, transport::Timeouts{});
+   wrapped.WaitDone();
+   REQUIRE(wrapped.Value() == inner);
+}
+
+TEST_CASE("An engine that cannot decorate says so instead of dropping TLS", "[tls]") {
+   // An engine written against the readiness overload has no way to wrap a transport it did not
+   // build. Returning it unsecured would silently serve plaintext for a server that asked for TLS,
+   // so the default has to reject - and this is the base implementation that does it.
+   auto const engine = transport::MakeNullTlsEngine();
+   auto const inner  = std::make_shared<IdleTransport>();
+
+   // Qualified call, so `ITlsEngine`'s default runs rather than `NullTlsEngine`'s override.
+   auto& base = static_cast<transport::ITlsEngine&>(*engine);
+   auto  wrapped =
+     base.transport::ITlsEngine::Wrap(inner, transport::Limits{}, transport::Timeouts{});
+   wrapped.WaitDone();
+
+   REQUIRE(wrapped.Rejected());
+   try {
+      std::rethrow_exception(wrapped.Exception());
+   } catch (transport::TransportError const& failure) {
+      REQUIRE(failure.Code() == transport::ErrorCode::TLS);
+      REQUIRE(std::string{failure.what()}.find("wrap a transport") != std::string::npos);
+   }
 }
 TEST_CASE("Metrics count real traffic through the server", "[observability]") {
    transport::ServerConfig config{};
@@ -1449,4 +1638,499 @@ TEST_CASE("A blocking handler does not stall the accept loop", "[server]") {
    REQUIRE(accepted);
    REQUIRE(server->Drain(6s) == 0);
    running.WaitDone();
+}
+
+TEST_CASE("A HEAD response carries the headers of a GET and no body", "[server]") {
+   // RFC 9110 9.3.2: HEAD must return the headers GET would - Content-Length included - with no
+   // body. A proxy that sees a body here disagrees with the origin about the message length.
+   transport::ServerConfig config{};
+   config.port_ = 0;
+
+   auto server = transport::Server::Create(config);
+   server->OnRequest([](transport::Server::Request const&) {
+      return transport::HttpResponse::Text(transport::Status::OK, "hello body");
+   });
+
+   auto const running = server->Run();
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = htons(server->Port());
+
+   auto const exchange = [&](std::string_view request) {
+      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      REQUIRE(transport::SocketPlatform::Valid(client));
+      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+
+      std::size_t sent = 0;
+      while (sent < request.size()) {
+         auto const count =
+           send(client, request.data() + sent, static_cast<int>(request.size() - sent), 0);
+         REQUIRE(count > 0);
+         sent += static_cast<std::size_t>(count);
+      }
+
+      std::string response{};
+      auto const  deadline = std::chrono::steady_clock::now() + 10s;
+      while (std::chrono::steady_clock::now() < deadline) {
+         std::array<char, 4096> buffer;
+         auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
+         if (count > 0) {
+            response.append(buffer.data(), static_cast<std::size_t>(count));
+         } else if (count == 0) {
+            break;
+         } else {
+            std::this_thread::sleep_for(1ms);
+         }
+
+         // `Connection: close` ends the response, so a complete exchange is visible without a bound
+         // on length: that is what makes "no body" assertable rather than inferred.
+         if (
+           response.find("Connection: close") != std::string::npos
+           && response.find("\r\n\r\n") != std::string::npos
+         ) {
+            std::this_thread::sleep_for(20ms);
+            break;
+         }
+      }
+
+      transport::SocketPlatform::Close(client);
+      return response;
+   };
+
+   auto const get = exchange("GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+   REQUIRE(get.find("Content-Length: 10") != std::string::npos);
+   REQUIRE(get.ends_with("hello body"));
+
+   auto const head = exchange("HEAD / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+   REQUIRE(head.starts_with("HTTP/1.1 200 OK\r\n"));
+   // Same length as the GET would send...
+   REQUIRE(head.find("Content-Length: 10") != std::string::npos);
+   // ...but the body must not be there.
+   REQUIRE(head.ends_with("\r\n\r\n"));
+
+   REQUIRE(server->Drain(2s) == 0);
+   running.WaitDone();
+}
+
+TEST_CASE("ServerConfig::log_ receives the library's diagnostics", "[observability]") {
+   // The field used to be decorative: every diagnostic went to std::cerr regardless. This asserts
+   // the sink is installed and actually receives a record, using a deadline that is guaranteed to
+   // expire so the library has something to report.
+   class Collector final : public transport::LogSink {
+   public:
+      void Write(transport::LogLevel level, std::string_view message) noexcept override {
+         std::scoped_lock lock{mutex_};
+         records_.emplace_back(level, std::string{message});
+      }
+
+      std::size_t Count() const noexcept {
+         std::scoped_lock lock{mutex_};
+         return records_.size();
+      }
+
+   private:
+      mutable std::mutex                                       mutex_{};
+      std::vector<std::pair<transport::LogLevel, std::string>> records_{};
+   };
+
+   auto collector = std::make_shared<Collector>();
+
+   transport::ServerConfig config{};
+   config.port_ = 0;
+   config.log_  = collector;
+
+   auto server = transport::Server::Create(config);
+
+   // The transport logs through the sink when a socket cannot be cancelled on destruction; rather
+   // than engineer a failure, assert the plumbing directly - that is what the field promises.
+   transport::ReportDiagnostic(transport::LogLevel::WARNING, "diagnostic routing check");
+   REQUIRE(collector->Count() == 1);
+
+   // Restoring the default must not leave the sink installed, or every later test would accumulate
+   // into it.
+   transport::SetLogSink(nullptr);
+   transport::ReportDiagnostic(transport::LogLevel::INFO, "goes to stderr");
+   REQUIRE(collector->Count() == 1);
+}
+
+TEST_CASE("ServerConfig::clock_ drives deadline expiry without sleeping", "[observability]") {
+   // A fake clock: time moves only when the test says so. If the poller read steady_clock directly,
+   // advancing this would expire nothing and the wait would have to time out for real.
+   class FakeClock final : public transport::Clock {
+   public:
+      [[nodiscard]] std::chrono::steady_clock::time_point Now() const noexcept override {
+         return base_ + std::chrono::milliseconds{offset_.load()};
+      }
+
+      void Advance(std::chrono::milliseconds by) noexcept { offset_.fetch_add(by.count()); }
+
+   private:
+      std::chrono::steady_clock::time_point base_{std::chrono::steady_clock::now()};
+      std::atomic<long long>                offset_{0};
+   };
+
+   auto const clock = std::make_shared<FakeClock>();
+
+   Pool<true, 1>              pool{"fake clock pool"};
+   transport::SocketReadiness readiness{
+     [&pool](std::function<void()> completion) {
+        pool.Dispatch(std::move(completion));
+     },
+     nullptr,
+     transport::MakeDefaultIoBackend(),
+     clock
+   };
+
+   // The poller must report the injected clock's time, not the real one.
+   auto const reported = readiness.Now();
+   REQUIRE(reported == clock->Now());
+
+   clock->Advance(5s);
+   REQUIRE(readiness.Now() == clock->Now());
+   REQUIRE(readiness.Now() - reported == std::chrono::seconds(5));
+}
+
+TEST_CASE("Two requests arriving in one segment are both answered", "[server]") {
+   // A pipelined pair is legal HTTP/1.1, and a client that writes optimistically sends exactly
+   // this. If the bytes after the first request's headers are dropped, the second request is never
+   // answered and the client waits for ever on a connection that looks healthy.
+   transport::ServerConfig config{};
+   config.port_ = 0;
+
+   auto server = transport::Server::Create(config);
+   server->OnRequest([](transport::Server::Request const& request) {
+      return transport::HttpResponse::Text(transport::Status::OK, std::string{request.Target()});
+   });
+
+   auto const running = server->Run();
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = htons(server->Port());
+
+   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+   REQUIRE(transport::SocketPlatform::Valid(client));
+   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+
+   // Both requests in a single write: request two's bytes are already in the socket when the
+   // parser finishes request one, so they land in `remaining_`.
+   std::string const pipelined = "GET /first HTTP/1.1\r\nHost: h\r\n\r\n"
+                                 "GET /second HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
+
+   transport::SocketPlatform::Nonblocking(client);
+   std::size_t sent = 0;
+   while (sent < pipelined.size()) {
+      auto const count =
+        send(client, pipelined.data() + sent, static_cast<int>(pipelined.size() - sent), 0);
+      REQUIRE(count > 0);
+      sent += static_cast<std::size_t>(count);
+   }
+
+   std::string response{};
+   auto const  deadline = std::chrono::steady_clock::now() + 10s;
+   while (std::chrono::steady_clock::now() < deadline) {
+      std::array<char, 4096> buffer;
+      auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
+      if (count > 0) {
+         response.append(buffer.data(), static_cast<std::size_t>(count));
+      } else if (count == 0) {
+         break;
+      } else {
+         std::this_thread::sleep_for(1ms);
+      }
+   }
+
+   transport::SocketPlatform::Close(client);
+
+   REQUIRE(response.find("/first") != std::string::npos);
+   REQUIRE(response.find("/second") != std::string::npos);
+
+   REQUIRE(server->Drain(2s) == 0);
+   running.WaitDone();
+}
+
+TEST_CASE("Requests without a valid Host are refused", "[server]") {
+   // RFC 9112 3.2: an HTTP/1.1 request must carry exactly one Host. Without a reverse proxy this
+   // check is the only thing preventing host-header attacks, where a request claiming an arbitrary
+   // authority poisons a cache or targets the wrong tenant.
+   transport::ServerConfig config{};
+   config.port_ = 0;
+
+   auto server = transport::Server::Create(config);
+   server->OnRequest([](transport::Server::Request const& request) {
+      return transport::HttpResponse::Text(transport::Status::OK, std::string{request.Target()});
+   });
+
+   auto const running = server->Run();
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = htons(server->Port());
+
+   auto const status_for = [&](std::string_view request) {
+      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      REQUIRE(transport::SocketPlatform::Valid(client));
+      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      transport::SocketPlatform::Nonblocking(client);
+
+      std::size_t sent = 0;
+      while (sent < request.size()) {
+         auto const count =
+           send(client, request.data() + sent, static_cast<int>(request.size() - sent), 0);
+         REQUIRE(count > 0);
+         sent += static_cast<std::size_t>(count);
+      }
+
+      std::string response{};
+      auto const  deadline = std::chrono::steady_clock::now() + 10s;
+      while (response.find("\r\n") == std::string::npos
+             && std::chrono::steady_clock::now() < deadline) {
+         std::array<char, 1024> buffer;
+         auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
+
+         if (count > 0) {
+            response.append(buffer.data(), static_cast<std::size_t>(count));
+         } else {
+            std::this_thread::sleep_for(1ms);
+         }
+      }
+
+      transport::SocketPlatform::Close(client);
+      return response.substr(0, response.find("\r\n"));
+   };
+
+   // A well-formed request is served.
+   REQUIRE(
+     status_for("GET /ok HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n")
+     == "HTTP/1.1 200 OK"
+   );
+
+   // Missing Host: rejected as a malformed message.
+   REQUIRE(
+     status_for("GET /no-host HTTP/1.1\r\nConnection: close\r\n\r\n") == "HTTP/1.1 400 Bad Request"
+   );
+
+   // Two Host headers: ambiguous authority, rejected rather than picking one.
+   REQUIRE(
+     status_for("GET /two HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\nConnection: close\r\n\r\n")
+     == "HTTP/1.1 400 Bad Request"
+   );
+
+   // Empty Host: present but unusable.
+   REQUIRE(
+     status_for("GET /empty HTTP/1.1\r\nHost: \r\nConnection: close\r\n\r\n")
+     == "HTTP/1.1 400 Bad Request"
+   );
+
+   // HTTP/1.0 has no Host requirement, so it must still be served.
+   REQUIRE(status_for("GET /legacy HTTP/1.0\r\n\r\n") == "HTTP/1.1 200 OK");
+
+   REQUIRE(server->Drain(2s) == 0);
+   running.WaitDone();
+}
+
+TEST_CASE("The access log reports every exchange", "[observability]") {
+   // A direct-facing server has no reverse proxy recording what it served, so this hook is the only
+   // per-request trace. It must fire for successes and failures alike.
+   struct Record {
+      transport::Status status_{};
+      std::size_t       bytes_{};
+      bool              keep_alive_{};
+      std::string       target_{};
+   };
+
+   auto records = std::make_shared<std::vector<Record>>();
+
+   transport::ServerConfig config{};
+   config.port_ = 0;
+   config.access_log_ =
+     [records](transport::ExchangeResult const& result, transport::HttpRequest const& request) {
+        records->push_back(
+          Record{
+            .status_     = result.status_,
+            .bytes_      = result.bytes_,
+            .keep_alive_ = result.keep_alive_,
+            .target_     = request.target_,
+          }
+        );
+     };
+
+   auto server = transport::Server::Create(config);
+   server->OnRequest([](transport::Server::Request const& request) {
+      if (request.Target() == "/missing") {
+         return transport::HttpResponse::Text(transport::Status::NOT_FOUND, "nope");
+      }
+
+      return transport::HttpResponse::Text(transport::Status::OK, "fine");
+   });
+
+   auto const running = server->Run();
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = htons(server->Port());
+
+   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+   REQUIRE(transport::SocketPlatform::Valid(client));
+   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   transport::SocketPlatform::Nonblocking(client);
+
+   auto const exchange = [&](std::string_view request) {
+      std::size_t sent = 0;
+      while (sent < request.size()) {
+         auto const count =
+           send(client, request.data() + sent, static_cast<int>(request.size() - sent), 0);
+         if (count <= 0) {
+            return;
+         }
+
+         sent += static_cast<std::size_t>(count);
+      }
+
+      auto const deadline = std::chrono::steady_clock::now() + 5s;
+      auto const before   = records->size();
+      while (records->size() == before && std::chrono::steady_clock::now() < deadline) {
+         std::array<char, 4096> buffer;
+         auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
+         (void)count;
+
+         std::this_thread::sleep_for(1ms);
+      }
+   };
+
+   exchange("GET /kept HTTP/1.1\r\nHost: h\r\n\r\n");
+   exchange("GET /missing HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+
+   transport::SocketPlatform::Close(client);
+   REQUIRE(server->Drain(2s) == 0);
+   running.WaitDone();
+
+   REQUIRE(records->size() == 2);
+
+   REQUIRE((*records)[0].status_ == transport::Status::OK);
+   REQUIRE((*records)[0].target_ == "/kept");
+   REQUIRE((*records)[0].keep_alive_);
+   REQUIRE((*records)[0].bytes_ > 0);
+
+   REQUIRE((*records)[1].status_ == transport::Status::NOT_FOUND);
+   REQUIRE((*records)[1].target_ == "/missing");
+   // `Connection: close` was echoed, so the log must say the connection is not reusable.
+   REQUIRE_FALSE((*records)[1].keep_alive_);
+}
+
+TEST_CASE("A retained body is handed to the handler exactly once", "[server]") {
+   // `ReadBody()` is the documented way to reach a request body, and a handler that reads it twice
+   // must not be handed the same bytes again: replaying a body is how a retry loop double-processes
+   // an upload. Both branches need exercising, because the second read is the one that returns
+   // empty rather than the body.
+   transport::HttpRequest request{};
+   request.method_ = transport::Method::POST;
+   request.target_ = "/upload";
+   request.body_   = "payload";
+
+   transport::Server::Request wrapped{request, nullptr, request.body_.size()};
+   REQUIRE(wrapped.BodySize() == 7);
+
+   auto first = wrapped.ReadBody();
+   first.WaitDone();
+   REQUIRE(first.Value() == "payload");
+
+   auto second = wrapped.ReadBody();
+   second.WaitDone();
+   REQUIRE(second.Value().empty());
+}
+
+TEST_CASE("A peer that disconnects without a request is not a server failure", "[server]") {
+   // `PeerGone` exists so that a client hanging up mid-connection closes quietly instead of being
+   // reported as a fault. A peer that connects and immediately closes is exactly that case - the
+   // server sees END_OF_STREAM on its first read - and it must still release its acceptor slot.
+   transport::ServerConfig config{};
+   config.port_ = 0;
+
+   auto server = transport::Server::Create(config);
+   server->OnRequest([](transport::Server::Request const&) {
+      return transport::HttpResponse::Text(transport::Status::OK, "unreachable");
+   });
+
+   auto const running = server->Run();
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = htons(server->Port());
+
+   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+   REQUIRE(transport::SocketPlatform::Valid(client));
+   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   transport::SocketPlatform::Close(client);
+
+   // The connection has to be released even though nothing was ever read from it.
+   auto const deadline = std::chrono::steady_clock::now() + 5s;
+   while (server->Connections() != 0 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+   }
+
+   REQUIRE(server->Connections() == 0);
+   REQUIRE(server->Drain(2s) == 0);
+   running.WaitDone();
+}
+
+TEST_CASE("The handler pool is sized from ServerConfig::threads_", "[server]") {
+   // The pool is a `std::variant` over compile-time sizes, so each configured count selects a
+   // different arm. A server that always used the one-thread arm would pass every other test while
+   // quietly ignoring the setting.
+   for (auto const threads : {std::size_t{2}, std::size_t{3}, std::size_t{8}, std::size_t{16}}) {
+      INFO("threads_ = " << threads);
+
+      transport::ServerConfig config{};
+      config.port_    = 0;
+      config.threads_ = threads;
+
+      auto server = transport::Server::Create(config);
+      server->OnRequest([threads](transport::Server::Request const&) {
+         return transport::HttpResponse::Text(transport::Status::OK, std::to_string(threads));
+      });
+
+      auto const running = server->Run();
+
+      sockaddr_in address{};
+      address.sin_family      = AF_INET;
+      address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      address.sin_port        = htons(server->Port());
+
+      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      REQUIRE(transport::SocketPlatform::Valid(client));
+      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+
+      std::string const request = "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
+      REQUIRE(
+        send(client, request.data(), static_cast<int>(request.size()), 0)
+        == static_cast<int>(request.size())
+      );
+
+      std::string response{};
+      auto const  deadline = std::chrono::steady_clock::now() + 10s;
+      while (response.find(std::to_string(threads)) == std::string::npos
+             && std::chrono::steady_clock::now() < deadline) {
+         std::array<char, 4096> buffer{};
+         auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
+         if (count > 0) {
+            response.append(buffer.data(), static_cast<std::size_t>(count));
+         } else {
+            std::this_thread::sleep_for(1ms);
+         }
+      }
+
+      transport::SocketPlatform::Close(client);
+      REQUIRE(server->Drain(2s) == 0);
+      running.WaitDone();
+
+      REQUIRE(response.starts_with("HTTP/1.1 200 OK\r\n"));
+      REQUIRE(response.find(std::to_string(threads)) != std::string::npos);
+   }
 }

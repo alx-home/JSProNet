@@ -102,6 +102,9 @@ TEST_CASE("HTTP request parsing validates lengths and syntax", "[transport]") {
 TEST_CASE("HTTP request parsing handles incomplete input and chunked trailers", "[transport]") {
    transport::HttpRequestParser parser;
    REQUIRE_THROWS_AS(parser.Request(), std::logic_error);
+   // `Headers()` is the pre-body view an `Expect: 100-continue` decision uses, so it has its own
+   // guard: before the header block ends there is nothing to hand over.
+   REQUIRE_THROWS_AS(parser.Headers(), std::logic_error);
    REQUIRE(parser.Feed(std::span<char const>{}) == 0);
    REQUIRE_FALSE(parser.Complete());
 
