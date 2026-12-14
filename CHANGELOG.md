@@ -14,7 +14,9 @@ pieces a production server needs. See *Migrating from 1.x* below.
 - **`Server`**: a one-call facade that owns the listener, the worker pool, keep-alive, the
   configured limits and deadlines, the connection ceiling and graceful drain.
   - `Server::Create(ServerConfig)` binds and returns a ready server.
-  - `OnRequest` / `OnUpgrade` install handlers; `Run()` serves until stopped.
+  - `OnRequest` / `OnUpgrade` install handlers; `Run()` serves until stopped. The upgrade handler
+    owns the connection until its promise settles, so it performs the handshake and reads its own
+    `WebSocketStream` - the server never consumes a message.
   - `Drain(Duration)` stops accepting, marks live responses `Connection: close`, waits for
     in-flight exchanges, then force-closes and reports how many connections were left.
   - `Stop()`, `Port()`, `Connections()` and `Stopped()` for the rest of the lifecycle.

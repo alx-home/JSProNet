@@ -47,6 +47,35 @@ SOFTWARE.
 
 namespace transport {
 
+namespace {
+
+/**
+ * @brief Whether an error code means the peer is already gone.
+ *
+ * These are normal traffic - a client that timed out, cancelled, disconnected or ran out of
+ * deadline - rather than a server failure, so they close the connection without being logged as an
+ * error. Everything else is a real fault and stops the socket explicitly.
+ *
+ * @param code Error reported by the exchange.
+ *
+ * @return True when the connection needs no error handling beyond closing it.
+ */
+bool
+PeerGone(ErrorCode code) noexcept {
+   switch (code) {
+      case ErrorCode::TIMEOUT:
+      case ErrorCode::CANCELLED:
+      case ErrorCode::STOPPED:
+      case ErrorCode::END_OF_STREAM:
+         return true;
+
+      default:
+         return false;
+   }
+}
+
+}  // namespace
+
 /** @brief Everything the server owns, kept out of the header so the ABI stays small. */
 struct Server::State {
    /**
@@ -296,22 +325,14 @@ Server::ServeImpl(
          auto const keep_alive = co_await ExchangeImpl(state, socket, over_limit);
          over_limit            = false;  // the 503 is only ever sent once
 
-         if (!keep_alive || !state->config_.keep_alive_) {
+         if (!keep_alive) {
             break;
          }
       }
    } catch (TransportError const& error) {
       // A peer that times out or disappears is normal traffic, not a server failure.
-      switch (error.Code()) {
-         case ErrorCode::TIMEOUT:
-         case ErrorCode::CANCELLED:
-         case ErrorCode::STOPPED:
-         case ErrorCode::END_OF_STREAM:
-            break;
-
-         default:
-            socket->Stop();
-            break;
+      if (!PeerGone(error.Code())) {
+         socket->Stop();
       }
    } catch (std::exception const&) {
       socket->Stop();
@@ -361,34 +382,45 @@ Server::ExchangeBody(
       co_return false;
    }
 
-   // An upgrade takes over the connection: the stream owns it from here.
+   // An upgrade takes over the connection: the handler owns it until its promise settles. The
+   // server deliberately does not read the stream - `WebSocketStream` allows one reader, and
+   // consuming a message here would take it from the application.
    if (request->upgrade_ && state->on_upgrade_) {
       Request const wrapped{*request, nullptr, 0};
-      auto const    stream = co_await state->on_upgrade_(wrapped, socket);
-      if (!stream) {
-         co_await socket->Write(
-           HttpResponse::Text(Status::BAD_REQUEST, "Upgrade rejected").Serialize()
-         );
-         co_return false;
-      }
-
-      // The WebSocket stream drives the socket from here; waiting for it keeps the connection
-      // tracked so `Drain()` still accounts for it.
-      for (;;) {
-         if (!(co_await stream->Read()).has_value()) {
-            break;
-         }
-      }
-
+      co_await state->on_upgrade_(wrapped, socket);
       co_return false;
    }
 
-   auto response = state->on_request_ ? state->on_request_(Request{*request, nullptr, 0})
+   co_return co_await Respond(state, socket, *request);
+}
+
+WPromise<bool>
+Server::Respond(
+  std::shared_ptr<State>       state,
+  std::shared_ptr<AsyncSocket> socket,
+  HttpRequest const&           request
+) noexcept(false) {
+   // `co_await` on a bare `Promise` is unsupported, so the body is a `Promise` coroutine and this
+   // hands back a handle. The request is referenced, not copied: the caller awaits this before the
+   // request it read can go out of scope.
+   auto task = [state, socket, &request]() { return RespondBody(state, socket, request); };
+
+   return WPromise<bool>{std::move(task)};
+}
+
+Promise<bool>
+Server::RespondBody(
+  std::shared_ptr<State>       state,
+  std::shared_ptr<AsyncSocket> socket,
+  HttpRequest const&           request
+) noexcept(false) {
+   auto response = state->on_request_ ? state->on_request_(Request{request, nullptr, 0})
                                       : HttpResponse::Text(Status::NOT_FOUND, "Not Found");
 
-   bool const keep_alive = request->WantsKeepAlive() && state->config_.keep_alive_;
+   bool const keep_alive = request.WantsKeepAlive() && state->config_.keep_alive_;
+   bool const closing    = state->stopping_.load();
 
-   if (!keep_alive || state->stopping_.load()) {
+   if (!keep_alive || closing) {
       response.SetHeader("Connection", "close");
    }
 
@@ -398,7 +430,7 @@ Server::ExchangeBody(
    metrics.Add(Metric::BYTES_OUT, serialized.size());
 
    co_await socket->Write(serialized);
-   co_return keep_alive && !state->stopping_.load();
+   co_return keep_alive && !closing;
 }
 
 WPromise<std::optional<HttpRequest>>
@@ -416,23 +448,36 @@ Server::ReadOrRefuseBody(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket
 ) noexcept(false) {
-   HttpRequest                 request{};
-   std::optional<HttpResponse> failure{};
+   std::optional<TransportError> failure{};
+
    try {
-      request = co_await HttpRequestReader::Read(socket, state->on_expect_);
+      // `co_await` is illegal inside a catch handler, so a failure is recorded here and answered
+      // by `Refuse` after the handler has unwound.
+      auto request = co_await HttpRequestReader::Read(socket, state->on_expect_);
+      co_return request;
    } catch (TransportError const& error) {
-      // Build the answer here and send it below: `co_await` is illegal inside a catch handler.
-      if (auto const status = StatusFor(error.Code())) {
-         failure = HttpResponse::Text(*status, error.what());
-      }
+      failure = error;
    }
 
-   if (failure) {
-      co_await socket->Write(failure->Serialize());
-      co_return std::nullopt;
+   co_return co_await Refuse(socket, *failure);
+}
+
+WPromise<std::optional<HttpRequest>>
+Server::Refuse(std::shared_ptr<AsyncSocket> socket, TransportError const& error) noexcept(false) {
+   auto task = [socket, &error]() { return RefuseBody(socket, error); };
+
+   return WPromise<std::optional<HttpRequest>>{std::move(task)};
+}
+
+Promise<std::optional<HttpRequest>>
+Server::RefuseBody(std::shared_ptr<AsyncSocket> socket, TransportError const& error) noexcept(
+  false
+) {
+   if (auto const status = StatusFor(error.Code())) {
+      co_await socket->Write(HttpResponse::Text(*status, error.what()).Serialize());
    }
 
-   co_return request;
+   co_return std::nullopt;
 }
 
 WPromise<void>

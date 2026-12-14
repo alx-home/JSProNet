@@ -256,8 +256,12 @@ server->OnExpect([](transport::HttpRequest const& headers) {
 
 server->OnUpgrade([](transport::Server::Request const& request,
                      std::shared_ptr<transport::AsyncSocket> socket)
-                    -> transport::WPromise<std::shared_ptr<transport::WebSocketStream>> {
-	return transport::WebSocketStream::Accept(socket, request.Raw());
+                    -> transport::WPromise<void> {
+	// The handler owns the connection: handshake here, then serve until the session ends.
+	auto stream = co_await transport::WebSocketStream::Accept(socket, request.Raw());
+	while (auto message = co_await stream->Read()) {
+		co_await stream->WriteText(*message);
+	}
 });
 
 auto const running = server->Run();     // accept loop, self-retaining

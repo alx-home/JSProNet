@@ -26,6 +26,7 @@ SOFTWARE.
 
 #include "AsyncSocket.h"
 #include "Config.h"
+#include "Error.h"
 #include "HttpRequestParser.h"
 #include "HttpResponse.h"
 #include "Observability.h"
@@ -130,6 +131,13 @@ public:
     */
    class Request {
    public:
+      /**
+       * @brief Wrap a parsed request and record its body size.
+       *
+       * @param request Parsed request, taken by value.
+       * @param transport Transport that produced it; null when only metadata is handed over.
+       * @param body_bytes Declared body length, or zero when the request has no body.
+       */
       Request(
         HttpRequest                     request,
         std::shared_ptr<PlainTransport> transport,
@@ -187,9 +195,20 @@ public:
     */
    using ExpectHandler = std::function<bool(HttpRequest const& headers)>;
 
-   /** @brief Handler for an upgrade; returning null rejects with `400` and closes. */
-   using UpgradeHandler = std::function<
-     WPromise<std::shared_ptr<WebSocketStream>>(Request const&, std::shared_ptr<AsyncSocket>)>;
+   /**
+    * @brief Handler for an upgrade; it owns the connection until its promise settles.
+    *
+    * The handler performs the handshake itself - usually with `WebSocketStream::Accept` - and
+    * resolves once the session is over. The server keeps the connection tracked and accounted for
+    * while the promise is pending, then closes the socket.
+    *
+    * Ownership is what makes this the right shape: `WebSocketStream` allows one reader, so a
+    * handler that shared the stream with the server would lose messages to whichever side read
+    * first. Rejecting an upgrade is the handler's own decision, and it can write whatever response
+    * it wants before resolving.
+    */
+   using UpgradeHandler =
+     std::function<WPromise<void>(Request const&, std::shared_ptr<AsyncSocket>)>;
 
    /**
     * @brief Create a server and bind its listener.
@@ -221,7 +240,7 @@ public:
    /**
     * @brief Install the upgrade handler.
     *
-    * @param handler Performs the WebSocket handshake; returning null rejects the upgrade.
+    * @param handler Performs the handshake and owns the connection until its promise settles.
     *
     * @return This server, for chaining.
     */
@@ -369,6 +388,58 @@ private:
    static Promise<std::optional<HttpRequest>> ReadOrRefuseBody(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket
+   ) noexcept(false);
+
+   /**
+    * @brief Answer a request that could not be read, then report that the connection must close.
+    *
+    * @param socket Connection to answer on.
+    * @param error Failure that stopped the read.
+    *
+    * @return A promise handle resolving to `std::nullopt`; the error must outlive the await.
+    */
+   static WPromise<std::optional<HttpRequest>>
+   Refuse(std::shared_ptr<AsyncSocket> socket, TransportError const& error) noexcept(false);
+
+   /**
+    * @brief Body of `Refuse`, split for the same reason as `ExchangeBody`.
+    *
+    * @param socket Connection to answer on.
+    * @param error Failure that stopped the read.
+    *
+    * @return Always `std::nullopt`.
+    */
+   static Promise<std::optional<HttpRequest>>
+   RefuseBody(std::shared_ptr<AsyncSocket> socket, TransportError const& error) noexcept(false);
+
+   /**
+    * @brief Run the HTTP handler and write its response.
+    *
+    * @param state Server state.
+    * @param socket Connection to answer on.
+    * @param request Request to dispatch; the caller must await this before it goes out of scope.
+    *
+    * @return A promise handle resolving to `true` to keep the connection open.
+    */
+   static WPromise<bool> Respond(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     HttpRequest const&           request
+   ) noexcept(false);
+
+   /**
+    * @brief Body of `Respond`, split for the same reason as `ExchangeBody`.
+    *
+    * @param state Server state.
+    * @param socket Connection to answer on.
+    * @param request Request to dispatch.
+    *
+    * @return `true` to keep the connection open for another request.
+    */
+   static Promise<bool> RespondBody(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     HttpRequest const&           request
    ) noexcept(false);
 
    /**

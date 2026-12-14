@@ -693,34 +693,44 @@ private:
          rejects.push_back(waiter.reject_);
       }
 
-      std::exception_ptr dispatch_error{};
-      {
-         std::scoped_lock lock{dispatch_mutex_};
-         if (!dispatch_error_) {
-            try {
-               dispatcher_([batch = std::move(batch)]() {
-                  for (auto const& [waiter, error] : batch) {
-                     if (error) {
-                        (*waiter.reject_)(error);
-                     } else {
-                        (*waiter.resolve_)();
-                     }
-                  }
-               });
-            } catch (QueueStopped const& exception) {
-               std::cerr << "Socket readiness completion failed: " << exception.what() << std::endl;
-               dispatch_error_ = std::make_exception_ptr(exception);
-            }
-         }
-
-         dispatch_error = dispatch_error_;
-      }
-
-      if (dispatch_error) {
+      if (auto const dispatch_error = DispatchBatch(std::move(batch))) {
          for (auto const& reject : rejects) {
             (*reject)(dispatch_error);
          }
       }
+   }
+
+   /**
+    * @brief Hand a whole batch to the dispatcher as one task.
+    *
+    * @param batch Waiters to complete, each with the error to report.
+    *
+    * @return The dispatch failure, or an empty pointer when the batch was accepted.
+    *
+    * @throws std::bad_alloc if the dispatched task cannot be allocated.
+    */
+   std::exception_ptr DispatchBatch(
+     std::vector<std::pair<Waiter, std::exception_ptr>> batch
+   ) noexcept(false) {
+      std::scoped_lock lock{dispatch_mutex_};
+      if (!dispatch_error_) {
+         try {
+            dispatcher_([batch = std::move(batch)]() {
+               for (auto const& [waiter, error] : batch) {
+                  if (error) {
+                     (*waiter.reject_)(error);
+                  } else {
+                     (*waiter.resolve_)();
+                  }
+               }
+            });
+         } catch (QueueStopped const& exception) {
+            std::cerr << "Socket readiness completion failed: " << exception.what() << std::endl;
+            dispatch_error_ = std::make_exception_ptr(exception);
+         }
+      }
+
+      return dispatch_error_;
    }
 
    /**

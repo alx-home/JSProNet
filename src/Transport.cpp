@@ -184,6 +184,83 @@ PlainTransport::WriteMany(std::span<std::span<char const> const> parts) noexcept
    }};
 }
 
+namespace {
+
+/** @brief Parts one gathered write may carry, matching what the socket layer accepts. */
+using PendingSpans = std::array<std::span<char const>, SocketPlatform::MAX_VECTORED_PARTS>;
+
+/**
+ * @brief Collect the parts still to send into a contiguous span array.
+ *
+ * @param parts All parts of the write.
+ * @param index Part the cursor sits in.
+ * @param offset Bytes of that part already sent.
+ * @param pending Receives the spans to send, in order.
+ *
+ * @return How many entries of @p pending were filled, zero when nothing is left.
+ */
+std::size_t
+GatherPending(
+  std::span<std::span<char const> const> parts,
+  std::size_t                            index,
+  std::size_t                            offset,
+  PendingSpans&                          pending
+) noexcept {
+   std::size_t count  = 0;
+   std::size_t cursor = index;
+   std::size_t skip   = offset;
+
+   while (cursor < parts.size() && count < pending.size()) {
+      auto const part = parts[cursor].subspan(std::min(skip, parts[cursor].size()));
+      skip            = 0;
+
+      if (!part.empty()) {
+         pending[count] = part;
+         ++count;
+      }
+
+      ++cursor;
+   }
+
+   return count;
+}
+
+/**
+ * @brief Move a `(part, offset)` cursor forward past the bytes a send accepted.
+ *
+ * A gathered send can stop anywhere, so progress has to be recorded per part rather than as a
+ * byte total: the resume point is inside a part, not at a boundary.
+ *
+ * @param parts All parts of the write.
+ * @param index Part the cursor sits in, advanced in place.
+ * @param offset Bytes of that part already sent, advanced in place.
+ * @param sent Bytes the kernel accepted.
+ */
+void
+AdvanceCursor(
+  std::span<std::span<char const> const> parts,
+  std::size_t&                           index,
+  std::size_t&                           offset,
+  std::size_t                            sent
+) noexcept {
+   auto remaining = sent;
+
+   while (remaining > 0 && index < parts.size()) {
+      auto const left = parts[index].size() - offset;
+
+      if (remaining < left) {
+         offset += remaining;
+         return;
+      }
+
+      remaining -= left;
+      offset = 0;
+      ++index;
+   }
+}
+
+}  // namespace
+
 Promise<void>
 PlainTransport::WriteManyImpl(
   std::shared_ptr<PlainTransport>        self,
@@ -193,6 +270,7 @@ PlainTransport::WriteManyImpl(
    // send may stop anywhere, and the next call has to resume exactly there.
    std::size_t index  = 0;
    std::size_t offset = 0;
+
    while (index < parts.size()) {
       std::optional<WPromise<void>> ready;
       {
@@ -201,23 +279,8 @@ PlainTransport::WriteManyImpl(
             throw TransportError{ErrorCode::STOPPED, "Socket is stopped"};
          }
 
-         // Re-derive the pending span every attempt: `offset` moves as bytes go out.
-         using PendingSpan = std::array<std::span<char const>, SocketPlatform::MAX_VECTORED_PARTS>;
-         PendingSpan pending{};
-         std::size_t count  = 0;
-         std::size_t cursor = index;
-         std::size_t skip   = offset;
-         while (cursor < parts.size() && count < pending.size()) {
-            auto const part = parts[cursor].subspan(std::min(skip, parts[cursor].size()));
-            skip            = 0;
-
-            if (!part.empty()) {
-               pending[count++] = part;
-            }
-
-            ++cursor;
-         }
-
+         PendingSpans pending{};
+         auto const   count = GatherPending(parts, index, offset, pending);
          if (count == 0) {
             break;
          }
@@ -227,20 +290,7 @@ PlainTransport::WriteManyImpl(
          );
 
          if (sent > 0) {
-            auto remaining = static_cast<std::size_t>(sent);
-            while (remaining > 0 && index < parts.size()) {
-               auto const left = parts[index].size() - offset;
-
-               if (remaining < left) {
-                  offset += remaining;
-                  remaining = 0;
-               } else {
-                  remaining -= left;
-                  offset = 0;
-                  ++index;
-               }
-            }
-
+            AdvanceCursor(parts, index, offset, static_cast<std::size_t>(sent));
             continue;
          }
 

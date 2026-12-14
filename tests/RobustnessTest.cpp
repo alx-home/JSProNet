@@ -1209,7 +1209,7 @@ TEST_CASE("Stop closes live connections and body reads are handed over once", "[
    server->OnUpgrade(
      [&upgraded](transport::Server::Request const&, std::shared_ptr<transport::AsyncSocket>) {
         upgraded = true;
-        return WPromise<std::shared_ptr<transport::WebSocketStream>>::Resolve(nullptr);
+        return WPromise<void>::Resolve();
      }
    );
    server->OnExpect([&expected](transport::HttpRequest const&) {
@@ -1255,5 +1255,92 @@ TEST_CASE("Stop closes live connections and body reads are handed over once", "[
    REQUIRE(received <= 0);
 
    transport::SocketPlatform::Close(client);
+   running.WaitDone();
+}
+
+TEST_CASE("An upgrade handler owns the stream and its messages reach only it", "[server]") {
+   // This is the shape a real application uses: the handler performs the handshake, then reads
+   // its own stream. The server must not consume a message, or the application silently loses
+   // whatever the server's reader won - which is exactly what the previous facade did.
+   transport::ServerConfig config{};
+   config.port_ = 0;
+
+   auto server = transport::Server::Create(config);
+
+   std::atomic<int>  received{0};
+   std::atomic<bool> finished{false};
+   server->OnUpgrade([&received, &finished](
+                       transport::Server::Request const&       request,
+                       std::shared_ptr<transport::AsyncSocket> socket
+                     ) {
+      return WPromise<void>{[raw = request.Raw(), socket, &received, &finished]() -> Promise<void> {
+         auto stream = co_await transport::WebSocketStream::Accept(socket, raw);
+         while (auto message = co_await stream->Read()) {
+            ++received;
+            co_await stream->WriteText(*message);
+         }
+         finished = true;
+      }};
+   });
+
+   auto const running = server->Run();
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = htons(server->Port());
+
+   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+   REQUIRE(transport::SocketPlatform::Valid(client));
+   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+
+   auto const send_all = [&](std::string_view bytes) {
+      std::size_t sent = 0;
+      while (sent < bytes.size()) {
+         auto const count =
+           send(client, bytes.data() + sent, static_cast<int>(bytes.size() - sent), 0);
+         REQUIRE(count > 0);
+         sent += static_cast<std::size_t>(count);
+      }
+   };
+
+   // RFC 6455 section 1.3 key, so the accept value is the canonical one.
+   send_all(
+     "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+     "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+   );
+
+   // Two masked text frames: "one" and "two".
+   send_all("\x81\x83\x01\x02\x03\x04\x6f\x6d\x6e");
+   send_all("\x81\x83\x01\x02\x03\x04\x77\x75\x71");
+
+   std::string response{};
+   auto const  deadline = std::chrono::steady_clock::now() + 10s;
+   while (response.find("\x81\x03two") == std::string::npos
+          && std::chrono::steady_clock::now() < deadline) {
+      char       buffer[4096];
+      auto const count = recv(client, buffer, sizeof(buffer), 0);
+      if (count > 0) {
+         response.append(buffer, static_cast<std::size_t>(count));
+      } else {
+         std::this_thread::sleep_for(1ms);
+      }
+   }
+
+   // The handshake and both echoes came back, in order.
+   REQUIRE(response.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
+   REQUIRE(response.find("\x81\x03one") != std::string::npos);
+   REQUIRE(response.find("\x81\x03two") != std::string::npos);
+   REQUIRE(received == 2);
+
+   // Closing the peer ends the read loop, which is what lets the handler's promise settle.
+   transport::SocketPlatform::Close(client);
+   auto const started = std::chrono::steady_clock::now();
+   while (!finished && (std::chrono::steady_clock::now() - started) < 10s) {
+      std::this_thread::sleep_for(1ms);
+   }
+   REQUIRE(finished);
+
+   REQUIRE(server->Drain(2s) == 0);
    running.WaitDone();
 }
