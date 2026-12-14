@@ -1943,13 +1943,32 @@ TEST_CASE("The access log reports every exchange", "[observability]") {
       std::string       target_{};
    };
 
-   auto records = std::make_shared<std::vector<Record>>();
+   // Guarded: the hook runs on whichever handler thread answered the request while this thread is
+   // polling the vector, which is a real race - and the reason `access_log_` is documented as
+   // callable from any thread.
+   struct Log {
+      std::mutex          mutex_{};
+      std::vector<Record> records_{};
+
+      std::size_t Size() {
+         std::scoped_lock lock{mutex_};
+         return records_.size();
+      }
+
+      std::vector<Record> Snapshot() {
+         std::scoped_lock lock{mutex_};
+         return records_;
+      }
+   };
+
+   auto log = std::make_shared<Log>();
 
    transport::ServerConfig config{};
    config.port_ = 0;
    config.access_log_ =
-     [records](transport::ExchangeResult const& result, transport::HttpRequest const& request) {
-        records->push_back(
+     [log](transport::ExchangeResult const& result, transport::HttpRequest const& request) {
+        std::scoped_lock lock{log->mutex_};
+        log->records_.push_back(
           Record{
             .status_     = result.status_,
             .bytes_      = result.bytes_,
@@ -1993,8 +2012,8 @@ TEST_CASE("The access log reports every exchange", "[observability]") {
       }
 
       auto const deadline = std::chrono::steady_clock::now() + 5s;
-      auto const before   = records->size();
-      while (records->size() == before && std::chrono::steady_clock::now() < deadline) {
+      auto const before   = log->Size();
+      while (log->Size() == before && std::chrono::steady_clock::now() < deadline) {
          std::array<char, 4096> buffer;
          auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
          (void)count;
@@ -2010,17 +2029,18 @@ TEST_CASE("The access log reports every exchange", "[observability]") {
    REQUIRE(server->Drain(2s) == 0);
    running.WaitDone();
 
-   REQUIRE(records->size() == 2);
+   auto const recorded = log->Snapshot();
+   REQUIRE(recorded.size() == 2);
 
-   REQUIRE((*records)[0].status_ == transport::Status::OK);
-   REQUIRE((*records)[0].target_ == "/kept");
-   REQUIRE((*records)[0].keep_alive_);
-   REQUIRE((*records)[0].bytes_ > 0);
+   REQUIRE(recorded[0].status_ == transport::Status::OK);
+   REQUIRE(recorded[0].target_ == "/kept");
+   REQUIRE(recorded[0].keep_alive_);
+   REQUIRE(recorded[0].bytes_ > 0);
 
-   REQUIRE((*records)[1].status_ == transport::Status::NOT_FOUND);
-   REQUIRE((*records)[1].target_ == "/missing");
+   REQUIRE(recorded[1].status_ == transport::Status::NOT_FOUND);
+   REQUIRE(recorded[1].target_ == "/missing");
    // `Connection: close` was echoed, so the log must say the connection is not reusable.
-   REQUIRE_FALSE((*records)[1].keep_alive_);
+   REQUIRE_FALSE(recorded[1].keep_alive_);
 }
 
 TEST_CASE("A retained body is handed to the handler exactly once", "[server]") {

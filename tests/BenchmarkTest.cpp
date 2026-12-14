@@ -119,6 +119,27 @@ Release(std::size_t size) noexcept {
 
 }  // namespace allocation_probe
 
+#if defined(_MSC_VER)
+#   define JSPRONET_BENCH_NOINLINE __declspec(noinline)
+#else
+#   define JSPRONET_BENCH_NOINLINE __attribute__((noinline))
+#endif
+
+/**
+ * @brief Start of the allocation that holds a pointer handed out by `operator new` below.
+ *
+ * `noinline` is load-bearing, not decoration. GCC assumes a `new` expression yields exactly the
+ * requested size, so it reports `-Warray-bounds` and `-Wmismatched-new-delete` for the size header
+ * this file deliberately stores *before* the returned pointer. Both are false positives - the
+ * allocation is `size + HEADER_SIZE`, which the compiler cannot see across the replacement - and
+ * both only survive inlining, so an opaque call stops the analysis at the boundary. Suppressing the
+ * diagnostics instead would also hide a genuine mismatch the day one appeared.
+ */
+JSPRONET_BENCH_NOINLINE std::byte*
+AllocationStart(void* pointer) noexcept {
+   return static_cast<std::byte*>(pointer) - allocation_probe::HEADER_SIZE;
+}
+
 // The standard offers these as replaceable functions; replacing them here is what lets the
 // benchmark state how many heap allocations a promise costs, instead of guessing from timings.
 void*
@@ -144,7 +165,7 @@ operator delete(void* pointer) noexcept {
       return;
    }
 
-   auto* block = static_cast<std::byte*>(pointer) - allocation_probe::HEADER_SIZE;
+   auto* block = AllocationStart(pointer);
    auto  size  = *reinterpret_cast<std::size_t*>(block);
    allocation_probe::Release(size);
    std::free(block);
