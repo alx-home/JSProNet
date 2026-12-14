@@ -42,6 +42,7 @@ SOFTWARE.
 #include <system_error>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace transport {
@@ -558,6 +559,138 @@ private:
    bool parked_{};
 };
 
+/**
+ * @brief Hands settled waits to the completion dispatcher, one task per batch or per waiter.
+ *
+ * Kept apart from the poller so the poller reads as a reactor loop and this as the
+ * dispatch-once-and-latch-the-failure policy it is. Every completion goes through the dispatcher
+ * as one task; once the dispatcher has reported `QueueStopped`, later attempts fail immediately
+ * with the same error instead of calling into a stopped pool.
+ */
+class Completions {
+public:
+   /**
+    * @param dispatcher Schedules completion tasks; must outlive this object.
+    */
+   explicit Completions(SocketReadiness::CompletionDispatcher dispatcher) noexcept
+      : dispatcher_{std::move(dispatcher)} {}
+
+   /**
+    * @brief Complete a whole batch of waiters with one dispatch.
+    *
+    * This is the hot path when several sockets become ready in the same poll cycle. Dispatching
+    * each waiter separately would wake a pool worker per completion; one task per cycle turns N
+    * cross-thread wake-ups into one, which is exactly what the 64-socket benchmark measures.
+    *
+    * @param batch Waiters to complete, each with the error to report (empty for success).
+    *
+    * @throws std::bad_alloc if the completion work cannot be allocated.
+    */
+   void CompleteBatch(std::vector<std::pair<Waiter, std::exception_ptr>> batch) noexcept(false) {
+      if (batch.empty()) {
+         return;
+      }
+
+      // Keep the rejects reachable: the batch itself is moved into the dispatched task.
+      std::vector<std::shared_ptr<promise::Reject>> rejects{};
+      rejects.reserve(batch.size());
+      for (auto const& [waiter, error] : batch) {
+         rejects.push_back(waiter.reject_);
+      }
+
+      if (auto const dispatch_error = DispatchBatch(std::move(batch))) {
+         for (auto const& reject : rejects) {
+            (*reject)(dispatch_error);
+         }
+      }
+   }
+
+   /**
+    * @brief Dispatch one waiter resolution or rejection.
+    *
+    * @param waiter Waiter to complete.
+    * @param error Error to report, or an empty exception pointer for success.
+    *
+    * @throws std::bad_alloc if the completion work cannot be allocated.
+    */
+   void Complete(Waiter waiter, std::exception_ptr error = {}) noexcept(false) {
+      auto const         reject = waiter.reject_;
+      std::exception_ptr failure{};
+      {
+         std::scoped_lock lock{dispatch_mutex_};
+         TryDispatchLocked([waiter = std::move(waiter), error]() {
+            if (error) {
+               (*waiter.reject_)(error);
+            } else {
+               (*waiter.resolve_)();
+            }
+         });
+         failure = dispatch_error_;
+      }
+
+      if (failure) {
+         (*reject)(failure);
+      }
+   }
+
+private:
+   /**
+    * @brief Hand a whole batch to the dispatcher as one task.
+    *
+    * @param batch Waiters to complete, each with the error to report.
+    *
+    * @return The dispatch failure, or an empty pointer when the batch was accepted.
+    *
+    * @throws std::bad_alloc if the dispatched task cannot be allocated.
+    */
+   std::exception_ptr DispatchBatch(
+     std::vector<std::pair<Waiter, std::exception_ptr>> batch
+   ) noexcept(false) {
+      std::scoped_lock lock{dispatch_mutex_};
+      TryDispatchLocked([batch = std::move(batch)]() {
+         for (auto const& [waiter, error] : batch) {
+            if (error) {
+               (*waiter.reject_)(error);
+            } else {
+               (*waiter.resolve_)();
+            }
+         }
+      });
+
+      return dispatch_error_;
+   }
+
+   /**
+    * @brief Run @p task on the dispatcher unless an earlier dispatch has already failed.
+    *
+    * @param task Completion work to dispatch.
+    *
+    * @throws std::bad_alloc if the dispatcher's queue cannot be allocated.
+    *
+    * @note Caller holds `dispatch_mutex_`. A `QueueStopped` failure is latched rather than thrown:
+    *       the waiters it concerned are rejected by the caller with `dispatch_error_`.
+    */
+   template <class TASK>
+   void TryDispatchLocked(TASK&& task) noexcept(false) {
+      if (dispatch_error_) {
+         return;
+      }
+
+      try {
+         dispatcher_(std::forward<TASK>(task));
+      } catch (QueueStopped const& exception) {
+         ReportDiagnostic(
+           LogLevel::ERR, std::string{"Socket readiness completion failed: "} + exception.what()
+         );
+         dispatch_error_ = std::make_exception_ptr(exception);
+      }
+   }
+
+   SocketReadiness::CompletionDispatcher dispatcher_{};
+   std::mutex                            dispatch_mutex_{};
+   std::exception_ptr                    dispatch_error_{};
+};
+
 }  // namespace
 
 class SocketReadiness::Impl : public std::enable_shared_from_this<SocketReadiness::Impl> {
@@ -577,7 +710,7 @@ public:
    ) noexcept(false)
       : io_(backend ? std::move(backend) : MakeDefaultIoBackend())
       , metrics_(std::move(metrics))
-      , dispatcher_(std::move(dispatcher)) {
+      , completions_(std::move(dispatcher)) {
       // The registry measures deadlines, so it must read the same clock as the poller.
       registry_.SetClock(clock ? std::move(clock) : MakeSystemClock());
    }
@@ -641,7 +774,7 @@ public:
       registry_.WaitForRevision(revision);
 
       for (auto& waiter : cancelled) {
-         Complete(std::move(waiter), Cancelled());
+         completions_.Complete(std::move(waiter), Cancelled());
       }
    }
 
@@ -697,114 +830,6 @@ private:
    }
 
    /**
-    * @brief Complete a whole batch of waiters with one dispatch.
-    *
-    * This is the hot path when several sockets become ready in the same poll cycle. Dispatching
-    * each waiter separately would wake a pool worker per completion; one task per cycle turns N
-    * cross-thread wake-ups into one, which is exactly what the 64-socket benchmark measures.
-    *
-    * @param batch Waiters to complete, each with the error to report (empty for success).
-    *
-    * @throws std::bad_alloc if the completion work cannot be allocated.
-    * @throws std::exception Whatever the dispatcher throws other than `QueueStopped`, which is
-    *         reported through each promise instead.
-    */
-   void CompleteBatch(std::vector<std::pair<Waiter, std::exception_ptr>> batch) noexcept(false) {
-      if (batch.empty()) {
-         return;
-      }
-
-      // Keep the rejects reachable: the batch itself is moved into the dispatched task.
-      std::vector<std::shared_ptr<promise::Reject>> rejects{};
-      rejects.reserve(batch.size());
-      for (auto const& [waiter, error] : batch) {
-         rejects.push_back(waiter.reject_);
-      }
-
-      if (auto const dispatch_error = DispatchBatch(std::move(batch))) {
-         for (auto const& reject : rejects) {
-            (*reject)(dispatch_error);
-         }
-      }
-   }
-
-   /**
-    * @brief Hand a whole batch to the dispatcher as one task.
-    *
-    * @param batch Waiters to complete, each with the error to report.
-    *
-    * @return The dispatch failure, or an empty pointer when the batch was accepted.
-    *
-    * @throws std::bad_alloc if the dispatched task cannot be allocated.
-    */
-   std::exception_ptr DispatchBatch(
-     std::vector<std::pair<Waiter, std::exception_ptr>> batch
-   ) noexcept(false) {
-      std::scoped_lock lock{dispatch_mutex_};
-      if (!dispatch_error_) {
-         try {
-            dispatcher_([batch = std::move(batch)]() {
-               for (auto const& [waiter, error] : batch) {
-                  if (error) {
-                     (*waiter.reject_)(error);
-                  } else {
-                     (*waiter.resolve_)();
-                  }
-               }
-            });
-         } catch (QueueStopped const& exception) {
-            ReportDiagnostic(
-              LogLevel::ERR, std::string{"Socket readiness completion failed: "} + exception.what()
-            );
-            dispatch_error_ = std::make_exception_ptr(exception);
-         }
-      }
-
-      return dispatch_error_;
-   }
-
-   /**
-    * @brief Dispatch one waiter resolution or rejection.
-    *
-    * @param waiter Waiter to complete.
-    * @param error Error to report, or an empty exception pointer for success.
-    *
-    * @throws std::bad_alloc if the completion work cannot be allocated.
-    * @throws std::exception Whatever the completion dispatcher throws other than `QueueStopped`,
-    *         which is reported through the promise instead.
-    */
-   void Complete(Waiter waiter, std::exception_ptr error = {}) noexcept(false) {
-      auto               reject = waiter.reject_;
-      std::exception_ptr dispatch_error{};
-      {
-         std::scoped_lock lock{dispatch_mutex_};
-         if (!dispatch_error_) {
-            try {
-               dispatcher_([waiter = std::move(waiter), error]() {
-                  if (error) {
-                     (*waiter.reject_)(error);
-                  } else {
-                     (*waiter.resolve_)();
-                  }
-               });
-            } catch (QueueStopped const& exception) {
-               ReportDiagnostic(
-                 LogLevel::ERR,
-                 std::string{"Socket readiness completion failed: "} + exception.what()
-               );
-               dispatch_error_ = std::make_exception_ptr(exception);
-            }
-         }
-
-         dispatch_error = dispatch_error_;
-      }
-
-      if (dispatch_error) {
-         (*reject)(dispatch_error);
-      }
-   }
-
-   /**
     * @brief Poll once and report a fatal error, if any.
     *
     * @param cycle Descriptors to poll.
@@ -838,7 +863,7 @@ private:
          metrics_->Add(Metric::WAITS_EXPIRED, expired.size());
       }
 
-      CompleteBatch(std::move(expired));
+      completions_.CompleteBatch(std::move(expired));
    }
 
    /**
@@ -854,7 +879,7 @@ private:
          metrics_->Add(Metric::WAITS_COMPLETED, ready.size());
       }
 
-      CompleteBatch(std::move(ready));
+      completions_.CompleteBatch(std::move(ready));
    }
 
    /**
@@ -867,7 +892,7 @@ private:
    void Shutdown(std::exception_ptr const& failure) noexcept(false) {
       auto pending = registry_.TakePending();
       for (auto& [id, waiter] : pending) {
-         Complete(std::move(waiter), failure ? failure : Cancelled());
+         completions_.Complete(std::move(waiter), failure ? failure : Cancelled());
       }
 
       // Reported by Stop() once this thread has been joined, see Stop().
@@ -930,12 +955,10 @@ private:
 
    std::shared_ptr<IIoBackend> io_{};
    std::shared_ptr<Metrics>    metrics_{};
-   CompletionDispatcher        dispatcher_{};
+   Completions                 completions_;
    WaitRegistry                registry_{};
    std::mutex                  stop_mutex_{};
-   std::mutex                  dispatch_mutex_{};
    std::mutex                  failure_mutex_{};
-   std::exception_ptr          dispatch_error_{};
    std::exception_ptr          failure_{};
    std::thread                 thread_{};
 };

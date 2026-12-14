@@ -113,6 +113,30 @@ private:
      HttpResponse&            refusal
    );
 
+   /**
+    * @brief Write the interim `100 Continue` or the `417` refusal an `Expect` request calls for.
+    *
+    * @param socket Connection to answer on.
+    * @param parser Parser holding the completed header block.
+    * @param on_continue Application decision; empty means "always continue".
+    *
+    * @return A handle resolved once the interim response is written.
+    *
+    * @throws TransportError when the upload was refused, after the `417` was written.
+    */
+   static WPromise<void> AnswerExpectation(
+     std::shared_ptr<AsyncSocket> socket,
+     HttpRequestParser const&     parser,
+     ContinueHandler const&       on_continue
+   ) noexcept(false);
+
+   /** @brief Coroutine body of `AnswerExpectation`, split for the usual `WPromise` reason. */
+   static Promise<void> AnswerExpectationBody(
+     std::shared_ptr<AsyncSocket> socket,
+     HttpRequestParser const&     parser,
+     ContinueHandler const&       on_continue
+   ) noexcept(false);
+
    /** @brief Keep the socket and incremental parser alive across read suspensions. */
    static Promise<HttpRequest> ReadImpl(
      std::shared_ptr<AsyncSocket> socket,

@@ -29,17 +29,99 @@ SOFTWARE.
 #include <charconv>
 #include <ctime>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 
 namespace transport {
 namespace {
 
+/** @brief `123 ` status code and reason phrase separator prefix. */
+constexpr std::string_view STATUS_PREFIX{"HTTP/1.1 "};
+/** @brief Separator between the reason phrase and the first header line. */
+constexpr std::string_view LINE_END{"\r\n"};
+/** @brief Prefix of the generated `Date` header line. */
+constexpr std::string_view DATE_PREFIX{"Date: "};
+/** @brief Prefix of the generated `Content-Length` header line. */
+constexpr std::string_view LENGTH_PREFIX{"Content-Length: "};
+
 /** @brief Format the status code into a caller-provided buffer, avoiding an allocation. */
 std::string_view
 FormatCode(std::uint16_t code, std::array<char, 3>& buffer) noexcept {
    auto const result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), code);
    return std::string_view{buffer.data(), static_cast<std::size_t>(result.ptr - buffer.data())};
+}
+
+/**
+ * @brief Validate the caller's headers and total the bytes their lines occupy.
+ *
+ * @param headers Headers as set by the caller.
+ *
+ * @return Bytes of every `name: value\r\n` line.
+ *
+ * @throws std::invalid_argument when a name is empty or a name or value contains a line break or
+ *         a colon in a name - the shapes that split one response into two.
+ */
+std::size_t
+HeaderLinesSize(std::vector<std::pair<std::string, std::string>> const& headers) {
+   auto size = std::size_t{0};
+   for (auto const& [name, value] : headers) {
+      if (
+        name.empty() || name.find_first_of(":\r\n") != std::string::npos
+        || value.find_first_of("\r\n") != std::string::npos
+      ) {
+         throw std::invalid_argument("Invalid HTTP response header");
+      }
+
+      size += name.size() + 2 + value.size() + LINE_END.size();
+   }
+
+   return size;
+}
+
+/** @brief Whether the caller already supplied a `Date` header. */
+bool
+HasDateHeader(std::vector<std::pair<std::string, std::string>> const& headers) noexcept {
+   return std::ranges::any_of(headers, [](auto const& header) {
+      return EqualsAsciiNoCase(header.first, "date");
+   });
+}
+
+/**
+ * @brief `Content-Length: N` for @p length, formatted into @p buffer without allocating.
+ *
+ * @param length Body size in bytes.
+ * @param buffer Stack storage sized for the prefix plus the largest `size_t` decimal.
+ *
+ * @return View over the formatted line, without its line terminator.
+ */
+std::string_view
+FormatContentLength(std::size_t length, std::span<char> buffer) noexcept {
+   std::ranges::copy(LENGTH_PREFIX, buffer.begin());
+   auto const digits =
+     std::to_chars(buffer.data() + LENGTH_PREFIX.size(), buffer.data() + buffer.size(), length);
+
+   return std::string_view{buffer.data(), static_cast<std::size_t>(digits.ptr - buffer.data())};
+}
+
+/**
+ * @brief Bytes an optional header line adds: zero when its value is empty, the whole line
+ * otherwise.
+ *
+ * @param prefix Fixed line prefix such as `Date: `.
+ * @param value Header value; empty when the line is omitted.
+ *
+ * @return Line length in bytes, including `\r\n`.
+ */
+std::size_t
+OptionalLineSize(std::string_view prefix, std::string_view value) noexcept {
+   return value.empty() ? 0 : prefix.size() + value.size() + LINE_END.size();
+}
+
+/** @brief Append one `name: value` header line. */
+void
+AppendLine(std::string& out, std::string_view name, std::string_view value) {
+   out.append(name).append(": ").append(value).append(LINE_END);
 }
 
 }  // namespace
@@ -99,15 +181,18 @@ HttpResponse::Serialize() const noexcept(false) {
 
    // RFC 9110 6.6.1: a server generates a `Date` on every response except 1xx. Skipped when the
    // caller already set one, so an application that wants to be explicit is not overridden.
-   auto const has_date = std::ranges::any_of(headers_, [](auto const& header) {
-      return EqualsAsciiNoCase(header.first, "date");
-   });
-   auto const date     = StatusClass(status_) == 1 || has_date ? std::string_view{} : HttpDate();
+   // `HttpDate()` returns a cached view, so this costs no allocation.
+   auto const date =
+     StatusClass(status_) == 1 || HasDateHeader(headers_) ? std::string_view{} : HttpDate();
 
-   // `TimeFormatted` returns a view, so this costs no allocation unless the caller set a date
-   // itself - see `HttpDate`.
-   constexpr std::string_view DATE_PREFIX{"Date: "};
-   constexpr std::string_view LINE_END{"\r\n"};
+   // `Content-Length` is formatted into a stack buffer rather than through `std::to_string`: that
+   // returns a `std::string`, which allocates once per response for at most twenty characters. The
+   // buffer is sized for the prefix plus the largest `size_t` decimal, so the write cannot
+   // overflow.
+   std::array<char, LENGTH_PREFIX.size() + 20> length_buffer{};
+   auto const length_view = include_content_length_
+                              ? FormatContentLength(body_.size(), length_buffer)
+                              : std::string_view{};
 
    // Validate and size in one pass, then build the whole response in a single allocation: without
    // the reservation, appending a large body makes the string grow by doubling, which copies
@@ -116,69 +201,25 @@ HttpResponse::Serialize() const noexcept(false) {
    // The `Date` line is counted here rather than assembled into a temporary string first. Building
    // one cost two allocations plus a copy per response - about a third of the time a 4 KiB response
    // took to serialize - which is a lot to pay for ten bytes of header on the hot path.
-   std::size_t size =
-     std::string_view{"HTTP/1.1 "}.size() + 3 + 1 + phrase.size() + LINE_END.size();
-   for (auto const& [name, value] : headers_) {
-      if (
-        name.empty() || (name.find_first_of(":\r\n") != std::string::npos)
-        || (value.find_first_of("\r\n") != std::string::npos)
-      ) {
-         throw std::invalid_argument("Invalid HTTP response header");
-      }
-
-      size += name.size() + 2 + value.size() + LINE_END.size();
-   }
-
-   if (!date.empty()) {
-      size += DATE_PREFIX.size() + date.size() + LINE_END.size();
-   }
-
-   // `Content-Length` is formatted into a stack buffer rather than through `std::to_string`: that
-   // returns a `std::string`, which allocates once per response for at most twenty characters. The
-   // buffer is sized for the prefix plus the largest `size_t` decimal, so the write cannot
-   // overflow.
-   constexpr std::string_view                  LENGTH_PREFIX{"Content-Length: "};
-   std::array<char, LENGTH_PREFIX.size() + 20> length_buffer{};
-   auto const length_view = [this, &length_buffer, LENGTH_PREFIX]() -> std::string_view {
-      if (!include_content_length_) {
-         return {};
-      }
-
-      std::ranges::copy(LENGTH_PREFIX, length_buffer.begin());
-
-      auto const digits = std::to_chars(
-        length_buffer.data() + LENGTH_PREFIX.size(),
-        length_buffer.data() + length_buffer.size(),
-        body_.size()
-      );
-
-      return std::string_view{
-        length_buffer.data(), static_cast<std::size_t>(digits.ptr - length_buffer.data())
-      };
-   }();
-
-   if (!length_view.empty()) {
-      size += length_view.size() + LINE_END.size();
-   }
-
-   size += LINE_END.size() + body_.size();
+   auto const size = STATUS_PREFIX.size() + 3 + 1 + phrase.size() + LINE_END.size()
+                     + HeaderLinesSize(headers_) + OptionalLineSize(DATE_PREFIX, date)
+                     + OptionalLineSize({}, length_view) + LINE_END.size() + body_.size();
 
    std::string result{};
    result.reserve(size);
 
    std::array<char, 3> code_buffer{};
-   result.append("HTTP/1.1 ")
+   result.append(STATUS_PREFIX)
      .append(FormatCode(Code(), code_buffer))
      .append(" ")
      .append(phrase)
      .append(LINE_END);
-
    if (!date.empty()) {
       result.append(DATE_PREFIX).append(date).append(LINE_END);
    }
 
    for (auto const& [name, value] : headers_) {
-      result.append(name).append(": ").append(value).append(LINE_END);
+      AppendLine(result, name, value);
    }
 
    if (!length_view.empty()) {

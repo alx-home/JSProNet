@@ -27,6 +27,7 @@ SOFTWARE.
 #include <jspronet/Error.h>
 #include <jspronet/HttpResponse.h>
 
+#include <algorithm>
 #include <span>
 #include <utility>
 
@@ -85,61 +86,207 @@ enum class ReadPhase : std::uint8_t {
    BODY,
 };
 
+/** @brief Configured budget for one phase; zero or negative means that phase is unbounded. */
+Duration
+PhaseBudget(ReadPhase phase, Timeouts const& timeouts) noexcept {
+   switch (phase) {
+      case ReadPhase::IDLE:
+         return timeouts.idle_;
+      case ReadPhase::HEADER:
+         return timeouts.header_;
+      case ReadPhase::BODY:
+         break;
+   }
+
+   return timeouts.body_;
+}
+
 /**
- * @brief Arm the transport for the next read of @p phase, with the time already spent deducted.
+ * @brief Time left until `start + budget`.
+ *
+ * @param start  When the measured interval began; empty when it does not apply.
+ * @param budget Total length of the interval; zero or negative means unbounded.
+ * @param now    Current time.
+ * @param reason Message for the timeout error.
+ *
+ * @return The remaining time, or zero when the bound does not apply.
+ *
+ * @throws TransportError with `ErrorCode::TIMEOUT` when the interval has already elapsed.
+ */
+Duration
+TimeLeft(
+  std::optional<ReadClock::time_point> start,
+  Duration                             budget,
+  ReadClock::time_point                now,
+  char const*                          reason
+) {
+   if (!start || budget <= Duration::zero()) {
+      return Duration::zero();
+   }
+
+   auto const left = std::chrono::duration_cast<Duration>(*start + budget - now);
+   if (left <= Duration::zero()) {
+      throw TransportError{ErrorCode::TIMEOUT, reason};
+   }
+
+   return left;
+}
+
+/**
+ * @brief Tracks which phase a request read is in and bounds each read by what is left of it.
  *
  * A deadline has to be absolute to stop a trickle: re-arming with the full budget on every read
  * would let a peer that sends one byte per interval never reach it. The transport is therefore
- * given what is left of the phase and of the overall request budget.
- *
- * @param socket     Connection about to read.
- * @param phase      Current phase.
- * @param phase_at   When the current phase started.
- * @param request_at When the first byte of the request arrived; empty while idle.
- * @param timeouts   Configured deadlines.
- *
- * @throws TransportError with `ErrorCode::TIMEOUT` when the overall request deadline has passed.
+ * given the smallest of what remains of the current phase and of the whole request.
  */
-void
-ArmReadDeadline(
-  std::shared_ptr<AsyncSocket> const&  socket,
-  ReadPhase                            phase,
-  std::optional<ReadClock::time_point> phase_at,
-  std::optional<ReadClock::time_point> request_at,
-  Timeouts const&                      timeouts
-) {
-   auto const phase_budget = phase == ReadPhase::IDLE     ? timeouts.idle_
-                             : phase == ReadPhase::HEADER ? timeouts.header_
-                                                          : timeouts.body_;
-   auto const now          = ReadClock::now();
-
-   // Start from the phase budget (zero or negative means that phase is unbounded) and keep the
-   // smallest remaining bound found: each bound is already "what is left", not a total.
-   auto budget = phase_budget;
-   if (phase != ReadPhase::IDLE && budget > Duration::zero() && phase_at) {
-      auto const left = std::chrono::duration_cast<Duration>(*phase_at + budget - now);
-      if (left <= Duration::zero()) {
-         throw TransportError{ErrorCode::TIMEOUT, "Request phase exceeded its deadline"};
-      }
-
-      budget = left;
-   }
-
-   if (phase != ReadPhase::IDLE && timeouts.request_ > Duration::zero() && request_at) {
-      auto const left = std::chrono::duration_cast<Duration>(*request_at + timeouts.request_ - now);
-      if (left <= Duration::zero()) {
-         throw TransportError{ErrorCode::TIMEOUT, "Request exceeded its overall deadline"};
-      }
-
-      if (budget <= Duration::zero() || left < budget) {
-         budget = left;
+class RequestDeadlines {
+public:
+   /**
+    * @param timeouts Configured deadlines; empty leaves the transport's per-stall bound only.
+    * @param buffered Whether bytes of this request were already received before the first read.
+    */
+   RequestDeadlines(std::optional<Timeouts> timeouts, bool buffered) noexcept
+      : timeouts_{timeouts} {
+      if (timeouts_ && buffered) {
+         StartPhase(ReadPhase::HEADER);
       }
    }
 
-   socket->SetReadDeadline(budget > Duration::zero() ? budget : Duration::zero());
-}
+   /**
+    * @brief Arm the transport for the next read; does nothing without configured timeouts.
+    *
+    * @param socket Connection about to read.
+    *
+    * @throws TransportError with `ErrorCode::TIMEOUT` when the bound has already elapsed.
+    */
+   void BeforeRead(AsyncSocket& socket) {
+      if (!timeouts_) {
+         return;
+      }
+
+      // While idle, every read is bounded afresh by the idle budget. A zero idle timeout means
+      // "no idle bound": the header budget then starts with the wait, so a silent peer is still
+      // bounded by it.
+      if (phase_ == ReadPhase::IDLE) {
+         if (timeouts_->idle_ > Duration::zero()) {
+            socket.SetReadDeadline(timeouts_->idle_);
+            return;
+         }
+
+         StartPhase(ReadPhase::HEADER);
+      }
+
+      socket.SetReadDeadline(RemainingBudget(*timeouts_));
+   }
+
+   /** @brief Record that the first byte of the request arrived. */
+   void OnBytes() noexcept {
+      if (phase_ == ReadPhase::IDLE) {
+         StartPhase(ReadPhase::HEADER);
+      }
+   }
+
+   /**
+    * @brief Record that the header block is complete, starting the body budget when one is due.
+    *
+    * @param request_complete Whether the whole request (empty body included) already arrived.
+    */
+   void OnHeaders(bool request_complete) noexcept {
+      if (!request_complete && phase_ != ReadPhase::BODY) {
+         StartPhase(ReadPhase::BODY);
+      }
+   }
+
+   /**
+    * @brief Remove the transport's bound once the request is complete.
+    *
+    * @param socket Connection whose read deadline is cleared.
+    */
+   void Finish(AsyncSocket& socket) const {
+      if (timeouts_) {
+         socket.SetReadDeadline(Duration::zero());
+      }
+   }
+
+private:
+   /** @brief Begin the headers phase, or the body phase when bytes were already buffered. */
+   void StartPhase(ReadPhase phase) noexcept {
+      phase_         = phase;
+      phase_started_ = ReadClock::now();
+      if (phase == ReadPhase::HEADER) {
+         request_started_ = phase_started_;
+      }
+   }
+
+   /**
+    * @brief Smallest remaining bound that applies to the current (headers or body) phase.
+    *
+    * @param timeouts Configured deadlines.
+    *
+    * @return Time the next read may take, zero when no bound applies.
+    *
+    * @throws TransportError with `ErrorCode::TIMEOUT` when a bound has already elapsed.
+    */
+   Duration RemainingBudget(Timeouts const& timeouts) const {
+      auto const now        = ReadClock::now();
+      auto const phase_left = TimeLeft(
+        phase_started_, PhaseBudget(phase_, timeouts), now, "Request phase exceeded its deadline"
+      );
+      auto const overall_left =
+        TimeLeft(request_started_, timeouts.request_, now, "Request exceeded its overall deadline");
+
+      if (overall_left <= Duration::zero()) {
+         return phase_left;
+      }
+      if (phase_left <= Duration::zero()) {
+         return overall_left;
+      }
+      return std::min(phase_left, overall_left);
+   }
+
+   std::optional<Timeouts>              timeouts_{};
+   ReadPhase                            phase_{ReadPhase::IDLE};
+   std::optional<ReadClock::time_point> phase_started_{};
+   std::optional<ReadClock::time_point> request_started_{};
+};
 
 }  // namespace
+
+WPromise<void>
+HttpRequestReader::AnswerExpectation(
+  std::shared_ptr<AsyncSocket> socket,
+  HttpRequestParser const&     parser,
+  ContinueHandler const&       on_continue
+) noexcept(false) {
+   // The parser is referenced, not copied: the caller awaits this before the parser can go out of
+   // scope, and a coroutine cannot return `WPromise` itself - the body is a `Promise` coroutine.
+   auto task = [&socket, &parser, &on_continue]() {
+      return AnswerExpectationBody(socket, parser, on_continue);
+   };
+
+   return WPromise<void>{std::move(task)};
+}
+
+Promise<void>
+HttpRequestReader::AnswerExpectationBody(
+  std::shared_ptr<AsyncSocket> socket,
+  HttpRequestParser const&     parser,
+  ContinueHandler const&       on_continue
+) noexcept(false) {
+   HttpResponse refusal{};
+   switch (DecideExpect(parser, on_continue, refusal)) {
+      case ExpectDecision::SKIP:
+         break;
+
+      case ExpectDecision::REFUSE:
+         co_await socket->Write(refusal.Serialize());
+         throw TransportError{ErrorCode::INVALID_HTTP, "Expect: 100-continue was refused"};
+
+      case ExpectDecision::CONTINUE:
+         co_await socket->Write(std::string{"HTTP/1.1 100 Continue\r\n\r\n"});
+         break;
+   }
+}
 
 Promise<HttpRequest>
 HttpRequestReader::ReadImpl(
@@ -157,16 +304,7 @@ HttpRequestReader::ReadImpl(
    // work instead of stalling the peer for ever.
    auto pending = std::move(prefix);
 
-   // Without configured timeouts the transport's per-stall bound is the only limit, which is what
-   // callers that did not ask for deadlines have always had.
-   auto const bounded = timeouts.has_value();
-   ReadPhase  phase   = pending.empty() ? ReadPhase::IDLE : ReadPhase::HEADER;
-   std::optional<ReadClock::time_point> phase_at{};
-   std::optional<ReadClock::time_point> request_at{};
-   if (bounded && phase == ReadPhase::HEADER) {
-      phase_at   = ReadClock::now();
-      request_at = phase_at;
-   }
+   RequestDeadlines deadlines{timeouts, !pending.empty()};
 
    for (;;) {
       std::string input{};
@@ -174,28 +312,14 @@ HttpRequestReader::ReadImpl(
          input   = std::move(pending);
          pending = {};
       } else {
-         if (bounded) {
-            // A configured idle timeout of zero means "no idle bound"; the header budget then
-            // starts at once, so a silent peer is still bounded by it.
-            if (phase == ReadPhase::IDLE && !phase_at && timeouts->idle_ <= Duration::zero()) {
-               phase      = ReadPhase::HEADER;
-               phase_at   = ReadClock::now();
-               request_at = phase_at;
-            }
-
-            ArmReadDeadline(socket, phase, phase_at, request_at, *timeouts);
-         }
+         deadlines.BeforeRead(*socket);
 
          input = co_await socket->Read();
          if (input.empty()) {
             throw TransportError{ErrorCode::END_OF_STREAM, "EOF before HTTP request was complete"};
          }
 
-         if (phase == ReadPhase::IDLE) {
-            phase      = ReadPhase::HEADER;
-            phase_at   = ReadClock::now();
-            request_at = phase_at;
-         }
+         deadlines.OnBytes();
       }
 
       std::size_t offset = 0;
@@ -209,33 +333,14 @@ HttpRequestReader::ReadImpl(
 
          if (!continued && parser.HeaderBlockComplete()) {
             continued = true;
-
-            HttpResponse refusal{};
-            switch (DecideExpect(parser, on_continue, refusal)) {
-               case ExpectDecision::SKIP:
-                  break;
-
-               case ExpectDecision::REFUSE:
-                  co_await socket->Write(refusal.Serialize());
-                  throw TransportError{ErrorCode::INVALID_HTTP, "Expect: 100-continue was refused"};
-
-               case ExpectDecision::CONTINUE:
-                  co_await socket->Write(std::string{"HTTP/1.1 100 Continue\r\n\r\n"});
-                  break;
-            }
-
-            if (!parser.Complete() && phase != ReadPhase::BODY) {
-               phase    = ReadPhase::BODY;
-               phase_at = ReadClock::now();
-            }
+            co_await AnswerExpectation(socket, parser, on_continue);
+            deadlines.OnHeaders(parser.Complete());
          }
 
          if (parser.Complete()) {
             // The exchange's read phases are over: nothing after this belongs to the request, and
             // a WebSocket handler or the response write must not inherit its deadline.
-            if (bounded) {
-               socket->SetReadDeadline(Duration::zero());
-            }
+            deadlines.Finish(*socket);
 
             auto request       = parser.Request();
             request.remaining_ = input.substr(offset);

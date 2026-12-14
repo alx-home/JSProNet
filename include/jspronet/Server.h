@@ -439,6 +439,40 @@ private:
 
    explicit Server(ServerConfig config) noexcept(false);
 
+   /**
+    * @brief Accept loop body: take connections until the server is asked to stop.
+    *
+    * @param state Server state.
+    *
+    * @return A promise resolved when accepting stops.
+    */
+   static Promise<void> RunLoop(std::shared_ptr<State> state) noexcept(false);
+
+   /**
+    * @brief Serve one accepted connection: build its transport, account for it, start the session.
+    *
+    * @param state Server state.
+    * @param handle Accepted native socket; ownership transfers.
+    * @param over_limit Whether the connection must be answered with 503.
+    * @param peer Peer IPv4 address, for per-peer accounting.
+    *
+    * @return A promise handle resolved once the session has been started or refused.
+    */
+   static WPromise<void> StartSession(
+     std::shared_ptr<State> state,
+     NativeSocket           handle,
+     bool                   over_limit,
+     std::uint32_t          peer
+   ) noexcept(false);
+
+   /** @brief Coroutine body of `StartSession`, split for the usual `WPromise` reason. */
+   static Promise<void> StartSessionBody(
+     std::shared_ptr<State> state,
+     NativeSocket           handle,
+     bool                   over_limit,
+     std::uint32_t          peer
+   ) noexcept(false);
+
    /** @brief Result of one request/response exchange on a keep-alive connection. */
    struct ExchangeOutcome {
       /** @brief Whether the connection should serve another request. */

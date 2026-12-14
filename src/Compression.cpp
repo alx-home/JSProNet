@@ -27,8 +27,11 @@ SOFTWARE.
 #include <jspronet/Types.h>
 
 #include <algorithm>
+#include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -44,6 +47,20 @@ SOFTWARE.
 namespace transport {
 namespace {
 
+/** @brief Trim optional whitespace from both ends. */
+std::string_view
+TrimWhitespace(std::string_view value) noexcept {
+   while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+      value.remove_prefix(1);
+   }
+
+   while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
+      value.remove_suffix(1);
+   }
+
+   return value;
+}
+
 /** @brief Split a header value on commas, trimming optional whitespace. */
 std::vector<std::string_view>
 SplitCodings(std::string_view value) noexcept {
@@ -53,15 +70,8 @@ SplitCodings(std::string_view value) noexcept {
    while (start <= value.size()) {
       auto const comma = value.find(',', start);
       auto const end   = comma == std::string_view::npos ? value.size() : comma;
-      auto       part  = value.substr(start, end - start);
-
-      // Trim: `gzip ; q=0.5` is legal and the space would otherwise break the comparison.
-      while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) {
-         part.remove_prefix(1);
-      }
-      while (!part.empty() && (part.back() == ' ' || part.back() == '\t')) {
-         part.remove_suffix(1);
-      }
+      // `gzip ; q=0.5` is legal, and the whitespace would otherwise break the comparison.
+      auto const part = TrimWhitespace(value.substr(start, end - start));
 
       if (!part.empty()) {
          parts.push_back(part);
@@ -87,6 +97,74 @@ SplitParameters(std::string_view item) noexcept {
    return {item.substr(0, semicolon), item.substr(semicolon + 1)};
 }
 
+/** @brief Whether every character of `text` is an ASCII digit; true for an empty string. */
+bool
+AllDigits(std::string_view text) noexcept {
+   return std::ranges::all_of(text, [](char character) {
+      return character >= '0' && character <= '9';
+   });
+}
+
+/**
+ * @brief Parse an unsigned decimal field that is known to contain only digits.
+ *
+ * @param text Digits to parse; may be empty, which yields zero.
+ * @param out  Receives the value.
+ *
+ * @return True when the digits fit in `out`.
+ */
+bool
+ParseDigits(std::string_view text, std::uint32_t& out) noexcept {
+   if (text.empty()) {
+      out = 0;
+      return true;
+   }
+
+   auto const [end, error] = std::from_chars(text.data(), text.data() + text.size(), out);
+   return error == std::errc{} && end == text.data() + text.size();
+}
+
+/**
+ * @brief Parse a quality decimal into thousandths.
+ *
+ * Integer thousandths rather than floating point: `0.8` becomes 800, `1` becomes 1000, `1.0`
+ * becomes 1000, and no rounding question arises on a header that only needs three decimals.
+ *
+ * @param value Decimal digits such as `0.8` or `1.0`.
+ *
+ * @return Quality in thousandths (1000 = 1.0, 0 = refuse), or 1000 for malformed input.
+ */
+int
+ParseThousandths(std::string_view value) noexcept {
+   auto const dot        = value.find('.');
+   auto const whole_text = value.substr(0, dot);
+   auto const frac_text =
+     dot == std::string_view::npos ? std::string_view{} : value.substr(dot + 1);
+
+   // A second dot, a sign or a letter makes the parameter malformed; the coding is then treated
+   // as fully preferred rather than refused.
+   if (!AllDigits(whole_text) || !AllDigits(frac_text)) {
+      return 1000;
+   }
+
+   // Only three decimals are meaningful; further digits are truncated rather than rounded, which
+   // is what keeps `q=0.999` from becoming a refusal of everything else.
+   constexpr std::array<std::uint32_t, 4> SCALES{1000, 100, 10, 1};
+   auto const                             kept = std::min(frac_text.size(), std::size_t{3});
+
+   std::uint32_t whole = 0;
+   std::uint32_t frac  = 0;
+   if (!ParseDigits(whole_text, whole) || !ParseDigits(frac_text.substr(0, kept), frac)) {
+      return 1000;
+   }
+
+   if (whole > 1) {
+      return 1000;  // above 1 needs the fixed-point form `1.000`, so treat it as full preference
+   }
+
+   return static_cast<int>(std::min<std::uint32_t>(whole * 1000 + frac * SCALES[kept], 1000));
+}
+
 /**
  * @brief Parse a quality value.
  *
@@ -107,55 +185,7 @@ ParseQuality(std::string_view parameters) noexcept {
       value = value.substr(0, end);
    }
 
-   // Parsed as integer thousandths: `0.8` becomes 800, `1` becomes 1000, `1.0` becomes 1000.
-   // Floating point would add a rounding question to a header that only ever needs three decimals.
-   int  whole    = 0;
-   int  frac     = 0;
-   int  scale    = 1000;
-   bool seen_dot = false;
-
-   for (char const character : value) {
-      if (character == '.') {
-         if (seen_dot) {
-            return 1000;  // malformed: ignore the parameter rather than refusing the coding
-         }
-         seen_dot = true;
-         continue;
-      }
-
-      if (character < '0' || character > '9') {
-         return 1000;
-      }
-
-      if (!seen_dot) {
-         whole = whole * 10 + (character - '0');
-      } else if (scale > 1) {
-         // Only three decimals are meaningful; further digits are truncated rather than rounded,
-         // which is what keeps `q=0.999` from becoming a refusal of everything else.
-         scale /= 10;
-         frac += (character - '0') * scale;
-      }
-   }
-
-   if (whole > 1) {
-      return 1000;  // above 1 needs the fixed-point form `1.000`, so treat it as full preference
-   }
-
-   return std::clamp(whole * 1000 + frac, 0, 1000);
-}
-
-/** @brief Trim optional whitespace from both ends. */
-std::string_view
-TrimWhitespace(std::string_view value) noexcept {
-   while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
-      value.remove_prefix(1);
-   }
-
-   while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
-      value.remove_suffix(1);
-   }
-
-   return value;
+   return ParseThousandths(value);
 }
 
 /** @brief Whether a build has any coding at all. */
@@ -198,63 +228,99 @@ CompressionSupport::Brotli() noexcept {
 #endif
 }
 
+/** @brief Quality each coding was given in `Accept-Encoding`; `-1` means not mentioned. */
+struct CodingQualities {
+   /** @brief Quality of `gzip` or `x-gzip`, `-1` when absent. */
+   int gzip_q_{-1};
+   /** @brief Quality of `br`, `-1` when absent. */
+   int brotli_q_{-1};
+   /** @brief Quality of `*`, `-1` when absent. */
+   int star_q_{-1};
+};
+
+/** @brief Record one coding's quality; unknown codings are ignored. */
+void
+RecordCoding(CodingQualities& qualities, std::string_view coding, int quality) noexcept {
+   if (EqualsAsciiNoCase(coding, "gzip") || EqualsAsciiNoCase(coding, "x-gzip")) {
+      qualities.gzip_q_ = quality;
+   } else if (EqualsAsciiNoCase(coding, "br")) {
+      qualities.brotli_q_ = quality;
+   } else if (coding == "*") {
+      qualities.star_q_ = quality;
+   }
+}
+
+/** @brief Parse the qualities of every coding listed in an `Accept-Encoding` value. */
+CodingQualities
+ParseCodingQualities(std::string_view accept_encoding) noexcept {
+   // `-1` means "not mentioned", which is different from an explicit `q=0`. Conflating the two
+   // would let the `*` wildcard override a refusal: RFC 9110 12.5.3 says `*` supplies the quality
+   // only for codings the client did not list, so `br;q=0, *;q=1` must not hand back brotli.
+   CodingQualities qualities{};
+
+   for (auto const item : SplitCodings(accept_encoding)) {
+      auto const [token, parameters] = SplitParameters(item);
+      // The token can carry trailing whitespace before the `;` - `gzip ; q=0.5` is legal - so it is
+      // trimmed before comparison.
+      RecordCoding(qualities, TrimWhitespace(token), ParseQuality(parameters));
+   }
+
+   return qualities;
+}
+
+/** @brief Apply the `*` wildcard to codings the client did not mention. */
+void
+ApplyWildcard(CodingQualities& qualities) noexcept {
+   if (qualities.star_q_ < 0) {
+      return;
+   }
+
+   if (qualities.gzip_q_ < 0) {
+      qualities.gzip_q_ = qualities.star_q_;
+   }
+
+   if (qualities.brotli_q_ < 0) {
+      qualities.brotli_q_ = qualities.star_q_;
+   }
+}
+
+/** @brief Clear the quality of any coding this build cannot produce. */
+void
+DisableUnsupportedCodings(CodingQualities& qualities) noexcept {
+   if (!CompressionSupport::Brotli()) {
+      qualities.brotli_q_ = 0;
+   }
+
+   if (!CompressionSupport::Gzip()) {
+      qualities.gzip_q_ = 0;
+   }
+}
+
+/** @brief Pick the preferred coding from the effective qualities. */
+Encoding
+PreferredCoding(CodingQualities const& qualities) noexcept {
+   // Brotli wins a tie: it is strictly smaller on text at the qualities used here.
+   if (qualities.brotli_q_ > 0 && qualities.brotli_q_ >= qualities.gzip_q_) {
+      return Encoding::BROTLI;
+   }
+
+   if (qualities.gzip_q_ > 0) {
+      return Encoding::GZIP;
+   }
+
+   return Encoding::NONE;
+}
+
 Encoding
 NegotiateEncoding(std::string_view accept_encoding) noexcept {
    if (accept_encoding.empty() || !AnySupported()) {
       return Encoding::NONE;
    }
 
-   // Quality per coding; `-1` means "not mentioned", which is different from an explicit `q=0`.
-   // Conflating the two would let the `*` wildcard override a refusal: RFC 9110 12.5.3 says `*`
-   // supplies the quality only for codings the client did not list, so `br;q=0, *;q=1` must not
-   // hand back brotli.
-   int gzip_q   = -1;
-   int brotli_q = -1;
-   int star_q   = -1;
-
-   for (auto const item : SplitCodings(accept_encoding)) {
-      auto const [token, parameters] = SplitParameters(item);
-      // The token can carry trailing whitespace before the `;` - `gzip ; q=0.5` is legal - so it is
-      // trimmed before comparison.
-      auto const coding  = TrimWhitespace(token);
-      auto const quality = ParseQuality(parameters);
-
-      if (EqualsAsciiNoCase(coding, "gzip") || EqualsAsciiNoCase(coding, "x-gzip")) {
-         gzip_q = quality;
-      } else if (EqualsAsciiNoCase(coding, "br")) {
-         brotli_q = quality;
-      } else if (coding == "*") {
-         star_q = quality;
-      }
-   }
-
-   // An unlisted coding takes the `*` quality, or stays unacceptable when there is no wildcard.
-   if (star_q >= 0) {
-      if (gzip_q < 0) {
-         gzip_q = star_q;
-      }
-      if (brotli_q < 0) {
-         brotli_q = star_q;
-      }
-   }
-
-   if (!CompressionSupport::Brotli()) {
-      brotli_q = 0;
-   }
-   if (!CompressionSupport::Gzip()) {
-      gzip_q = 0;
-   }
-
-   // Brotli wins a tie: it is strictly smaller on text at the qualities used here.
-   if (brotli_q > 0 && brotli_q >= gzip_q) {
-      return Encoding::BROTLI;
-   }
-
-   if (gzip_q > 0) {
-      return Encoding::GZIP;
-   }
-
-   return Encoding::NONE;
+   auto qualities = ParseCodingQualities(accept_encoding);
+   ApplyWildcard(qualities);
+   DisableUnsupportedCodings(qualities);
+   return PreferredCoding(qualities);
 }
 
 bool
@@ -387,16 +453,11 @@ Compress(Encoding encoding, std::string_view data, CompressionPolicy policy) noe
    return {};
 }
 
-Encoding
-ApplyCompression(
-  HttpResponse&     response,
-  std::string_view  accept_encoding,
-  CompressionPolicy policy
-) noexcept(false) {
-   if (!AnySupported() || response.body_.empty()) {
-      return Encoding::NONE;
-   }
+namespace {
 
+/** @brief Whether the application already chose a non-identity content coding. */
+bool
+HasContentEncoding(HttpResponse const& response) noexcept {
    // An `Encoding` the application already chose is authoritative: adding a second coding would
    // mean the client has to decode twice, and `Content-Encoding` would need both names.
    for (auto const& [name, value] : response.headers_) {
@@ -404,68 +465,121 @@ ApplyCompression(
         EqualsAsciiNoCase(name, "Content-Encoding") && !value.empty()
         && !EqualsAsciiNoCase(value, "identity")
       ) {
-         return Encoding::NONE;
+         return true;
       }
+   }
+
+   return false;
+}
+
+/** @brief The response's declared media type, empty when absent. */
+std::string_view
+ContentTypeOf(HttpResponse const& response) noexcept {
+   for (auto const& [name, value] : response.headers_) {
+      if (EqualsAsciiNoCase(name, "Content-Type")) {
+         return value;
+      }
+   }
+
+   return {};
+}
+
+/** @brief Whether a response may be compressed at all, before any coding is considered. */
+bool
+EligibleForCompression(HttpResponse const& response) noexcept {
+   if (response.body_.empty() || HasContentEncoding(response)) {
+      return false;
    }
 
    // A bodyless status has nothing to encode; 204 and 304 must not gain an entity header.
    if (IsBodyless(response.status_) || response.status_ == Status::NOT_MODIFIED) {
-      return Encoding::NONE;
+      return false;
    }
 
-   auto const content_type = [&]() -> std::string_view {
-      for (auto const& [name, value] : response.headers_) {
-         if (EqualsAsciiNoCase(name, "Content-Type")) {
-            return value;
-         }
-      }
-      return {};
-   }();
+   return IsCompressible(ContentTypeOf(response));
+}
 
-   if (!IsCompressible(content_type)) {
-      return Encoding::NONE;
+/** @brief Add `Accept-Encoding` to one `Vary` field value unless it is already there. */
+void
+AppendAcceptEncoding(std::string& value) {
+   if (value.find("Accept-Encoding") != std::string::npos) {
+      return;
    }
 
-   // `Vary` regardless of the outcome: the representation depends on `Accept-Encoding`, so a shared
-   // cache must key on it. Omitting this is the classic bug where a cache hands a gzipped body to a
-   // client that asked for identity.
+   if (!value.empty()) {
+      value.append(", ");
+   }
+   value.append("Accept-Encoding");
+}
+
+/**
+ * @brief Ensure the response carries `Vary: Accept-Encoding`.
+ *
+ * `Vary` is set regardless of the compression outcome: the representation depends on
+ * `Accept-Encoding`, so a shared cache must key on it. Omitting this is the classic bug where a
+ * cache hands a gzipped body to a client that asked for identity.
+ */
+void
+EnsureVaryAcceptEncoding(HttpResponse& response) {
    bool has_vary = false;
    for (auto& [name, value] : response.headers_) {
-      if (EqualsAsciiNoCase(name, "Vary")) {
-         has_vary = true;
-         if (value.find("Accept-Encoding") == std::string::npos) {
-            if (!value.empty()) {
-               value.append(", ");
-            }
-            value.append("Accept-Encoding");
-         }
+      if (!EqualsAsciiNoCase(name, "Vary")) {
+         continue;
       }
+
+      has_vary = true;
+      AppendAcceptEncoding(value);
    }
+
    if (!has_vary) {
       response.headers_.emplace_back("Vary", "Accept-Encoding");
    }
+}
 
-   if (response.body_.size() < policy.threshold_bytes_) {
-      return Encoding::NONE;
-   }
-
-   auto const encoding = NegotiateEncoding(accept_encoding);
-   if (encoding == Encoding::NONE) {
-      return Encoding::NONE;
-   }
-
+/**
+ * @brief Compress the response body in place, unless the result would not be smaller.
+ *
+ * @return True when the response was encoded.
+ */
+bool
+EncodeBody(HttpResponse& response, Encoding encoding, CompressionPolicy const& policy) {
    auto encoded = Compress(encoding, response.body_, policy);
 
    // Compression that did not help is not applied: a body that grew would make the response larger
    // and the client slower, which is the opposite of the point.
    if (encoded.empty() || encoded.size() >= response.body_.size()) {
-      return Encoding::NONE;
+      return false;
    }
 
    response.body_ = std::move(encoded);
    response.SetHeader("Content-Encoding", std::string{EncodingName(encoding)});
    // The serializer recomputes `Content-Length` from the body, so only the encoded size matters.
    response.include_content_length_ = true;
+   return true;
+}
+
+}  // namespace
+
+Encoding
+ApplyCompression(
+  HttpResponse&     response,
+  std::string_view  accept_encoding,
+  CompressionPolicy policy
+) noexcept(false) {
+   if (!AnySupported() || !EligibleForCompression(response)) {
+      return Encoding::NONE;
+   }
+
+   EnsureVaryAcceptEncoding(response);
+
+   if (response.body_.size() < policy.threshold_bytes_) {
+      return Encoding::NONE;
+   }
+
+   auto const encoding = NegotiateEncoding(accept_encoding);
+   if (encoding == Encoding::NONE || !EncodeBody(response, encoding, policy)) {
+      return Encoding::NONE;
+   }
 
    return encoding;
 }

@@ -183,10 +183,26 @@ KeyOf(std::string_view target, std::string_view mount, std::string_view index) {
    return std::string{target.starts_with("/") ? target.substr(1) : target};
 }
 
-}  // namespace
+/** @brief `mount` without its trailing slashes, keeping a lone `/` intact. */
+std::string_view
+TrimTrailingSlashes(std::string_view mount) noexcept {
+   while (mount.size() > 1 && mount.back() == '/') {
+      mount.remove_suffix(1);
+   }
 
-std::function<HttpResponse(HttpRequest const&)>
-StaticFiles(ResourceLookup resources, StaticFilesConfig config) {
+   return mount;
+}
+
+/**
+ * @brief Normalise `index_` and `mount_` so lookups always see a bare index name and a leading
+ *        slash on the mount point.
+ *
+ * @param config Configuration as the caller supplied it.
+ *
+ * @return The normalised configuration.
+ */
+StaticFilesConfig
+Normalise(StaticFilesConfig config) {
    if (!config.index_.empty() && config.index_.front() == '/') {
       config.index_.erase(0, 1);
    }
@@ -197,35 +213,57 @@ StaticFiles(ResourceLookup resources, StaticFilesConfig config) {
 
    // The mount point is matched with or without its trailing slash, so both `/app` and `/app/`
    // resolve to the index.
-   std::string mount = config.mount_;
-   while (mount.size() > 1 && mount.back() == '/') {
-      mount.pop_back();
+   config.mount_ = std::string{TrimTrailingSlashes(config.mount_)};
+   return config;
+}
+
+/**
+ * @brief Answer one request from the resource set.
+ *
+ * @param resources Lookup over the embedded files.
+ * @param config Normalised configuration.
+ * @param request Request to serve.
+ *
+ * @return 200 with the file, 404, or the SPA fallback.
+ */
+HttpResponse
+ServeRequest(
+  ResourceLookup const&    resources,
+  StaticFilesConfig const& config,
+  HttpRequest const&       request
+) {
+   auto const key = KeyOf(PathOf(request.target_), config.mount_, config.index_);
+   if (!key) {
+      return HttpResponse::Text(Status::NOT_FOUND, "Not Found");
    }
 
-   return [resources = std::move(resources),
-           config    = std::move(config),
-           mount     = std::move(mount)](HttpRequest const& request) -> HttpResponse {
-      auto const key = KeyOf(PathOf(request.target_), mount, config.index_);
-      if (!key) {
-         return HttpResponse::Text(Status::NOT_FOUND, "Not Found");
-      }
+   if (auto const found = resources(*key); !found.empty()) {
+      return Serve(*key, found, config);
+   }
 
-      if (auto const found = resources(*key); !found.empty()) {
-         return Serve(*key, found, config);
-      }
-
-      // A missing file must stay a 404 even with a SPA fallback: answering HTML where the browser
-      // asked for JavaScript produces a syntax error in an unrelated file, which is a memorable
-      // way to lose an afternoon.
-      if (config.fallback_ == SpaFallback::NONE || HasExtension(*key)) {
-         return HttpResponse::Text(Status::NOT_FOUND, "Not Found");
-      }
-
-      if (auto const index = resources(config.index_); !index.empty()) {
-         return Serve(config.index_, index, config);
-      }
-
+   // A missing file must stay a 404 even with a SPA fallback: answering HTML where the browser
+   // asked for JavaScript produces a syntax error in an unrelated file, which is a memorable way
+   // to lose an afternoon.
+   if (config.fallback_ == SpaFallback::NONE || HasExtension(*key)) {
       return HttpResponse::Text(Status::NOT_FOUND, "Not Found");
+   }
+
+   if (auto const index = resources(config.index_); !index.empty()) {
+      return Serve(config.index_, index, config);
+   }
+
+   return HttpResponse::Text(Status::NOT_FOUND, "Not Found");
+}
+
+}  // namespace
+
+std::function<HttpResponse(HttpRequest const&)>
+StaticFiles(ResourceLookup resources, StaticFilesConfig config) {
+   config = Normalise(std::move(config));
+
+   return [resources = std::move(resources),
+           config    = std::move(config)](HttpRequest const& request) -> HttpResponse {
+      return ServeRequest(resources, config, request);
    };
 }
 

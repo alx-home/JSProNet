@@ -109,6 +109,45 @@ HostOf(HttpRequest const& request) noexcept {
    return {};
 }
 
+/** @brief Whether the request predates HTTP/1.1, which did not require a `Host` header. */
+bool
+PreHttp11(HttpRequest const& request) noexcept {
+   return request.major_ < 1 || (request.major_ == 1 && request.minor_ < 1);
+}
+
+/**
+ * @brief Count the `Host` headers, mapping "one of them is empty" onto the invalid sentinel `2`.
+ *
+ * @param request Request whose headers to scan.
+ *
+ * @return 0 when absent, 1 when exactly one non-empty value is present, 2 otherwise.
+ */
+std::size_t
+CountHostHeaders(HttpRequest const& request) noexcept {
+   auto hosts = std::size_t{0};
+   for (auto const& [name, value] : request.headers_) {
+      if (!EqualsAsciiNoCase(name, HeaderName(Header::HOST))) {
+         continue;
+      }
+
+      ++hosts;
+      if (value.empty()) {
+         return 2;  // an empty Host is as unusable as a missing one
+      }
+   }
+
+   return hosts;
+}
+
+/** @brief Whether the request's authority is one of the configured ones, port ignored. */
+bool
+HostAllowed(HttpRequest const& request, std::vector<std::string> const& allowed) {
+   auto const host = HostPart(HostOf(request));
+   return std::ranges::any_of(allowed, [&host](std::string const& candidate) {
+      return HostPart(candidate) == host;
+   });
+}
+
 /**
  * @brief Enforce exactly one non-empty authority, optionally one of an expected set.
  *
@@ -128,22 +167,11 @@ HostOf(HttpRequest const& request) noexcept {
  */
 void
 ValidateHost(HttpRequest const& request, std::vector<std::string> const& allowed) noexcept(false) {
-   // HTTP/1.0 predates the requirement.
-   if (request.major_ < 1 || (request.major_ == 1 && request.minor_ < 1)) {
+   if (PreHttp11(request)) {
       return;
    }
 
-   auto hosts = std::size_t{0};
-   for (auto const& [name, value] : request.headers_) {
-      if (EqualsAsciiNoCase(name, HeaderName(Header::HOST))) {
-         ++hosts;
-         if (value.empty()) {
-            hosts = 2;  // an empty Host is as unusable as a missing one
-            break;
-         }
-      }
-   }
-
+   auto const hosts = CountHostHeaders(request);
    if (hosts != 1) {
       throw TransportError{
         ErrorCode::INVALID_HTTP,
@@ -151,15 +179,8 @@ ValidateHost(HttpRequest const& request, std::vector<std::string> const& allowed
       };
    }
 
-   if (allowed.empty()) {
+   if (allowed.empty() || HostAllowed(request, allowed)) {
       return;
-   }
-
-   auto const host = HostPart(HostOf(request));
-   for (auto const& candidate : allowed) {
-      if (HostPart(candidate) == host) {
-         return;
-      }
    }
 
    // 421 rather than 400: the message is well formed, it is addressed to a name this server does
@@ -167,6 +188,52 @@ ValidateHost(HttpRequest const& request, std::vector<std::string> const& allowed
    throw TransportError{
      ErrorCode::INVALID_HTTP, "Request is addressed to an authority this server does not serve"
    };
+}
+
+/** @brief Whether the configured origin list is the `*` wildcard accepting any origin. */
+bool
+AcceptsAnyOrigin(std::vector<std::string> const& origins) noexcept {
+   return std::ranges::any_of(origins, [](std::string const& candidate) {
+      return candidate == "*";
+   });
+}
+
+/** @brief The request's `Origin` header, empty when absent. */
+std::string_view
+OriginOf(HttpRequest const& request) noexcept {
+   for (auto const& [name, value] : request.headers_) {
+      if (EqualsAsciiNoCase(name, HeaderName(Header::ORIGIN))) {
+         return value;
+      }
+   }
+
+   return {};
+}
+
+/** @brief Whether `origin` is listed verbatim (case-insensitively) in `origins`. */
+bool
+OriginListed(std::string_view origin, std::vector<std::string> const& origins) noexcept {
+   return std::ranges::any_of(origins, [origin](std::string const& candidate) {
+      return EqualsAsciiNoCase(candidate, origin);
+   });
+}
+
+/**
+ * @brief Whether an origin's host is one of `hosts`, the implicit same-origin list.
+ *
+ * With no explicit origin list, an origin is accepted when its host is one of the configured
+ * authorities - that is same-origin, and it means a server lists its names only once.
+ */
+bool
+OriginHostAllowed(std::string_view origin, std::vector<std::string> const& hosts) {
+   auto const scheme_end = origin.find("://");
+   auto const host_part =
+     scheme_end == std::string_view::npos ? origin : origin.substr(scheme_end + 3);
+   auto const host = HostPart(host_part);
+
+   return std::ranges::any_of(hosts, [&host](std::string const& candidate) {
+      return HostPart(candidate) == host;
+   });
 }
 
 /**
@@ -183,24 +250,11 @@ ValidateHost(HttpRequest const& request, std::vector<std::string> const& allowed
  */
 void
 ValidateOrigin(HttpRequest const& request, ServerConfig const& config) noexcept(false) {
-   if (!config.require_same_origin_) {
+   if (!config.require_same_origin_ || AcceptsAnyOrigin(config.allowed_origins_)) {
       return;
    }
 
-   auto origin = std::string_view{};
-   for (auto const& [name, value] : request.headers_) {
-      if (EqualsAsciiNoCase(name, HeaderName(Header::ORIGIN))) {
-         origin = value;
-         break;
-      }
-   }
-
-   for (auto const& candidate : config.allowed_origins_) {
-      if (candidate == "*") {
-         return;
-      }
-   }
-
+   auto const origin = OriginOf(request);
    if (origin.empty()) {
       // A browser always sends one on a WebSocket handshake, so its absence means a non-browser
       // client: exactly the case a relayed control socket should not accept by default.
@@ -211,28 +265,14 @@ ValidateOrigin(HttpRequest const& request, ServerConfig const& config) noexcept(
       };
    }
 
-   auto const allowed = [origin](std::string_view candidate) {
-      return EqualsAsciiNoCase(candidate, origin);
-   };
-
-   for (auto const& candidate : config.allowed_origins_) {
-      if (allowed(candidate)) {
-         return;
-      }
+   if (OriginListed(origin, config.allowed_origins_)) {
+      return;
    }
 
-   // With no explicit list, an origin is accepted when its host is one of the configured
-   // authorities - that is same-origin, and it means a server lists its names only once.
-   if (config.allowed_origins_.empty() && !config.allowed_hosts_.empty()) {
-      auto const scheme_end = origin.find("://");
-      auto const host_part =
-        scheme_end == std::string_view::npos ? origin : origin.substr(scheme_end + 3);
-
-      for (auto const& candidate : config.allowed_hosts_) {
-         if (HostPart(candidate) == HostPart(host_part)) {
-            return;
-         }
-      }
+   // Only when there is no explicit origin list is the authority list consulted as the implicit
+   // same-origin set.
+   if (config.allowed_origins_.empty() && OriginHostAllowed(origin, config.allowed_hosts_)) {
+      return;
    }
 
    throw TransportError{
@@ -800,6 +840,65 @@ Server::Respond(
    return WPromise<bool>{std::move(task)};
 }
 
+namespace {
+
+/**
+ * @brief Bytes of a serialized response that go on the wire.
+ *
+ * RFC 9110 9.3.2: a HEAD response carries the headers a GET would - including Content-Length - but
+ * no body. Sending one makes caches and clients disagree with the origin about the message length,
+ * which is why this is a correctness fix rather than an optimisation.
+ *
+ * @param serialized Serialized head plus body.
+ * @param head Whether the request was a HEAD.
+ *
+ * @return The whole response, or for HEAD only the head up to and including the blank line.
+ */
+std::string_view
+WrittenSlice(std::string const& serialized, bool head) noexcept {
+   if (!head) {
+      return serialized;
+   }
+
+   auto const header_end = serialized.find("\r\n\r\n");
+   auto const head_bytes = header_end == std::string::npos ? serialized.size() : header_end + 4;
+   return std::string_view{serialized}.substr(0, head_bytes);
+}
+
+/**
+ * @brief Report one finished exchange to the access log, if one is installed.
+ *
+ * Called before the write, so the log records the decision the server made. A logging hook that
+ * ran after `Write` would lose the exchange whenever the peer disconnected mid-response - which is
+ * exactly the case worth knowing about.
+ *
+ * @param log Access log; may be empty.
+ * @param request Request that was served.
+ * @param status Status the response carries.
+ * @param bytes Bytes written on the wire.
+ * @param keep_alive Whether the connection stays open.
+ */
+void
+ReportExchange(
+  AccessLog const&   log,
+  HttpRequest const& request,
+  Status             status,
+  std::size_t        bytes,
+  bool               keep_alive
+) noexcept {
+   if (!log) {
+      return;
+   }
+
+   try {
+      log(ExchangeResult{.status_ = status, .bytes_ = bytes, .keep_alive_ = keep_alive}, request);
+   } catch (...) {
+      // A logging hook must never break the response it is logging.
+   }
+}
+
+}  // namespace
+
 Promise<bool>
 Server::RespondBody(
   std::shared_ptr<State>       state,
@@ -818,44 +917,23 @@ Server::RespondBody(
 
    bool const keep_alive = request.WantsKeepAlive() && state->config_.keep_alive_;
    bool const closing    = state->stopping_.load();
-
    if (!keep_alive || closing) {
       response.SetHeader("Connection", "close");
    }
 
    auto const serialized = response.Serialize();
-   auto const header_end = serialized.find("\r\n\r\n");
-   auto const head_bytes = header_end == std::string::npos ? serialized.size() : header_end + 4;
+   bool const head       = request.method_ == Method::HEAD;
+   auto const written    = WrittenSlice(serialized, head);
 
    auto& metrics = *state->config_.metrics_;
    metrics.Add(Metric::REQUESTS_TOTAL);
-
-   // RFC 9110 9.3.2: a HEAD response carries the headers a GET would - including Content-Length -
-   // but no body. Sending one makes caches and clients disagree with the origin about the message
-   // length, which is why this is a correctness fix rather than an optimisation.
-   bool const       head = request.method_ == Method::HEAD;
-   std::string_view written =
-     std::string_view{serialized}.substr(0, head ? head_bytes : serialized.size());
-
    if (!head) {
       metrics.Add(Metric::BYTES_OUT, serialized.size());
    }
 
-   // Reported before the write, so the log records the decision the server made. A logging hook
-   // that ran after `Write` would lose the exchange whenever the peer disconnected mid-response -
-   // which is exactly the case worth knowing about.
-   if (state->config_.access_log_) {
-      try {
-         state->config_.access_log_(
-           ExchangeResult{
-             .status_ = response.status_, .bytes_ = written.size(), .keep_alive_ = keep_alive
-           },
-           request
-         );
-      } catch (...) {
-         // A logging hook must never break the response it is logging.
-      }
-   }
+   ReportExchange(
+     state->config_.access_log_, request, response.status_, written.size(), keep_alive
+   );
 
    if (head) {
       co_await socket->Write(std::string{written});
@@ -938,92 +1016,112 @@ Server::Run() noexcept(false) {
    // Only the first step runs on the caller's thread: the loop suspends in `WaitNext` almost
    // immediately, and every later resumption is dispatched by the listener's own poller onto the
    // dedicated accept thread, so handler load cannot delay an accept.
-   auto impl = [state]() -> Promise<void> {
-      while (!state->stopping_.load()) {
-         auto result = co_await state->acceptor_.WaitNext();
-
-         switch (result.outcome_) {
-            case AcceptOutcome::STOPPED:
-               co_return;
-
-            case AcceptOutcome::EMPTY:
-               continue;
-
-            case AcceptOutcome::EXHAUSTED:
-               // Out of descriptors: give the process time to release some instead of spinning.
-               std::this_thread::sleep_for(state->acceptor_.Backoff());
-               continue;
-
-            case AcceptOutcome::CONNECTED: {
-               // The transport decides what the connection actually is. With a completion port the
-               // socket is associated with it and every read and write is posted; otherwise a plain
-               // readiness-driven transport is built by the TLS engine.
-               //
-               // TLS then decorates whichever transport won, rather than replacing it: that is what
-               // lets it compose with both I/O models instead of forcing the poller.
-               auto transport = std::shared_ptr<ITransport>{};
-#if JSPRONET_HAS_IOCP
-               if (state->proactor_) {
-                  transport = MakeIocpTransport(
-                    state->proactor_,
-                    result.socket_,
-                    state->config_.limits_,
-                    state->config_.timeouts_
-                  );
-               } else
-#endif
-               {
-                  transport = co_await state->config_.tls_->Wrap(
-                    state->NextPoller(),
-                    result.socket_,
-                    state->config_.limits_,
-                    state->config_.timeouts_
-                  );
-               }
-
-               if (state->config_.tls_->Secured()) {
-                  transport = co_await state->config_.tls_->Wrap(
-                    std::move(transport), state->config_.limits_, state->config_.timeouts_
-                  );
-               }
-
-               auto socket = AsyncSocket::Wrap(transport, result.socket_);
-
-               auto& metrics = *state->config_.metrics_;
-               metrics.Add(Metric::CONNECTIONS_ACCEPTED);
-               if (result.over_limit_) {
-                  metrics.Add(Metric::CONNECTIONS_SHED);
-               }
-
-               metrics.Set(Metric::CONNECTIONS_OPEN, state->acceptor_.Connections());
-
-               // The session outlives this accept iteration and keeps the state alive through its
-               // own capture, so nothing here can dangle. It is *started* on the handler pool
-               // rather than inline: a session runs synchronously up to its first suspension, and
-               // a handler that blocks there would otherwise block the accept thread itself.
-               try {
-                  // The peer address travels with the session: `Released` needs it to give back the
-                  // per-peer slot, and losing it there would leave the peer counted as connected
-                  // forever - which `max_per_peer_` would then turn into a permanent lockout.
-                  state->DispatchCompletion(
-                    [state, socket, over = result.over_limit_, peer = result.peer_]() {
-                       WPromise<void> session{[state, socket, over, peer]() {
-                          return ServeImpl(state, socket, over, peer);
-                       }};
-                       std::move(session).Detach();
-                    }
-                  );
-               } catch (QueueStopped const&) {
-                  // Shutting down: the connection is not going to be served, so close it here.
-                  socket->Stop();
-               }
-               break;
-            }
-         }
-      }
+   auto task = [state]() {
+      return RunLoop(state);
    };
 
-   return WPromise<void>{std::move(impl)};
+   return WPromise<void>{std::move(task)};
+}
+
+Promise<void>
+Server::RunLoop(std::shared_ptr<State> state) noexcept(false) {
+   while (!state->stopping_.load()) {
+      auto result = co_await state->acceptor_.WaitNext();
+
+      switch (result.outcome_) {
+         case AcceptOutcome::STOPPED:
+            co_return;
+
+         case AcceptOutcome::EMPTY:
+            continue;
+
+         case AcceptOutcome::EXHAUSTED:
+            // Out of descriptors: give the process time to release some instead of spinning.
+            std::this_thread::sleep_for(state->acceptor_.Backoff());
+            continue;
+
+         case AcceptOutcome::CONNECTED:
+            co_await StartSession(state, result.socket_, result.over_limit_, result.peer_);
+            break;
+      }
+   }
+}
+
+WPromise<void>
+Server::StartSession(
+  std::shared_ptr<State> state,
+  NativeSocket           handle,
+  bool                   over_limit,
+  std::uint32_t          peer
+) noexcept(false) {
+   auto task = [state = std::move(state), handle, over_limit, peer]() mutable {
+      return StartSessionBody(std::move(state), handle, over_limit, peer);
+   };
+
+   return WPromise<void>{std::move(task)};
+}
+
+Promise<void>
+Server::StartSessionBody(
+  std::shared_ptr<State> state,
+  NativeSocket           handle,
+  bool                   over_limit,
+  std::uint32_t          peer
+) noexcept(false) {
+   // The transport decides what the connection actually is. With a completion port the socket is
+   // associated with it and every read and write is posted; otherwise a plain readiness-driven
+   // transport is built by the TLS engine.
+   //
+   // TLS then decorates whichever transport won, rather than replacing it: that is what lets it
+   // compose with both I/O models instead of forcing the poller.
+   auto transport = std::shared_ptr<ITransport>{};
+#if JSPRONET_HAS_IOCP
+   if (state->proactor_) {
+      transport = MakeIocpTransport(
+        state->proactor_, handle, state->config_.limits_, state->config_.timeouts_
+      );
+   } else
+#endif
+   {
+      transport = co_await state->config_.tls_->Wrap(
+        state->NextPoller(), handle, state->config_.limits_, state->config_.timeouts_
+      );
+   }
+
+   if (state->config_.tls_->Secured()) {
+      transport = co_await state->config_.tls_->Wrap(
+        std::move(transport), state->config_.limits_, state->config_.timeouts_
+      );
+   }
+
+   auto socket = AsyncSocket::Wrap(transport, handle);
+
+   auto& metrics = *state->config_.metrics_;
+   metrics.Add(Metric::CONNECTIONS_ACCEPTED);
+   if (over_limit) {
+      metrics.Add(Metric::CONNECTIONS_SHED);
+   }
+
+   metrics.Set(Metric::CONNECTIONS_OPEN, state->acceptor_.Connections());
+
+   // The session outlives this accept iteration and keeps the state alive through its own capture,
+   // so nothing here can dangle. It is *started* on the handler pool rather than inline: a session
+   // runs synchronously up to its first suspension, and a handler that blocks there would
+   // otherwise block the accept thread itself.
+   try {
+      // The peer address travels with the session: `Released` needs it to give back the per-peer
+      // slot, and losing it there would leave the peer counted as connected forever - which
+      // `max_per_peer_` would then turn into a permanent lockout.
+      state->DispatchCompletion([state, socket, over_limit, peer]() {
+         WPromise<void> session{[state, socket, over_limit, peer]() {
+            return ServeImpl(state, socket, over_limit, peer);
+         }};
+         std::move(session).Detach();
+      });
+   } catch (QueueStopped const&) {
+      // Shutting down: the connection is not going to be served, so close it here.
+      socket->Stop();
+   }
 }
 
 }  // namespace transport
