@@ -84,6 +84,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     include(CTest)
     option(JSPRONET_BUILD_TESTS "Build transport tests" ${BUILD_TESTING})
 endif()
+option(JSPRONET_BUILD_FUZZERS "Build libFuzzer targets" OFF)
 if(JSPRONET_BUILD_TESTS)
     if(NOT TARGET Catch2::Catch2WithMain)
         FetchContent_Declare(Catch2
@@ -113,6 +114,15 @@ if(JSPRONET_BUILD_TESTS)
     # runtime and the numbers are only produced when someone asks for them.
     add_executable(transport_benchmark tests/BenchmarkTest.cpp)
     target_link_libraries(transport_benchmark PRIVATE JSProNet Catch2::Catch2WithMain)
+
+    # Load/soak harness. Also opt-in and never registered with CTest: it runs for seconds to
+    # minutes by design, and asserts on resident memory and descriptor counts rather than on return
+    # values, which is not something a unit-test runner should gate on.
+    add_executable(transport_load tests/LoadTest.cpp)
+    target_link_libraries(transport_load PRIVATE JSProNet)
+    if(WIN32)
+        target_link_libraries(transport_load PRIVATE Psapi)
+    endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         transport_test(socket_fault_test SocketFaultTest)
         target_link_libraries(socket_fault_test PRIVATE wslay)
@@ -122,5 +132,46 @@ if(JSPRONET_BUILD_TESTS)
             -Wl,--wrap=accept -Wl,--wrap=send -Wl,--wrap=recv -Wl,--wrap=poll
             -Wl,--wrap=wslay_event_context_server_init -Wl,--wrap=wslay_event_recv
             -Wl,--wrap=wslay_event_send -Wl,--wrap=wslay_event_queue_msg)
+    endif()
+endif()
+
+# Fuzzers are opt-in and never built by default: they need Clang's libFuzzer runtime, which is
+# absent from a normal MSVC or GCC toolchain. Rather than keying the gate on a compiler name, the
+# option is honoured only if a minimal target actually links - on Windows with an MSVC target the
+# runtime resolves against the Visual Studio sanitizer libraries and fails to link, and a configure
+# that silently produced broken targets would be worse than one that says why it skipped them.
+if(JSPRONET_BUILD_FUZZERS)
+    include(CheckCXXSourceCompiles)
+    set(CMAKE_REQUIRED_FLAGS "-fsanitize=fuzzer")
+    # No `main` here on purpose: libFuzzer supplies one, so a probe that defines its own fails to
+    # link with a duplicate symbol and would report the runtime as missing on every toolchain.
+    check_cxx_source_compiles("
+        #include <cstddef>
+        #include <cstdint>
+        extern \"C\" int LLVMFuzzerTestOneInput(std::uint8_t const*, std::size_t) { return 0; }
+    " JSPRONET_HAS_LIBFUZZER)
+    unset(CMAKE_REQUIRED_FLAGS)
+
+    if(JSPRONET_HAS_LIBFUZZER)
+        # One executable per harness. They are not registered with CTest: a fuzzer runs for as long
+        # as it is told to, which does not fit a test runner, and the CI job drives them directly.
+        foreach(harness FuzzHttpRequestParser FuzzWebSocketHandshake FuzzWebSocketProtocol)
+            add_executable(${harness} fuzz/${harness}.cpp)
+            target_link_libraries(${harness} PRIVATE JSProNet)
+            target_compile_options(${harness} PRIVATE -fsanitize=fuzzer,address,undefined -g)
+            target_link_options(${harness} PRIVATE -fsanitize=fuzzer,address,undefined)
+        endforeach()
+
+        # A seed corpus turns the first second of fuzzing into something useful instead of noise.
+        # Each entry is a well-formed message so mutations start from a valid parse.
+        set(corpus "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus")
+        file(GLOB corpus_entries "${corpus}/*")
+        if(NOT corpus_entries)
+            message(STATUS "JSProNet: fuzzers enabled without a seed corpus (${corpus} is empty)")
+        endif()
+    else()
+        message(STATUS
+            "JSProNet: JSPRONET_BUILD_FUZZERS=ON but -fsanitize=fuzzer does not link with this "
+            "toolchain; fuzz targets skipped. Use Clang on Linux or macOS.")
     endif()
 endif()

@@ -273,7 +273,7 @@ running.WaitDone();                     // or co_await it from a coroutine
 | Field | Default | Effect |
 | --- | --- | --- |
 | `port_` | `8080` | Listen port; `0` picks an ephemeral one, readable through `server->Port()` |
-| `threads_` | `4` | Worker threads that run handlers |
+| `threads_` | `4` | Handler threads. Rounded up to the nearest supported size (1, 2, 4, 8, 16); accepting runs on its own thread regardless |
 | `limits_` | `Limits::Default()` | Header, body, trailer, WebSocket and read-buffer sizes |
 | `timeouts_` | `Timeouts::Default()` | Request-header, body, write-stall, idle and total deadlines |
 | `policy_` | `ConnectionPolicy::Default()` | Connection ceiling, per-peer cap, accept back-off, 503 shedding |
@@ -1254,7 +1254,7 @@ Measured on both platforms, **Release**, 100 samples per benchmark. In-memory nu
 | `Send`, 16 small parts one call each, 1 KiB total | 78.0 us | **8.0 us** |
 | `SendVectored`, the same 16 parts in one call | **5.2 us** | **2.8 us** |
 
-The same test suite runs on both (`69` cases on Linux, `63` on Windows - the epoll and fault-injection cases only exist there), and the CPU column from `transport_benchmark "[cpu]"` shows `cpu/wall` of 1.00 for every in-memory row on both platforms.
+The same test suite runs on both (`71` cases on Linux, `65` on Windows - the epoll and fault-injection cases only exist there), and the CPU column from `transport_benchmark "[cpu]"` shows `cpu/wall` of 1.00 for every in-memory row on both platforms.
 
 Three things the cross-platform numbers say, which a single-machine table could not:
 
@@ -1324,10 +1324,49 @@ The loopback rows are sensitive to the host, the scheduler and virtualisation, a
 
 The tests use Catch2 v3 through CTest: `socket_readiness_test`, `http_request_parser_test`, `http_request_reader_test`, `http_response_test`, `websocket_protocol_test` and `transport_integration_test`. On Linux, `socket_fault_test` also checks error handling using linker-wrapped socket and WebSocket library calls. The socket tests use real loopback TCP connections. Run them as shown in [Quick start](#quick-start). Benchmarks live in `transport_benchmark` and are described in [Performance](#performance).
 
+Two further harnesses exist because their failures only appear over time or at scale, and neither is registered with CTest:
+
+### Fuzzing
+
+```powershell
+cmake -S . -B build-fuzz -DJSPRONET_BUILD_FUZZERS=ON -DCMAKE_CXX_COMPILER=clang++
+cmake --build build-fuzz --target FuzzHttpRequestParser FuzzWebSocketHandshake FuzzWebSocketProtocol
+.\build-fuzz\FuzzHttpRequestParser -max_total_time=120 fuzz\corpus
+```
+
+`JSPRONET_BUILD_FUZZERS` is only honoured if `-fsanitize=fuzzer` actually links. On Windows with an MSVC target the runtime resolves against the Visual Studio sanitizer libraries and fails to link, so configure prints a status line and skips the targets rather than emitting binaries that cannot run - use Clang on Linux or macOS. Each target is built with `-fsanitize=fuzzer,address,undefined`.
+
+- **`FuzzHttpRequestParser`** covers this library's glue rather than llhttp, which is fuzzed upstream: limit accounting, the `Expect: 100-continue` window, the retained body, and the header getters. The first input byte selects whether the payload arrives in one read, in fixed chunks, or a byte at a time.
+- **`FuzzWebSocketHandshake`** asserts protocol invariants, not just absence of faults: an accepted handshake always carries exactly one `Sec-WebSocket-Accept`, that value is always 28 Base64 characters (a 20-byte SHA-1 digest), and hashing the same request twice gives the same answer.
+- **`FuzzWebSocketProtocol`** checks both directions: the decoder never produces more message bytes than it was fed, and queueing a text message always yields at least a two-byte header plus the payload.
+
+`fuzz/corpus` holds seed inputs - well-formed requests, handshakes and frames - so mutations start from a valid parse. The `stress.yml` workflow runs all three nightly.
+
+### Load and soak
+
+```powershell
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DJSPRONET_BUILD_TESTS=ON
+cmake --build build --target transport_load
+.\build\transport_load --connections 1000 --duration 60          # HTTP, keep-alive
+.\build\transport_load --connections 500 --duration 60 --ws      # WebSocket echo
+```
+
+It runs a real server and a non-blocking client fleet against loopback, then asserts on numbers rather than return values:
+
+- every connection is served, and the server's own metric agrees with what the client observed,
+- resident memory stabilises once the fleet is established (16 MiB of growth after warm-up fails the run, so a per-request leak cannot hide in a long one),
+- descriptors return to their baseline once the fleet is closed,
+- `Drain()` reports nothing left and the run loop returns.
+
+Exit code is 0 on success, 1 on an assertion failure, 2 on a usage error. `stress.yml` runs both modes nightly.
+
+This harness earned its keep immediately: at 1000 connections it reproduced an accept-loop stall - only 4 of 100 connections were being accepted - which turned out to be two distinct defects. The accept loop shared the handler pool, so handlers that never yielded starved it; and each session ran inline on the accept thread up to its first suspension, so a *blocking* handler stopped accepting outright. The listener now has its own poller and thread, and sessions are started on the handler pool. `A blocking handler does not stall the accept loop` in `robustness_test` pins the second half of that fix.
+
 Coverage runs in GitHub Actions on Ubuntu, with GCC 14, `--coverage` and gcovr:
 
 - `build.yml` runs on pushes to `master`, on tags and on demand. It builds and tests with coverage, uploads the report to [Codecov](https://codecov.io/gh/alx-home/JSProNet) and [SonarQube](https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d), and builds Release libraries with GCC 14, Clang 20, clang-cl and MSVC.
-- `pr-tests.yml` runs on pull requests to `master` and on demand: the same tests and Release builds, and a check that fails below 75 % line or 33 % branch coverage. For pull requests from this repository (not from forks), it also uploads to Codecov and publishes an HTML coverage report to GitHub Pages, linked in a pull request comment.
+- `pr-tests.yml` runs on pull requests to `master` and on demand: the same tests and Release builds, and a check that fails below 90 % line or 55 % branch coverage. For pull requests from this repository (not from forks), it also uploads to Codecov and publishes an HTML coverage report to GitHub Pages, linked in a pull request comment.
+- `stress.yml` runs nightly and on demand: the three fuzz targets for two minutes each under libFuzzer with ASan and UBSan, then two soak runs at 1000 HTTP and 500 WebSocket connections. Fuzz reproducers are uploaded as artifacts.
 
 The Linux jobs also run locally with [act](https://github.com/nektos/act) and Docker. For example, the pull request tests and the coverage check:
 

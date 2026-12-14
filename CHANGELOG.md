@@ -40,7 +40,7 @@ pieces a production server needs. See *Migrating from 1.x* below.
   slowloris peer harmless.
 - **`Expect: 100-continue`**: `HttpRequestReader::Read` takes an optional decision callback and answers the peer after the headers, before the body arrives, so an unwanted upload can be refused with `417` without receiving it. `HttpRequestParser::HeaderBlockComplete()` and `Headers()` expose the same window.
 - **Request bodies**: `HttpRequest::body_` now carries the body (bounded by `Limits::body_bytes_`, chunked bodies de-chunked), and `Server::Request::ReadBody()` returns it. Previously bodies were counted and discarded, so POST and REST workloads were impossible.
-- **I/O backends**: `IIoBackend` seam with `PollBackend` (portable) and `EpollBackend` (Linux). `SocketReadiness` takes a backend, so the reactor is no longer welded to `poll`; `BackendName()` reports the choice. `MakeEpollBackend()` is only declared where epoll exists (`JSPRONET_HAS_EPOLL`), so a portability mistake is a compile error. Verified on both platforms: 69/69 tests on Linux with epoll as the default backend, 63/63 on Windows. IOCP is not implemented - it needs a proactor architecture, not another readiness backend.
+- **I/O backends**: `IIoBackend` seam with `PollBackend` (portable) and `EpollBackend` (Linux). `SocketReadiness` takes a backend, so the reactor is no longer welded to `poll`; `BackendName()` reports the choice. `MakeEpollBackend()` is only declared where epoll exists (`JSPRONET_HAS_EPOLL`), so a portability mistake is a compile error. Verified on both platforms: 71/71 tests on Linux with epoll as the default backend, 65/65 on Windows. IOCP is not implemented - it needs a proactor architecture, not another readiness backend.
 - **Batched completions**: every waiter found in one poll cycle is completed by a single dispatched task instead of one task each, so a busy cycle costs one queue push and one worker wake. Measured on 64 sockets becoming ready together: **14.8 us -> 6.3 us per socket on Linux**; unchanged wall time on Windows with less CPU spent on dispatch. Each waiter still receives its own result and its own error, which the suite asserts.
 - **Sharded pollers**: `ServerConfig::pollers_` starts N poller threads, each with its own `SocketReadiness` and backend instance, and hands accepted connections to them round-robin. `Server::Pollers()` reports the count. The listener, the connection ceiling, the metrics and shutdown stay global; `1` is the default and is exactly the previous behaviour. Accepts deliberately stay on one poller instead of using `SO_REUSEPORT`, which would buy nothing for a one-syscall accept path and would split the backlog.
 - **Gathered writes**: `ITransport::WriteMany`, `AsyncSocket::WriteMany` and `WebSocketStream`'s coalescing. `PlainTransport` sends the parts with `writev`/`WSASend` and tracks a `(part, offset)` resume point, so a header and a body cost one syscall and no copy, and a run of queued frames retires with one send. Measured for 16 parts totalling 1 KiB: **78 us -> 5.2 us on Windows, 8.0 us -> 2.8 us on Linux**. The default `ITransport::WriteMany` awaits `Write()` per part, so a third-party transport written against 2.0 keeps working without implementing it.
@@ -61,6 +61,14 @@ pieces a production server needs. See *Migrating from 1.x* below.
   `Sec-WebSocket-Accept`), RFC 6455 section 4.1 (malformed keys), RFC 9112 section 5.1/6.1/6.3
   (request smuggling and conformance shapes) and the OWASP/CERT slowloris pattern at both the
   readiness and transport level.
+- **Fuzzing**: `JSPRONET_BUILD_FUZZERS` builds libFuzzer targets for `HttpRequestParser`,
+  `WebSocketHandshake` and `WebSocketProtocol`, with a seed corpus under `fuzz/corpus`. The option
+  is honoured only when `-fsanitize=fuzzer` links, so a toolchain without the runtime (MSVC targets
+  link against the Visual Studio sanitizer libraries instead) reports why it was skipped.
+- **Load and soak harness**: `transport_load` drives a server and a non-blocking client fleet over
+  loopback, in HTTP keep-alive or WebSocket echo mode, and asserts on served counts, metric
+  agreement, resident-memory stability, descriptor release and clean drain.
+- **`stress.yml`**: nightly fuzzing plus both soak modes, kept out of the pull-request path.
 
 ### Changed
 
@@ -95,6 +103,16 @@ pieces a production server needs. See *Migrating from 1.x* below.
 - `Server::Serve`, `Server::Exchange`, `Server::Track` and `Server::Untrack` were private and never
   called; the accept loop uses the `*Impl` bodies directly. Removed rather than tested.
 - One-line lambda bodies violated the project's one-statement-per-line rule in six places.
+- **The accept loop could stop accepting entirely.** Two defects, both found by the new soak
+  harness: the accept loop ran on the handler pool, so sessions whose reads kept completing inline
+  held every worker, and each session executed inline on the accept thread up to its first
+  suspension, so a handler that blocks (file or CPU work) stopped accepting outright. At 1000
+  connections the old code accepted 4 of 100 and then froze. The listener now owns a dedicated
+  poller and thread, sessions are started on the handler pool, and `robustness_test` pins the
+  blocking-handler case.
+- `ServerConfig::threads_` was documented as the handler thread count but `Server` ignored it and
+  always used four. It is now honoured, rounded up to the nearest supported pool size (1, 2, 4, 8,
+  16), because `Pool` is sized at compile time.
 
 ### Migrating from 1.x
 

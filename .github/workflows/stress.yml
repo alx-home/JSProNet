@@ -1,0 +1,158 @@
+name: Stress
+
+# Fuzzing and load staying green is not a per-push property: a fuzzer needs minutes to explore and a
+# soak needs a steady fleet before memory or descriptor behaviour means anything. Both therefore run
+# on a schedule and on demand, never on a pull request, so the normal pipeline keeps its runtime.
+
+on:
+  schedule:
+    # Nightly, off the hour so it does not queue behind every other cron on GitHub.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: Seconds each fuzz target runs
+        default: "120"
+      soak_seconds:
+        description: Seconds each soak run lasts
+        default: "60"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stress-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      # Scheduled runs get a longer budget than a manual one: the point is to keep exploring.
+      FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '120' }}
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang libssl-dev
+
+      - name: Configure with fuzzers
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-fuzz -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DJSPRONET_BUILD_TESTS=OFF \
+            -DJSPRONET_BUILD_FUZZERS=ON
+
+      - name: Build fuzz targets
+        run: |
+          set -euo pipefail
+          cmake --build build-fuzz --target \
+            FuzzHttpRequestParser FuzzWebSocketHandshake FuzzWebSocketProtocol
+
+      - name: Run fuzz targets
+        run: |
+          set -uo pipefail
+
+          # libFuzzer exits non-zero and writes a reproducer when it finds a fault; the artifact
+          # upload below is what makes that reproducer available without digging through the log.
+          mkdir -p fuzz-artifacts
+          status=0
+
+          for target in FuzzHttpRequestParser FuzzWebSocketHandshake FuzzWebSocketProtocol; do
+            work="fuzz-work/${target}"
+            mkdir -p "$work"
+            cp fuzz/corpus/* "$work"/ 2>/dev/null || true
+
+            echo "::group::${target}"
+            ./build-fuzz/"$target" \
+              -max_total_time="${FUZZ_SECONDS}" \
+              -artifact_prefix="${work}/crash-" \
+              "$work" || status=1
+            echo "::endgroup::"
+
+            # Keep whatever the run discovered, so the next one starts further along.
+            find "$work" -name 'crash-*' -exec cp {} fuzz-artifacts/ \; 2>/dev/null || true
+          done
+
+          exit "$status"
+
+      - name: Upload reproducers
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: jspronet-fuzz-artifacts
+          path: fuzz-artifacts
+          if-no-files-found: ignore
+          retention-days: 14
+
+  soak:
+    name: Soak
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      SOAK_SECONDS: ${{ github.event.inputs.soak_seconds || '60' }}
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang libssl-dev
+
+      - name: Configure
+        run: |
+          set -euo pipefail
+          # Release, because the soak measures memory and throughput: a debug build would report
+          # allocator behaviour nobody ships.
+          cmake -S . -B build-soak -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DJSPRONET_BUILD_TESTS=ON \
+            -DJSPROCPP_BUILD_TESTS=OFF
+
+      - name: Build load harness
+        run: |
+          set -euo pipefail
+          cmake --build build-soak --target transport_load
+
+      - name: HTTP soak, 1000 connections
+        run: |
+          set -euo pipefail
+          ./build-soak/transport_load --connections 1000 --duration "${SOAK_SECONDS}"
+
+      - name: WebSocket soak, 500 connections
+        run: |
+          set -euo pipefail
+          ./build-soak/transport_load --connections 500 --duration "${SOAK_SECONDS}" --ws

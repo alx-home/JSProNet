@@ -1352,3 +1352,83 @@ TEST_CASE("An upgrade handler owns the stream and its messages reach only it", "
    REQUIRE(finished);
    REQUIRE(open_at_drain == 0);
 }
+
+TEST_CASE("A blocking handler does not stall the accept loop", "[server]") {
+   // Regression for a stall found by `transport_load`: the accept loop used to run on the handler
+   // pool, so handlers that do not yield - a blocking read, a lock, heavy CPU - stopped the server
+   // accepting anything at all. With one handler thread that is immediate and deterministic, which
+   // is why this case pins it that way: the first request blocks the only worker, and a second
+   // connection must still be accepted.
+   //
+   // The assertion is on `Connections()`, not on a response: the second request legitimately waits
+   // for the worker, but accepting it must not.
+   transport::ServerConfig config{};
+   config.port_    = 0;
+   config.threads_ = 1;  // one handler thread, so one handler can block everything
+   config.pollers_ = 1;
+
+   auto server = transport::Server::Create(config);
+
+   server->OnRequest([](transport::Server::Request const&) {
+      // Deliberately blocking: this is what a handler doing file or CPU work looks like to the
+      // pool, and it is the case that used to take the accept loop down with it.
+      std::this_thread::sleep_for(1500ms);
+      return transport::HttpResponse::Text(transport::Status::OK, "slow");
+   });
+
+   auto const running = server->Run();
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = htons(server->Port());
+
+   auto const connect_one = [&] {
+      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      REQUIRE(transport::SocketPlatform::Valid(client));
+      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      return client;
+   };
+
+   auto const wait_until = [](auto const& condition, std::chrono::milliseconds budget) {
+      auto const start = std::chrono::steady_clock::now();
+      while (!condition()) {
+         if ((std::chrono::steady_clock::now() - start) > budget) {
+            return false;
+         }
+         std::this_thread::sleep_for(1ms);
+      }
+      return true;
+   };
+
+   // First connection: occupies the only handler thread for 1.5 s.
+   auto const        first   = connect_one();
+   std::string const request = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+   REQUIRE(send(first, request.data(), static_cast<int>(request.size()), 0) > 0);
+   REQUIRE(wait_until(
+     [&] {
+        return server->Connections() >= 1;
+     },
+     10s
+   ));
+
+   // Give the handler time to be entered and block the worker.
+   std::this_thread::sleep_for(300ms);
+
+   // Second connection while the worker is still blocked: it must be accepted well before the
+   // handler returns, otherwise accepting is waiting on handler work.
+   auto const second   = connect_one();
+   auto const accepted = wait_until(
+     [&] {
+        return server->Connections() >= 2;
+     },
+     900ms
+   );
+
+   transport::SocketPlatform::Close(first);
+   transport::SocketPlatform::Close(second);
+
+   REQUIRE(accepted);
+   REQUIRE(server->Drain(6s) == 0);
+   running.WaitDone();
+}

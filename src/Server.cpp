@@ -85,8 +85,16 @@ struct Server::State {
     */
    explicit State(ServerConfig settings)
       : config_{std::move(settings)}
+      , pools_{MakePools(config_.threads_)}
+      , accept_readiness_{
+          [this](std::function<void()> completion) {
+             accept_pool_.Dispatch(std::move(completion));
+          },
+          config_.metrics_,
+          MakeDefaultIoBackend()
+        }
       , readiness_{BuildPollers(config_)}
-      , acceptor_{*readiness_.front(), SocketPlatform::Listen(config_.port_), config_.policy_} {}
+      , acceptor_{accept_readiness_, SocketPlatform::Listen(config_.port_), config_.policy_} {}
    /** @brief Configuration, kept here so a detached session never reads a dead `Server`. */
    ServerConfig config_;
 
@@ -95,11 +103,88 @@ struct Server::State {
    Server::UpgradeHandler on_upgrade_{};
    Server::ExpectHandler  on_expect_{};
 
-   /** @brief Run handlers on a bounded pool, so one slow handler cannot starve accepts. */
-   Pool<true, 4> pool_{"jspronet server"};
+   /**
+    * @brief Handler pools, chosen from a bounded set of sizes.
+    *
+    * `Pool` is sized at compile time, so `threads_` is rounded up to the nearest supported size
+    * rather than being a value the library silently ignores. Five instantiations cover the range a
+    * server actually uses without generating one per possible number.
+    */
+   using Pools =
+     std::variant<Pool<true, 1>, Pool<true, 2>, Pool<true, 4>, Pool<true, 8>, Pool<true, 16>>;
+   Pools pools_{MakePools(config_.threads_)};
 
    /**
-    * @brief One poller per configured shard, index 0 also driving the listener.
+    * @brief Dispatch a completion onto whichever handler pool the configuration selected.
+    *
+    * @param completion Work to run on a handler thread.
+    */
+   void DispatchCompletion(std::function<void()> completion) {
+      std::visit(
+        [&completion](auto& pool) {
+           pool.Dispatch(std::move(completion));
+        },
+        pools_
+      );
+   }
+
+   /**
+    * @brief Stop every handler pool, waiting for their threads to finish.
+    */
+   void StopPools() {
+      std::visit(
+        [](auto& pool) {
+           pool.Stop();
+        },
+        pools_
+      );
+   }
+
+   /**
+    * @brief Pick the handler pool size for a configured thread count.
+    *
+    * @param threads Requested handler threads; zero and one both mean one.
+    *
+    * @return The pool, rounded up to the nearest supported size.
+    */
+   static Pools MakePools(std::size_t threads) {
+      // `Pool` owns a thread and a mutex, so it is neither copyable nor movable: the variant has to
+      // be constructed in place rather than assigned from a temporary.
+      if (threads <= 1) {
+         return Pools{std::in_place_type<Pool<true, 1>>, "jspronet handler"};
+      }
+
+      if (threads <= 2) {
+         return Pools{std::in_place_type<Pool<true, 2>>, "jspronet handler"};
+      }
+
+      if (threads <= 4) {
+         return Pools{std::in_place_type<Pool<true, 4>>, "jspronet handler"};
+      }
+
+      if (threads <= 8) {
+         return Pools{std::in_place_type<Pool<true, 8>>, "jspronet handler"};
+      }
+
+      return Pools{std::in_place_type<Pool<true, 16>>, "jspronet handler"};
+   }
+
+   /**
+    * @brief One dedicated thread that only dispatches accept-loop work.
+    *
+    * Accepting must never queue behind user code. A handler coroutine whose `Read()` keeps
+    * completing inline - a peer streaming frames as fast as they are consumed - never suspends, so
+    * it holds its worker for as long as the peer keeps writing. Sharing the handler pool with the
+    * accept loop therefore stalls connections under exactly the load a server is built for, which
+    * the soak harness reproduces as a flat accepted count.
+    */
+   Pool<true, 1> accept_pool_{"jspronet accept"};
+
+   /** @brief Poller that drives the listener, kept apart from the connection shards. */
+   SocketReadiness accept_readiness_;
+
+   /**
+    * @brief One poller per configured shard, each serving the connections assigned to it.
     *
     * Every shard shares the server's `Metrics`, whose counters are relaxed atomics, so the numbers
     * stay global while the readiness work does not.
@@ -138,7 +223,7 @@ struct Server::State {
          pollers.push_back(
            std::make_shared<SocketReadiness>(
              [this](std::function<void()> completion) {
-                pool_.Dispatch(std::move(completion));
+                DispatchCompletion(std::move(completion));
              },
              settings.metrics_,
              MakeDefaultIoBackend()
@@ -237,11 +322,14 @@ Server::Create(ServerConfig config) noexcept(false) {
 Server::~Server() {
    Stop();
 
-   // Join the pollers before the pool they dispatch into dies: a completion must never outlive it.
+   // Join every poller before the pool it dispatches into dies: a completion must never outlive it.
    for (auto const& poller : state_->readiness_) {
       poller->Stop();
    }
-   state_->pool_.Stop();
+
+   state_->accept_readiness_.Stop();
+   state_->StopPools();
+   state_->accept_pool_.Stop();
 }
 
 Server&
@@ -496,6 +584,9 @@ Server::Run() noexcept(false) {
    // the loop stays valid even if the handle is released first.
    auto state = state_;
 
+   // Only the first step runs on the caller's thread: the loop suspends in `WaitNext` almost
+   // immediately, and every later resumption is dispatched by the listener's own poller onto the
+   // dedicated accept thread, so handler load cannot delay an accept.
    auto impl = [state]() -> Promise<void> {
       while (!state->stopping_.load()) {
          auto result = co_await state->acceptor_.WaitNext();
@@ -532,11 +623,20 @@ Server::Run() noexcept(false) {
                metrics.Set(Metric::CONNECTIONS_OPEN, state->acceptor_.Connections());
 
                // The session outlives this accept iteration and keeps the state alive through its
-               // own capture, so nothing here can dangle.
-               WPromise<void> session{[state, socket, over = result.over_limit_]() {
-                  return ServeImpl(state, socket, over);
-               }};
-               std::move(session).Detach();
+               // own capture, so nothing here can dangle. It is *started* on the handler pool
+               // rather than inline: a session runs synchronously up to its first suspension, and
+               // a handler that blocks there would otherwise block the accept thread itself.
+               try {
+                  state->DispatchCompletion([state, socket, over = result.over_limit_]() {
+                     WPromise<void> session{[state, socket, over]() {
+                        return ServeImpl(state, socket, over);
+                     }};
+                     std::move(session).Detach();
+                  });
+               } catch (QueueStopped const&) {
+                  // Shutting down: the connection is not going to be served, so close it here.
+                  socket->Stop();
+               }
                break;
             }
          }
