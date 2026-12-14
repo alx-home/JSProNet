@@ -51,10 +51,13 @@ JavaScript servers, on the other hand, read like a story: await a request, write
 This library brings that experience to C++ on top of [JSProCpp](https://github.com/alx-home/JSProCpp) promises:
 
 - **Promise‑native I/O** (every accept wait, read, write and upgrade is a `WPromise` you can `co_await` or chain)
+- **One call to serve** (`Server` owns the listener, the worker pool, keep-alive, deadlines, connection caps and graceful drain)
 - **One poller thread** (`SocketReadiness` waits on every socket with `poll` or `WSAPoll`; your `Pool` runs the continuations)
-- **Small dependencies** ([llhttp](https://github.com/nodejs/llhttp) for HTTP/1.1, [wslay](https://github.com/tatsuhiro-t/wslay) for WebSocket frames, the operating system for SHA‑1 — no Boost)
-- **Bounded by default** (header, body and message size limits, 2 MiB of WebSocket output backpressure)
-- **Deterministic shutdown** (`Stop()` rejects pending work, so every coroutine unwinds)
+- **Small dependencies** ([llhttp](https://github.com/nodejs/llhttp) for HTTP/1.1, [wslay](https://github.com/tatsuhiro-t/wslay) for WebSocket frames, the operating system for SHA‑1 — no Boost, no OpenSSL)
+- **Bounded by default** (runtime-configurable header, body and message size limits, per-phase deadlines, 2 MiB of WebSocket output backpressure)
+- **Typed surface** (`Status`, `Method` and `Header` enums instead of status lines and string comparisons; `ErrorCode` errors you can switch on)
+- **Customizable by design** (an `ITransport` seam: TLS, a test double, or an in-memory pipe is a class you write, not a build flag)
+- **Deterministic shutdown** (`Drain()` stops accepting, asks peers to close, waits, then force-closes; `Stop()` rejects pending work so every coroutine unwinds)
 - **Socket‑free building blocks** (the parser, handshake and framing work on plain bytes, so they are easy to test)
 
 If you can write a JSProCpp coroutine, you can write a JSProNet server.
@@ -68,13 +71,16 @@ The promise layer costs little because it does little: a wait that can be satisf
 
 | Capability | What you get |
 | --- | --- |
+| **One-call server** | **`Server`**: listener, worker pool, keep-alive, limits, deadlines, connection caps and `Drain()` in one object |
 | Promise-based sockets | `AsyncSocket::Read`, `Write`, `Stop`, with one read and one write in flight |
-| Shared readiness poller | `SocketReadiness::Wait(socket, Event::READ)` or `Event::WRITE`, `Cancel`, `Stop` |
-| Listening | `SocketPlatform::Listen`, `Accept`, `Valid`, `Close` |
-| HTTP/1.1 requests | `HttpRequestReader::Read` → `HttpRequest` (method, target, version, headers, upgrade flag, leftover bytes) |
-| HTTP responses | `HttpResponse{...}.Serialize()` with a byte-accurate `Content-Length` |
+| Shared readiness poller | `SocketReadiness::Wait(socket, Event::READ, deadline)`, `Cancel`, `Stop` |
+| Accept loop | `Acceptor`: backlog draining, `EMFILE` back-off, connection ceiling with 503 shedding |
+| HTTP/1.1 requests | `HttpRequestReader::Read` → `HttpRequest` (typed method, target, version, headers, upgrade flag, leftover bytes) |
+| HTTP responses | `HttpResponse::Text`/`Json`/`Empty`/`Redirect` with a byte-accurate `Content-Length` |
 | WebSocket server streams | `WebSocketStream::Accept`, `Read`, `WriteText`, `Stop`, `Stopped` |
 | Socket-free protocol pieces | `HttpRequestParser`, `WebSocketHandshake::Accept`, `WebSocketProtocol` |
+| Pluggable transport | `ITransport` / `PlainTransport`; TLS is a decorator you supply, never a dependency |
+| Runtime limits | `Limits`, `Timeouts`, `ConnectionPolicy` - all configurable, no rebuild |
 | Benchmarks | `transport_benchmark`: wall-clock **and** CPU time per operation, per-core throughput |
 | Platforms | Windows (Winsock 2, `WSAPoll`, BCrypt) and Linux (`poll`, OpenSSL libcrypto), IPv4 |
 
@@ -84,6 +90,7 @@ The promise layer costs little because it does little: a wait that can be satisf
 - [Requirements](#requirements)
 - [Install instructions](#install-instructions)
 - [Quick start](#quick-start)
+- [`Server`: the one-call facade](#server-the-one-call-facade)
 - [Basic usage](#basic-usage)
 - [Quick Card](#quick-card)
 - [Socket readiness and the completion pool](#socket-readiness-and-the-completion-pool)
@@ -93,6 +100,7 @@ The promise layer costs little because it does little: a wait that can be satisf
 - [Writing HTTP responses](#writing-http-responses)
 - [WebSocket streams](#websocket-streams)
 - [Socket-free building blocks](#socket-free-building-blocks)
+- [Transport and TLS](#transport-and-tls)
 - [Limits](#limits)
 - [Lifetime and shutdown](#lifetime-and-shutdown)
 - [Error reference](#error-reference)
@@ -203,12 +211,85 @@ Minimal request handler:
 Promise<void> Hello(std::shared_ptr<transport::AsyncSocket> socket) {
 	auto const request = co_await transport::HttpRequestReader::Read(socket);
 
-	transport::HttpResponse const response{.body_ = "Hello, " + request.target_ + "\n"};
+	auto response = transport::HttpResponse::Text(
+	  transport::Status::OK, "Hello, " + request.target_ + "\n"
+	);
 	co_await socket->Write(response.Serialize());
 }
 ```
 
 A request for `/world` gets `HTTP/1.1 200 OK` with `Content-Length: 14` and the body `Hello, /world`.
+
+For anything beyond a single connection, use [`Server`](#server-the-one-call-facade) instead: it owns the listener, the thread pool, limits, deadlines, connection caps and shutdown.
+
+## `Server`: the one-call facade
+
+`Server` is the documented entry point. It creates the poller and the worker pool, binds the listener, accepts until told to stop, applies the configured limits and deadlines, keeps connections alive where the peer allows it, sheds load past the connection ceiling, and drains gracefully. A whole server is two lambdas:
+
+```cpp
+#include <jspronet/Server.h>
+
+auto config         = transport::ServerConfig{};
+config.port_        = 8080;
+config.threads_     = 4;
+
+auto server = transport::Server::Create(config);
+
+// Plain HTTP.
+server->OnRequest([](transport::Server::Request const& request) {
+	if (request.Target() == "/health") {
+		return transport::HttpResponse::Text(transport::Status::OK, "ok");
+	}
+
+	return transport::HttpResponse::Json(transport::Status::NOT_FOUND, R"({"error":"no route"})");
+});
+
+// WebSocket upgrade; returning null rejects it with 400.
+server->OnUpgrade([](transport::Server::Request const& request,
+                     std::shared_ptr<transport::AsyncSocket> socket)
+                    -> transport::WPromise<std::shared_ptr<transport::WebSocketStream>> {
+	return transport::WebSocketStream::Accept(socket, request.Raw());
+});
+
+auto const running = server->Run();     // accept loop, self-retaining
+running.WaitDone();                     // or co_await it from a coroutine
+```
+
+`ServerConfig` fields:
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `port_` | `8080` | Listen port; `0` picks an ephemeral one, readable through `server->Port()` |
+| `threads_` | `4` | Worker threads that run handlers |
+| `limits_` | `Limits::Default()` | Header, body, trailer, WebSocket and read-buffer sizes |
+| `timeouts_` | `Timeouts::Default()` | Request-header, body, write-stall, idle and total deadlines |
+| `policy_` | `ConnectionPolicy::Default()` | Connection ceiling, per-peer cap, accept back-off, 503 shedding |
+| `keep_alive_` | `true` | Reuse a connection when the peer allows it |
+
+`Request` exposes the parsed request rather than the raw struct, with case-insensitive header lookup:
+
+```cpp
+request.Method();                 // transport::Method::GET
+request.Target();                 // "/health?x=1"
+request.Header("user-agent");     // std::optional<std::string_view>
+request.Header(transport::Header::CONTENT_LENGTH);
+request.Raw();                    // the underlying HttpRequest, headers included
+```
+
+### Shutdown
+
+`Drain(deadline)` is the one call that matters. It stops accepting, marks live responses `Connection: close`, waits for in-flight exchanges up to the deadline, then force-closes whatever is left and returns how many connections that was:
+
+```cpp
+server->Drain(std::chrono::seconds{5});   // graceful
+server->Stop();                          // immediate, closes everything
+```
+
+The destructor calls `Stop()`, so a leaked `Server` still releases its sockets and threads. In-flight sessions keep the shared server state alive, so a handler cannot touch freed memory even if the `Server` handle is released first - that is why `State` is reference counted.
+
+### What `Server` does not hide
+
+The layers stay public and usable on their own: [`SocketReadiness`](#socket-readiness-and-the-completion-pool), [`Acceptor`](#listening-and-accepting), [`AsyncSocket`](#asyncsocket), [`HttpRequestReader`](#reading-http-requests) and [`WebSocketStream`](#websocket-streams). Use them when you need a custom accept strategy or you are embedding the library in an existing event loop. `Server` is a policy layer over them, not a replacement.
 
 ## Basic usage
 
@@ -504,10 +585,53 @@ WPromise<void> LogWhenReadable(transport::SocketReadiness& readiness, transport:
 
 ## Listening and accepting
 
+- **`Acceptor` is the safe way to accept.** A hand-written `Accept`-until-`INVALID` loop is unsafe in production: when the process runs out of descriptors every `accept` fails while the listener stays readable, and the loop spins at 100 % CPU. `Acceptor` turns that into a bounded back-off, counts connections, and sheds work past a ceiling.
 - `SocketPlatform::Listen(port)` creates a nonblocking IPv4 TCP listener on all interfaces with a `SOMAXCONN` backlog. On POSIX it sets `SO_REUSEADDR`, so a restarted server can bind while connections from its previous run linger in `TIME_WAIT`. Windows does not need that, and its `SO_REUSEADDR` would let other sockets take the port.
-- `Accept(listener)` returns the next connection, or `SocketPlatform::INVALID` when none is waiting. It retries interrupted calls and skips connections that were aborted or reset before being accepted. After each `Event::READ` wait, accept until it returns `INVALID`.
+- `Accept(listener)` returns the next connection, or `SocketPlatform::INVALID` when none is waiting. It retries interrupted calls and skips connections that were aborted or reset before being accepted. Prefer `Acceptor` unless you are writing your own loop.
 - Wrap native handles in `SocketPlatform::Socket`: its destructor closes the handle, `Get()` borrows it, and `Release()` transfers ownership. It is movable but not copyable.
-- Port `0` binds an ephemeral port. `JSProNet` does not report the port, so ask the operating system:
+
+```cpp
+#include <jspronet/Acceptor.h>
+
+transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
+policy.max_connections_ = 5'000;
+policy.accept_backoff_  = std::chrono::milliseconds{500};
+
+auto acceptor = transport::Acceptor{readiness, listener, policy};
+
+for (;;) {
+	// Waits for the listener, drains the whole backlog, and classifies the result.
+	auto result = co_await acceptor.WaitNext();
+
+	switch (result.outcome_) {
+		case transport::AcceptOutcome::STOPPED:
+			co_return;
+
+		case transport::AcceptOutcome::EMPTY:
+			continue;
+
+		case transport::AcceptOutcome::EXHAUSTED:
+			// Out of descriptors: sleep instead of spinning at 100 % CPU.
+			std::this_thread::sleep_for(acceptor.Backoff());
+			continue;
+
+		case transport::AcceptOutcome::CONNECTED:
+			if (result.over_limit_) {
+				// Over the ceiling: answer 503 and close, keeping the kernel backlog drained.
+				co_await Reject503(result.socket_);
+			} else {
+				Serve(result.socket_);
+			}
+			break;
+	}
+}
+```
+
+- Every accepted connection occupies a slot until `acceptor.Released()` is called, which the `Server` facade does when a session finishes. Call it yourself if you use `Acceptor` directly, or `Connections()` drifts upward and eventually everything is shed.
+- `over_limit_` means "admitted past the ceiling, answer 503 and close". The slot was already given back, so such a connection does not count in `Connections()`.
+- `Backoff()` doubles on exhaustion up to `ConnectionPolicy::accept_backoff_` and resets after a successful accept, so a transient spike recovers immediately while a persistent exhaustion costs no CPU.
+
+- Port `0` binds an ephemeral port. `SocketPlatform::Listen` does not report it; ask the operating system, or read `Server::Port()` when using the facade:
 
 ```cpp
 #include <jspronet/SocketPlatform.h>
@@ -584,30 +708,27 @@ Promise<void> EchoBytes(std::shared_ptr<transport::AsyncSocket> socket) {
 #include <jspronet/HttpRequestReader.h>
 #include <jspronet/HttpResponse.h>
 
-#include <algorithm>
-#include <cctype>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 
-// Header names are case-insensitive, but HttpRequest keeps them as received.
-std::optional<std::string_view> Header(transport::HttpRequest const& request, std::string_view name) {
-	auto const same = [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); };
-	for (auto const& [key, value] : request.headers_) {
-		if (std::ranges::equal(key, name, same)) {
-			return value;
-		}
-	}
-	return std::nullopt;
+// `HttpRequest::Get` does the case-insensitive lookup: no hand-rolled comparison needed.
+// Pass a `Header` enumerator for a well-known name, or a string for anything else.
+std::optional<std::string_view> UserAgent(transport::HttpRequest const& request) {
+	return request.Get(transport::Header::USER_AGENT);
 }
 
 // A tiny router: GET /whoami answers with the caller's User-Agent.
 transport::HttpResponse Route(transport::HttpRequest const& request) {
-	if (request.method_ == "GET" && request.target_ == "/whoami") {
-		return {.body_ = std::string{Header(request, "user-agent").value_or("unknown")}};
+	if (request.method_ == transport::Method::GET && request.target_ == "/whoami") {
+		return transport::HttpResponse::Text(
+		  transport::Status::OK, std::string{UserAgent(request).value_or("unknown")}
+		);
 	}
-	return HttpResponse::Text(transport::Status::NOT_FOUND, "no route for " + request.target_);
+	return transport::HttpResponse::Text(
+	  transport::Status::NOT_FOUND, "no route for " + request.target_
+	);
 }
 
 Promise<void> ServeRoutes(std::shared_ptr<transport::AsyncSocket> socket) {
@@ -783,18 +904,106 @@ reply frame: 12 bytes
 - `WebSocketHandshake::Accept(request)` returns the `101` response or throws `std::runtime_error`. It needs an HTTP/1.1 `GET` with one non-empty `Host`, `Upgrade: websocket`, `Connection: Upgrade`, `Sec-WebSocket-Version: 13` and a valid `Sec-WebSocket-Key`. Header names and tokens are case-insensitive.
 - `WebSocketProtocol::Feed` returns complete messages, `QueueText` frames a text message, and `TakeOutput` returns the bytes to send, including automatic pongs and close replies. `WantsInput()` becomes `false` after a close.
 
+## Transport and TLS
+
+Everything above the socket - the HTTP reader, WebSocket framing, keep-alive and the `Server` facade - talks to an **`ITransport`**, not to a raw descriptor. That is the extension point: implement two methods and the whole stack runs over your byte stream.
+
+```cpp
+#include <jspronet/Transport.h>
+
+class ITransport {
+public:
+	virtual WPromise<std::size_t> Read(std::span<char> buffer) = 0;
+	virtual WPromise<std::string> ReadString() = 0;   // sized by Limits::read_buffer_bytes_
+	virtual WPromise<void>        Write(std::span<char const> data) = 0;
+	virtual void                  Stop() noexcept = 0;
+	virtual bool                  Stopped() const noexcept = 0;
+};
+```
+
+`PlainTransport` is the default and the only implementation this library ships. It owns the descriptor, turns nonblocking `recv`/`send` plus readiness waits into those promises, and applies the configured deadlines. Adopt a connection with it, or wrap your own:
+
+```cpp
+// Default path: plain TCP, adopted from an accepted handle.
+auto transport = transport::PlainTransport::Adopt(readiness, handle);
+
+// Injection point: any ITransport, including a TLS decorator or a test double.
+auto socket = transport::AsyncSocket::Wrap(my_transport, handle);
+```
+
+### TLS without a TLS dependency
+
+There is **no TLS in this library**, by design: no OpenSSL or Schannel dependency is linked, compiled or required. A TLS transport is a decorator you supply:
+
+```cpp
+class MyTlsTransport final : public transport::ITransport {
+public:
+	MyTlsTransport(std::shared_ptr<transport::ITransport> inner, MySslSession session);
+
+	transport::WPromise<std::size_t> Read(std::span<char> buffer) override { /* SSL_read */ }
+	transport::WPromise<std::string> ReadString() override { /* same, into a reused buffer */ }
+	transport::WPromise<void>        Write(std::span<char const> data) override { /* SSL_write */ }
+	void                             Stop() noexcept override { /* SSL_shutdown, then inner->Stop() */ }
+	bool                             Stopped() const noexcept override { /* ... */ }
+};
+
+// The layer above cannot tell the difference.
+auto socket = transport::AsyncSocket::Wrap(
+  std::make_shared<MyTlsTransport>(transport::PlainTransport::Adopt(readiness, handle), session),
+  handle
+);
+```
+
+Two properties make this practical:
+
+- **`ReadString` is on the interface**, so a TLS transport decides the read size and returns *decrypted plaintext*: the HTTP layer never sees a record boundary. That is why the buffer is owned per transport instead of passed in by the caller.
+- **Deadlines stay in the inner transport**, so a TLS handshake or read that stalls is rejected by the same `Timeouts` machinery as plain TCP. Map `SSL_ERROR_WANT_READ`/`WANT_WRITE` onto the inner transport's readiness rather than blocking.
+
+For `https://` and `wss://` at the edge, terminating TLS in a reverse proxy is still the simplest deployment; the decorator above is for when you need it in-process.
+
 ## Limits
 
-| Limit | Value | When exceeded |
-| --- | --- | --- |
-| Request line and headers | 8 KiB (8192 bytes) | `HTTP request headers exceed the size limit` |
-| Request body (discarded) | 1 MiB (1048576 bytes) | `HTTP request body exceeds the size limit` |
-| Chunked trailers | 8 KiB | `HTTP request trailers exceed the size limit` |
-| `AsyncSocket::Read` | 16 KiB per call | The rest comes with the next `Read` |
-| Incoming WebSocket message | 16 MiB | Close code 1009, then `Read` resolves with `std::nullopt` |
-| Outgoing WebSocket queue | 2 MiB queued and in flight | `WriteText` rejects with `WebSocket output queue limit exceeded` |
+Every limit is **runtime configuration** through `Limits`, not a compile-time constant, so a deployment can tune them without rebuilding:
 
-These limits are compile-time constants.
+| `Limits` field | Default | Exceeded → |
+| --- | --- | --- |
+| `header_bytes_` | 8 KiB | `HTTP request headers exceed the size limit`, `ErrorCode::TOO_LARGE` |
+| `body_bytes_` | 1 MiB | `HTTP request body exceeds the size limit`, `ErrorCode::TOO_LARGE` |
+| `trailer_bytes_` | 8 KiB | `HTTP request trailers exceed the size limit` |
+| `ws_message_bytes_` | 16 MiB | Close code 1009, then `Read` resolves with `std::nullopt` |
+| `ws_output_bytes_` | 2 MiB queued and in flight | `WebSocket output queue limit exceeded` |
+| `read_buffer_bytes_` | 16 KiB | How much one `Read`/`ReadString` asks for at a time |
+
+`Limits::Default()` holds the values above; `Limits::Local()` is a smaller profile for a loopback add-on. Pass them to the `Server`, or to `HttpRequestParser`/`PlainTransport` directly:
+
+```cpp
+transport::Limits limits{};
+limits.header_bytes_ = 4 * 1024;
+
+// Per request, when using the parser directly.
+transport::HttpRequestParser parser{limits};
+
+// Per connection, through the facade.
+config.limits_ = limits;
+```
+
+### Deadlines
+
+`Timeouts` bounds each phase, which is what makes a slow or hostile peer harmless. A client that sends one byte per second still holds a connection, but the wait itself expires with `ErrorCode::TIMEOUT`:
+
+| `Timeouts` field | Default | Bounds |
+| --- | --- | --- |
+| `header_` | 10 s | Request line and header block, per request |
+| `body_` | 30 s | Reading a body once its headers arrived |
+| `write_stall_` | 30 s | A write that makes no progress (per stall, not per write) |
+| `idle_` | 60 s | An idle keep-alive connection between requests |
+| `request_` | 120 s | One request/response exchange end to end |
+
+`Timeouts::Relaxed()` multiplies every deadline by ten, for debugging sessions where a breakpoint must not close the connection. A zero duration disables that deadline.
+
+### Connection policy
+
+`ConnectionPolicy` controls admission: `max_connections_` (default 10 000), `max_per_peer_` (100), `accept_backoff_` (1 s, the ceiling for the exponential back-off), `shed_with_503_` (answer overload with 503 instead of a bare close), `keep_alive_` and `pipelining_depth_`.
 
 ## Lifetime and shutdown
 
@@ -855,12 +1064,13 @@ The remaining messages report internal failures: `HTTP parser made no progress` 
 `JSProNet` is a transport, not a web framework:
 
 - Server side only: no HTTP or WebSocket client.
-- HTTP/1.x without TLS and without HTTP/2. Put a reverse proxy in front for `https://` and `wss://`.
+- HTTP/1.x without HTTP/2. No TLS backend is shipped or linked; a TLS transport is something you implement against `ITransport`, or terminate at a reverse proxy.
 - No routing, URL decoding, query parsing, cookies or compression: `target_` and `headers_` are raw.
-- Request bodies are size-checked and discarded; there is no API to read them.
-- No keep-alive management: the application decides when to close a connection and whether to read another request.
+- Request bodies are size-checked and discarded; there is no API to read them yet. `Server::Request::ReadBody` reports the declared size and returns empty.
+- Keep-alive is managed by `Server` (idle timeout, `Connection: close` in both directions). When using `HttpRequestReader` directly, the application decides when to close a connection and whether to read another request.
 - WebSocket output is text only: no binary messages, no application pings, no extensions such as permessage-deflate, no subprotocol negotiation, and no close frame on `Stop()`.
 - IPv4 only, always bound to all interfaces.
+- One poller thread using `poll`/`WSAPoll`. There is no epoll or IOCP backend yet, so the poller is O(n) per cycle and a single thread: it fits thousands of connections, not hundreds of thousands. See the measured ceiling in [Performance](#performance).
 
 ## Performance
 

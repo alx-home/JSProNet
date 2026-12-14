@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(JSProNet LANGUAGES C CXX)
+project(JSProNet VERSION 2.0.0 LANGUAGES C CXX)
 
 include(FetchContent)
 if(NOT TARGET alx-home::jsprocpp)

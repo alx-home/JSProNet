@@ -1,0 +1,93 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased] - 2.0.0
+
+A breaking release: the API moved from free-form strings to typed enums, and the library grew the
+pieces a production server needs. See *Migrating from 1.x* below.
+
+### Added
+
+- **`Server`**: a one-call facade that owns the listener, the worker pool, keep-alive, the
+  configured limits and deadlines, the connection ceiling and graceful drain.
+  - `Server::Create(ServerConfig)` binds and returns a ready server.
+  - `OnRequest` / `OnUpgrade` install handlers; `Run()` serves until stopped.
+  - `Drain(Duration)` stops accepting, marks live responses `Connection: close`, waits for
+    in-flight exchanges, then force-closes and reports how many connections were left.
+  - `Stop()`, `Port()`, `Connections()` and `Stopped()` for the rest of the lifecycle.
+  - Server state is reference counted, so a session that outlives the handle cannot touch freed
+    memory.
+- **`Acceptor`**: a production-safe accept loop.
+  - Drains the whole backlog per cycle instead of one connection per wake-up.
+  - Classifies `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM` as `EXHAUSTED` and backs off exponentially up to
+    `ConnectionPolicy::accept_backoff_`, instead of spinning at 100 % CPU.
+  - Enforces `max_connections_`, giving the slot back and either closing the connection or handing
+    it back with `over_limit_` so the caller can answer `503`.
+  - `Released()` and `Connections()` keep the count honest.
+- **`ITransport` / `PlainTransport`**: a byte-stream seam under `AsyncSocket`.
+  - `AsyncSocket::Wrap(transport, handle)` injects any transport, so TLS, a test double or an
+    in-memory pipe is a decorator rather than a build option.
+  - `PlainTransport` is the default and only shipped implementation; it owns the descriptor and
+    reuses one receive buffer per connection.
+- **Deadlines**: `SocketReadiness::Wait(socket, event, deadline)` rejects with
+  `ErrorCode::TIMEOUT`, `SocketPlatform::Poll` takes a timeout, and `PlainTransport` applies
+  `Timeouts::header_` to reads and `Timeouts::write_stall_` to writes. This is what makes a
+  slowloris peer harmless.
+- **Runtime configuration**: `Limits`, `Timeouts` and `ConnectionPolicy` replace compile-time
+  constants, with `Limits::Default()`, `Limits::Local()`, `Timeouts::Default()` and
+  `Timeouts::Relaxed()` profiles.
+- **Typed API**: `Status` (63 codes), `Method` (llhttp's table), `Header` (28 names), `ByteLimit`,
+  `ErrorCode`.
+- **Typed errors**: `TransportError` derives from `std::runtime_error` (so existing handlers keep
+  working) and carries a switchable `Code()`; `Describe()` adds the code to the message.
+- **`HttpResponse` builders**: `Text`, `Json`, `Empty`, `Redirect`, plus `SetHeader`, `AddHeader` and
+  `SetBody`.
+- **`HttpRequest` lookups**: `Get(Header)` and `Get(name)` are case-insensitive; `WantsKeepAlive()`
+  implements the HTTP/1.1 versus 1.0 default.
+- **Robustness test suite** built from published vectors: RFC 6455 section 1.3 (the canonical
+  `Sec-WebSocket-Accept`), RFC 6455 section 4.1 (malformed keys), RFC 9112 section 5.1/6.1/6.3
+  (request smuggling and conformance shapes) and the OWASP/CERT slowloris pattern at both the
+  readiness and transport level.
+
+### Changed
+
+- `HttpResponse::status_` is a `Status` instead of the status line text. `status_text_` overrides the
+  reason phrase, `status_code_` carries a vendor code.
+- `HttpRequest::method_` is a `Method`; the raw token stays in `method_raw_`.
+- `HttpRequestParser` takes `Limits` in its constructor (defaulted, so existing code still builds).
+- `HttpResponse::Serialize` sizes the output in one allocation (452 ns to 294 ns for a 4 KiB body).
+- `WebSocketHandshake::Digest` hashes with the predefined BCrypt SHA-1 handle instead of opening a
+  provider per handshake (1.21 us to 0.78 us).
+- The poller wakes itself only when it is actually parked in `poll`, so registering N waits costs one
+  wake instead of N.
+- `AsyncSocket::Read` no longer keeps a 16 KiB zeroed stack buffer per read; the buffer lives on the
+  transport and is reused.
+
+### Fixed
+
+- `SocketReadiness` expired deadlines were defined but never collected, so an expired wait never
+  settled. The reactor loop now expires waiters before completing readiness.
+- `co_await` on a bare `Promise` is not supported by the promise library and crashed at run time.
+  Every coroutine is now split into a `Promise` body plus a `WPromise` wrapper, and only handles are
+  awaited.
+
+### Migrating from 1.x
+
+1. **Status line to enum**:
+   `response.status_ = "404 Not Found";` becomes
+   `response.status_ = transport::Status::NOT_FOUND;`
+   or, better, `transport::HttpResponse::Text(transport::Status::NOT_FOUND, "Not Found")`.
+2. **Method comparison**:
+   `request.method_ == "GET"` becomes `request.method_ == transport::Method::GET`.
+3. **Header lookup**: replace hand-rolled case-insensitive loops with
+   `request.Get(transport::Header::USER_AGENT)` or `request.Get("x-custom")`.
+4. **Error handling**: catch `transport::TransportError` and switch on `Code()` instead of matching
+   message text. `what()` is unchanged, so existing string matching still works.
+5. **Hand-rolled accept loop**: replace it with `Acceptor`, or with `Server` if you do not need a
+   custom accept strategy. A bare loop will spin at 100 % CPU once the process runs out of
+   descriptors.
+6. **Limits**: compile-time constants became `Limits` fields; pass a `Limits` to
+   `HttpRequestParser` or set `ServerConfig::limits_`.
