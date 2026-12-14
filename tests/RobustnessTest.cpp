@@ -316,6 +316,193 @@ TEST_CASE("A transport read is bounded by its configured deadline", "[robustness
       REQUIRE(failure.Code() == transport::ErrorCode::TIMEOUT);
    }
 }
+TEST_CASE("An armed read deadline holds across a trickle of readable bytes", "[robustness]") {
+   // The per-stall timeout only catches a peer that stops talking. Slowloris works by never
+   // stopping: one byte per interval keeps every `recv` succeeding and resets a per-stall wait.
+   // `SetReadDeadline` is the absolute bound that makes such a peer time out anyway, and it must
+   // fire even when the socket has bytes ready - the check precedes the receive, not only the wait.
+   Pool<true, 1>              pool{"trickle deadline pool"};
+   transport::SocketReadiness readiness{pool};
+   Pair                       pair{};
+
+   transport::Timeouts timeouts{transport::Timeouts::Default()};
+   timeouts.header_ = 2s;  // per stall: generously longer than the trickle under test
+
+   auto pipe = std::make_shared<transport::PlainTransport>(
+     readiness, pair.server_, transport::Limits::Default(), timeouts
+   );
+   pair.server_ = transport::SocketPlatform::INVALID;
+   pipe->SetReadDeadline(250ms);
+
+   auto const started   = std::chrono::steady_clock::now();
+   bool       timed_out = false;
+   while (!timed_out && (std::chrono::steady_clock::now() - started) < 5s) {
+      char const byte = 'x';
+      static_cast<void>(
+        transport::SocketPlatform::Send(pair.client_, std::span<char const>{&byte, 1})
+      );
+      std::this_thread::sleep_for(60ms);
+
+      auto       read      = pipe->ReadString();
+      auto const wait_from = std::chrono::steady_clock::now();
+      while (!read.Done() && (std::chrono::steady_clock::now() - wait_from) < 2s) {
+         std::this_thread::sleep_for(1ms);
+      }
+      REQUIRE(read.Done());
+
+      if (read.Rejected()) {
+         auto const error = read.Exception();
+         REQUIRE(error);
+         try {
+            std::rethrow_exception(error);
+         } catch (transport::TransportError const& failure) {
+            REQUIRE(failure.Code() == transport::ErrorCode::TIMEOUT);
+            timed_out = true;
+         }
+      }
+   }
+
+   auto const elapsed = std::chrono::steady_clock::now() - started;
+   REQUIRE(timed_out);
+   REQUIRE(elapsed >= 200ms);
+   REQUIRE(elapsed < 2s);
+
+   // Clearing the deadline restores ordinary reads: a connection that was bounded for one phase
+   // must not stay bounded for the next one.
+   pipe->SetReadDeadline(transport::Duration::zero());
+   char const byte = 'y';
+   static_cast<void>(
+     transport::SocketPlatform::Send(pair.client_, std::span<char const>{&byte, 1})
+   );
+   auto       fresh      = pipe->ReadString();
+   auto const fresh_from = std::chrono::steady_clock::now();
+   while (!fresh.Done() && (std::chrono::steady_clock::now() - fresh_from) < 2s) {
+      std::this_thread::sleep_for(1ms);
+   }
+   REQUIRE(fresh.Done());
+   REQUIRE(fresh.Resolved());
+   // Some trickled bytes may still sit in the socket buffer; what matters is that the read
+   // completes and carries the new byte.
+   REQUIRE(fresh.Value().ends_with('y'));
+}
+TEST_CASE("Server enforces its timeouts and body limit against slow HTTP/1.1 peers", "[server]") {
+   transport::ServerConfig config{};
+   config.port_                = 0;
+   config.timeouts_.header_    = 300ms;
+   config.timeouts_.body_      = 300ms;
+   config.timeouts_.idle_      = 300ms;
+   config.limits_.body_bytes_  = 64;
+   config.require_same_origin_ = false;
+
+   auto server = transport::Server::Create(config);
+   server->OnRequest([](transport::Server::Request const&) {
+      return transport::HttpResponse::Text(transport::Status::OK, "ok");
+   });
+   auto const running = server->Run();
+
+   auto const connect_client = [&] {
+      sockaddr_in address{};
+      address.sin_family      = AF_INET;
+      address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      address.sin_port        = htons(server->Port());
+      auto const client       = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      REQUIRE(transport::SocketPlatform::Valid(client));
+      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      return client;
+   };
+
+   auto const drain = [](transport::NativeSocket client, std::string& out, bool& closed) {
+      for (;;) {
+         std::array<char, 2048> buffer;
+         auto const             count = recv(client, buffer.data(), buffer.size(), 0);
+         if (count > 0) {
+            out.append(buffer.data(), static_cast<std::size_t>(count));
+            continue;
+         }
+
+         if (count == 0) {
+            closed = true;
+         }
+
+         return;
+      }
+   };
+
+   // Slowloris: headers trickled one byte per interval must still hit the configured header
+   // deadline. Before the transport deadline existed every byte reset the wait and this peer held
+   // the connection for as long as it liked.
+   {
+      auto const client = connect_client();
+      transport::SocketPlatform::Nonblocking(client);
+      std::string partial = "GET / HTTP/1.1\r\nHost: localhost\r\nX-Slow: ";
+      REQUIRE(send(client, partial.data(), static_cast<int>(partial.size()), 0) > 0);
+
+      std::string response{};
+      bool        closed   = false;
+      auto const  started  = std::chrono::steady_clock::now();
+      auto const  deadline = started + 4s;
+      while (!closed && std::chrono::steady_clock::now() < deadline) {
+         char const byte = 'a';
+         static_cast<void>(send(client, &byte, 1, 0));
+         std::this_thread::sleep_for(50ms);
+         drain(client, response, closed);
+      }
+
+      REQUIRE(closed);
+      REQUIRE(std::chrono::steady_clock::now() - started < 2s);
+      REQUIRE(response.find("408") != std::string::npos);
+      transport::SocketPlatform::Close(client);
+   }
+
+   // Declared body above the configured limit: refused from the headers alone, with 413, long
+   // before the body deadline and without reading any body byte.
+   {
+      auto const client = connect_client();
+      transport::SocketPlatform::Nonblocking(client);
+      std::string const request =
+        "POST /data HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n";
+      REQUIRE(send(client, request.data(), static_cast<int>(request.size()), 0) > 0);
+
+      std::string response{};
+      bool        closed   = false;
+      auto const  started  = std::chrono::steady_clock::now();
+      auto const  deadline = started + 2s;
+      while (!closed && response.find("\r\n\r\n") == std::string::npos
+             && std::chrono::steady_clock::now() < deadline) {
+         std::this_thread::sleep_for(1ms);
+         drain(client, response, closed);
+      }
+
+      REQUIRE(response.find("413") != std::string::npos);
+      REQUIRE(std::chrono::steady_clock::now() - started < 1s);
+      transport::SocketPlatform::Close(client);
+   }
+
+   // Idle keep-alive: a completed exchange followed by silence must close at the idle deadline.
+   {
+      auto const client = connect_client();
+      transport::SocketPlatform::Nonblocking(client);
+      std::string const request = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+      REQUIRE(send(client, request.data(), static_cast<int>(request.size()), 0) > 0);
+
+      std::string response{};
+      bool        closed   = false;
+      auto const  started  = std::chrono::steady_clock::now();
+      auto const  deadline = started + 3s;
+      while (!closed && std::chrono::steady_clock::now() < deadline) {
+         std::this_thread::sleep_for(5ms);
+         drain(client, response, closed);
+      }
+
+      REQUIRE(response.find("200 OK") != std::string::npos);
+      REQUIRE(closed);
+      REQUIRE(std::chrono::steady_clock::now() - started >= 250ms);
+      transport::SocketPlatform::Close(client);
+   }
+
+   server->Stop();
+   running.WaitDone();
+}
 TEST_CASE("A silent peer cannot hold a socket wait open forever", "[robustness]") {
    // The slowloris shape at the readiness level: a registered wait with a deadline must be
    // rejected even though the peer never sends a byte and nothing becomes readable.

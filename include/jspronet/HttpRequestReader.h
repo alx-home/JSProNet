@@ -30,6 +30,7 @@ SOFTWARE.
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace transport {
@@ -57,18 +58,29 @@ public:
     *        does by default.
     * @param prefix Bytes already received for this request, consumed before anything is read from
     *        the socket.
+    * @param limits Size limits applied while parsing: header block, body and trailers. Pass the
+    *        server's `Limits`, or the parser falls back to `Limits::Default()` and a configured
+    *        smaller body limit is never enforced on this path.
+    * @param timeouts When set, the request is bounded as a whole: `idle_` bounds the wait for its
+    *        first byte, `header_` the time from that byte to a complete header block, `body_` the
+    *        time to a complete body, and `request_` caps both from the first byte. Without it the
+    *        transport's per-stall timeout is the only bound, which a peer trickling one byte per
+    *        stall can evade indefinitely - a caller serving untrusted peers should pass its
+    *        `Timeouts`.
     *
     * @return The complete request, body included.
     *
     * @note A pipelined peer sends several requests in one segment, so the bytes after the first
     *       request's body are not garbage: they belong to the next request and must be handed back
     *       as `prefix` on the following call. Dropping them stalls the peer for ever.
-    * @note Rejects with `std::system_error`/`TransportError` on EOF or a parse error.
+    * @note Rejects with `std::system_error`/`TransportError` on EOF, a parse error or a deadline.
     */
    static WPromise<HttpRequest> Read(
      std::shared_ptr<AsyncSocket> socket,
      ContinueHandler              on_continue = {},
-     std::string                  prefix      = {}
+     std::string                  prefix      = {},
+     Limits                       limits      = Limits::Default(),
+     std::optional<Timeouts>      timeouts    = std::nullopt
    );
 
 private:
@@ -102,8 +114,13 @@ private:
    );
 
    /** @brief Keep the socket and incremental parser alive across read suspensions. */
-   static Promise<HttpRequest>
-   ReadImpl(std::shared_ptr<AsyncSocket> socket, ContinueHandler on_continue, std::string prefix);
+   static Promise<HttpRequest> ReadImpl(
+     std::shared_ptr<AsyncSocket> socket,
+     ContinueHandler              on_continue,
+     std::string                  prefix,
+     Limits                       limits,
+     std::optional<Timeouts>      timeouts
+   );
 };
 
 }  // namespace transport

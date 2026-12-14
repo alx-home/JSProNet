@@ -320,6 +320,18 @@ private:
          self.request_.major_   = parser->http_major;
          self.request_.minor_   = parser->http_minor;
          self.request_.upgrade_ = parser->upgrade != 0;
+
+         // A declared Content-Length beyond the limit is refused before the body arrives: waiting
+         // for the bytes would make the server read (and buffer) up to its limit on behalf of a
+         // peer that announced a request it can never be allowed to send, and a peer that never
+         // sends them would hold the connection until the body deadline.
+         if (
+           (parser->flags & F_CONTENT_LENGTH) != 0
+           && parser->content_length > self.limits_.body_bytes_
+         ) {
+            throw TransportError{ErrorCode::TOO_LARGE, "HTTP request body exceeds the size limit"};
+         }
+
          self.headers_complete_ = true;
 
          return 0;

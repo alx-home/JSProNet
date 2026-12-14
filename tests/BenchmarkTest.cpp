@@ -42,9 +42,12 @@ SOFTWARE.
 #   include <format>
 #endif
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -59,10 +62,14 @@ SOFTWARE.
 
 #ifdef _WIN32
 #   include <ws2tcpip.h>
+
+#   include <windows.h>
 #else
 #   include <time.h>
 
 #   include <arpa/inet.h>
+#   include <sched.h>
+#   include <sys/resource.h>
 #   include <sys/socket.h>
 #endif
 
@@ -476,6 +483,48 @@ SerializeOnce() {
    return MakeResponse().Serialize().size();
 }
 
+/** @brief 4 KiB source for the memory-bandwidth reference row, filled so the bytes are not all
+ * zero. */
+alignas(64) std::array<char, 4096> g_copy_source = [] {
+   std::array<char, 4096> source{};
+   for (std::size_t i = 0; i < source.size(); ++i) {
+      source[i] = static_cast<char>((i * 31) + 7);
+   }
+
+   return source;
+}();
+
+/** @brief 4 KiB destination for the memory-bandwidth reference row. */
+alignas(64) std::array<char, 4096> g_copy_destination{};
+
+/**
+ * @brief Length handed to `memcpy`, read through a volatile so the compiler cannot see 4096.
+ *
+ * With a constant size the compiler inlines `memcpy` and, because only two bytes of the result are
+ * read back, is free to keep those two stores and drop the other 4094 - which turns a bandwidth
+ * reference into a 16 ns measurement of nothing. An opaque length forces the real copy.
+ */
+volatile std::size_t g_copy_size = 4096;
+
+/**
+ * @brief Copy 4 KiB with `std::memcpy`: the same bytes `SerializeOnce` copies, without the rest.
+ *
+ * This is the roofline reference for the `Serialize` row. Serializing a 4 KiB body is an allocation
+ * plus a copy of the body plus a few dozen bytes of header, so the copy of the same 4 KiB in the
+ * same process bounds how fast serializing can possibly be on this machine, whatever its memory
+ * bandwidth. Reading two of the copied bytes back through a volatile access keeps the copy
+ * observable and stops the compiler from treating it as dead stores.
+ */
+std::size_t
+CopyBodyOnce() {
+   auto const size = static_cast<std::size_t>(g_copy_size);
+   std::memcpy(g_copy_destination.data(), g_copy_source.data(), size);
+
+   auto const* const volatile observed = g_copy_destination.data();
+   return static_cast<std::size_t>(static_cast<unsigned char>(observed[0]))
+          + static_cast<std::size_t>(static_cast<unsigned char>(observed[4095]));
+}
+
 /** @brief Await one promise, so the coroutine plumbing is part of the measured body. */
 Promise<void>
 AwaitInner(WPromise<void> inner) {
@@ -597,6 +646,8 @@ struct CpuTiming {
    std::chrono::nanoseconds process_{};
    /** @brief CPU time charged to the calling thread only. */
    std::chrono::nanoseconds thread_{};
+   /** @brief Effective clock of the measuring core while the body ran, in GHz. */
+   double ghz_{};
    /** @brief Number of measured iterations. */
    std::size_t iterations_{};
 };
@@ -661,6 +712,265 @@ ThreadCpuTime() noexcept {
 #endif
 }
 
+// --- CPU-independent measurement ----------------------------------------------------------------
+//
+// A wall time in nanoseconds means different things on different machines: it depends on the clock
+// the core is running at when the row executes (turbo, power state, performance core or not) and on
+// which core the thread lands. The benchmark limits the second by pinning the measuring thread to
+// one performance core for the lifetime of the binary, and removes the first by calibrating the
+// effective clock in the process and publishing the work in cycles next to the time. A cycle count
+// survives a slower or faster CPU; only the microarchitecture and the kernel remain in the
+// syscall rows, which is why the ratios between rows are what generalises there.
+
+/** @brief Logical CPU the measuring thread is pinned to, or `UNPINNED` when pinning failed. */
+constexpr std::uint32_t UNPINNED          = 0xFFFFFFFFu;
+std::uint32_t           g_measurement_cpu = UNPINNED;
+
+#ifdef _WIN32
+/**
+ * @brief Logical CPU on the most performant core class the OS reports.
+ *
+ * `GetLogicalProcessorInformationEx` tags each physical core with an `EfficiencyClass`; on a hybrid
+ * CPU (P-cores and E-cores) the performance cores carry the higher value. Among equal cores the
+ * last one wins, so CPU 0 - which usually takes the timer and interrupt load - is avoided. Only
+ * processor group 0 is considered: an affinity mask cannot cross groups and a machine that needs
+ * several is outside what this benchmark addresses.
+ */
+std::uint32_t
+SelectPerformanceCpu() noexcept {
+   DWORD needed = 0;
+   static_cast<void>(GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &needed));
+   if (needed == 0) {
+      return 0;
+   }
+
+   std::vector<std::byte> buffer(needed);
+   if (!GetLogicalProcessorInformationEx(
+         RelationProcessorCore,
+         reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()),
+         &needed
+       )) {
+      return 0;
+   }
+
+   std::uint32_t best_cpu{0};
+   BYTE          best_class{0};
+   bool          have_best{false};
+   for (DWORD offset = 0; offset < needed;) {
+      auto const* entry =
+        reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX const*>(buffer.data() + offset);
+      if (entry->Size == 0) {
+         break;
+      }
+
+      if (entry->Relationship == RelationProcessorCore) {
+         auto const& processor = entry->Processor;
+         for (WORD group = 0; group < processor.GroupCount; ++group) {
+            if (processor.GroupMask[group].Group != 0) {
+               continue;
+            }
+
+            auto const    mask = processor.GroupMask[group].Mask;
+            std::uint32_t bit{0};
+            while (bit < 8 * sizeof(mask) && ((mask >> bit) & DWORD_PTR{1}) == 0) {
+               ++bit;
+            }
+
+            if (bit == 8 * sizeof(mask)) {
+               continue;
+            }
+
+            // `>=` rather than `>` on purpose: among cores of the same class the last one wins,
+            // which keeps the thread off CPU 0, where much of the boot-time and timer interrupt
+            // work is routed.
+            if (!have_best || processor.EfficiencyClass >= best_class) {
+               have_best  = true;
+               best_class = processor.EfficiencyClass;
+               best_cpu   = bit;
+            }
+         }
+      }
+
+      offset += entry->Size;
+   }
+
+   return best_cpu;
+}
+#else
+/**
+ * @brief Scheduler capacity of one CPU as sysfs reports it, or -1 when it is not exposed.
+ *
+ * Heterogeneous systems (big.LITTLE, recent Intel hybrids) publish a relative capacity per CPU,
+ * larger meaning faster. A uniform or virtualised system has no such file, which simply means no
+ * core is preferred.
+ */
+long
+CpuCapacity(int cpu) noexcept {
+   char path[96]{};
+   std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
+   std::FILE* const file = std::fopen(path, "r");
+   if (!file) {
+      return -1;
+   }
+
+   long value = -1;
+   if (std::fscanf(file, "%ld", &value) != 1) {
+      value = -1;
+   }
+
+   std::fclose(file);
+   return value;
+}
+#endif
+
+/** @brief Pin the calling thread to the preferred CPU and raise its priority, best effort. */
+std::uint32_t
+PinMeasurementThread() noexcept {
+#ifdef _WIN32
+   auto const cpu  = SelectPerformanceCpu();
+   auto const mask = DWORD_PTR{1} << cpu;
+   if (SetThreadAffinityMask(GetCurrentThread(), mask) == 0) {
+      return UNPINNED;
+   }
+
+   static_cast<void>(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST));
+   return cpu;
+#else
+   cpu_set_t allowed{};
+   CPU_ZERO(&allowed);
+   if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+      return UNPINNED;
+   }
+
+   int  chosen{-1};
+   long capacity{-1};
+   for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+      if (!CPU_ISSET(cpu, &allowed)) {
+         continue;
+      }
+
+      // As on Windows, the last CPU of the best capacity wins: CPU 0 takes most of the timer and
+      // device interrupts on a native Linux host.
+      auto const current = CpuCapacity(cpu);
+      if (chosen < 0 || current >= capacity) {
+         chosen   = cpu;
+         capacity = current;
+      }
+   }
+
+   if (chosen < 0) {
+      return UNPINNED;
+   }
+
+   cpu_set_t set{};
+   CPU_ZERO(&set);
+   CPU_SET(chosen, &set);
+   if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+      return UNPINNED;
+   }
+
+   // Lowering the nice value usually needs a privilege; when it is refused the thread stays at
+   // normal priority, which only costs some preemption noise.
+   static_cast<void>(setpriority(PRIO_PROCESS, 0, -5));
+   return static_cast<std::uint32_t>(chosen);
+#endif
+}
+
+/**
+ * @brief Pins the main thread before Catch2 runs any benchmark on it.
+ *
+ * A static object rather than a call at the top of each test, because the catch2 `BENCHMARK` rows
+ * run on the same thread and benefit from the same placement.
+ */
+struct MeasurementThreadSetup {
+   /** @brief Pin the thread and remember where it landed. */
+   MeasurementThreadSetup() noexcept { g_measurement_cpu = PinMeasurementThread(); }
+};
+
+[[maybe_unused]] MeasurementThreadSetup const MEASUREMENT_THREAD_SETUP{};
+
+// One calibration step is a dependent multiply-add on a 64-bit state: `imul` (3 cycles) then
+// `add` (1 cycle) on x86-64, and one `madd` (3 cycles) on AArch64. The recurrence cannot be folded
+// into a closed form, so the loop really executes every step, and its latency is a property of the
+// instruction rather than of the clock - which is what makes it a clock probe.
+#if defined(__aarch64__) || defined(_M_ARM64)
+constexpr double CYCLES_PER_CHAIN_STEP = 3.0;
+#else
+constexpr double CYCLES_PER_CHAIN_STEP = 4.0;
+#endif
+constexpr std::uint64_t CHAIN_MULTIPLIER = 6364136223846793005ULL;
+constexpr std::uint64_t CHAIN_INCREMENT  = 1442695040888963407ULL;
+
+/**
+ * @brief Advance the dependent chain by `steps` multiply-adds.
+ *
+ * The loop carries a register dependency, so it is limited by latency and not by issue width; the
+ * compiler cannot vectorise it, unroll it into independent lanes or compute a closed form.
+ */
+JSPRONET_BENCH_NOINLINE std::uint64_t
+ChainSteps(std::uint64_t state, std::uint64_t steps) noexcept {
+   for (std::uint64_t i = 0; i < steps; ++i) {
+      state = (state * CHAIN_MULTIPLIER) + CHAIN_INCREMENT;
+   }
+
+   return state;
+}
+
+/** @brief Keeps the chain result observable so the compiler cannot drop the loop. */
+volatile std::uint64_t g_chain_sink{0};
+
+/**
+ * @brief Effective clock of the measuring core right now, in GHz.
+ *
+ * The wall clock knows nothing about turbo, power saving or which core class the thread landed on;
+ * a dependent chain knows only its own latency. Timing a fixed number of chain steps therefore
+ * returns the frequency the core is actually running at, which is what turns a time into a cycle
+ * count that means the same on a 3 GHz laptop and a 6 GHz desktop. The warm-up lets a power-saving
+ * clock ramp and the instruction cache fill before the window is measured.
+ */
+double
+CalibrateClock() noexcept {
+   constexpr std::uint64_t BATCH  = 1u << 16;
+   constexpr auto          WARMUP = 5ms;
+   constexpr auto          WINDOW = 20ms;
+
+   auto       state      = std::uint64_t{0x243F6A8885A308D3ULL};
+   auto const warm_start = std::chrono::steady_clock::now();
+   do {
+      state = ChainSteps(state, BATCH);
+   } while (std::chrono::steady_clock::now() - warm_start < WARMUP);
+
+   auto const               start = std::chrono::steady_clock::now();
+   std::uint64_t            steps = 0;
+   std::chrono::nanoseconds elapsed{};
+   do {
+      state = ChainSteps(state, BATCH);
+      steps += BATCH;
+      elapsed = std::chrono::steady_clock::now() - start;
+   } while (elapsed < WINDOW);
+
+   g_chain_sink = state;
+
+   auto const nanoseconds = static_cast<double>(elapsed.count());
+   return nanoseconds > 0.0 ? static_cast<double>(steps) * CYCLES_PER_CHAIN_STEP / nanoseconds
+                            : 0.0;
+}
+
+/** @brief Print where the measuring thread ran and the effective clock it is calibrated against. */
+void
+ReportClock() {
+   auto const ghz = CalibrateClock();
+   Catch::cout() << "measurement thread ";
+   if (g_measurement_cpu == UNPINNED) {
+      Catch::cout() << "not pinned";
+   } else {
+      Catch::cout() << "pinned to logical CPU " << g_measurement_cpu;
+   }
+
+   Catch::cout() << std::fixed << std::setprecision(2) << ", clock " << ghz << " GHz"
+                 << " (cycles = wall ns x clock)\n";
+}
+
 /**
  * @brief Time a body until CPU accounting is well above the clock's granularity.
  *
@@ -678,6 +988,10 @@ MeasureCpu(std::function<void()> const& body) {
    constexpr auto MINIMUM_CPU  = 60ms;
    constexpr auto MAXIMUM_WALL = 4s;
 
+   // Calibrate right before the loop, on the core the loop is about to run on: the frequency can
+   // differ from one row to the next (thermal drift, a different turbo state), and the cycle count
+   // is only meaningful against the clock that was actually in force while the row ran.
+   auto const ghz            = CalibrateClock();
    auto const process_before = ProcessCpuTime();
    auto const thread_before  = ThreadCpuTime();
    auto const wall_before    = std::chrono::steady_clock::now();
@@ -694,7 +1008,15 @@ MeasureCpu(std::function<void()> const& body) {
    timing.wall_    = std::chrono::steady_clock::now() - wall_before;
    timing.process_ = ProcessCpuTime() - process_before;
    timing.thread_  = ThreadCpuTime() - thread_before;
+   timing.ghz_     = ghz;
    return timing;
+}
+
+/** @brief Wall time of one iteration (or one unit of it) in nanoseconds. */
+double
+PerIterationNs(CpuTiming const& timing, std::size_t units = 1) noexcept {
+   return static_cast<double>(timing.wall_.count())
+          / (static_cast<double>(timing.iterations_) * static_cast<double>(units));
 }
 
 /** @brief Print one CPU-measurement row, normalised per iteration and per unit of work. */
@@ -708,25 +1030,28 @@ ReportCpuRow(std::string_view name, CpuTiming const& timing, std::size_t units =
    auto const wall    = per_iteration(timing.wall_);
    auto const process = per_iteration(timing.process_);
    auto const thread  = per_iteration(timing.thread_);
+   auto const cycles  = wall * timing.ghz_;
    auto const per_core =
      process > 0 ? 1e9 / process : 0.0;  // operations one fully busy core can sustain
 
    Catch::cout() << std::left << std::setw(42) << name << std::right << std::fixed
                  << std::setprecision(1) << std::setw(12) << wall << std::setw(12) << process
                  << std::setprecision(2) << std::setw(10) << (wall > 0 ? process / wall : 0.0)
-                 << std::setprecision(1) << std::setw(12) << thread << std::setprecision(0)
-                 << std::setw(14) << per_core << '\n';
+                 << std::setprecision(1) << std::setw(12) << thread << std::setw(12) << cycles
+                 << std::setprecision(0) << std::setw(14) << per_core << '\n';
 }
 
-/** @brief Print the header that ReportCpuRow() aligns to. */
+/** @brief Print where the thread ran, then the header that ReportCpuRow() aligns to. */
 void
 ReportCpuHeader() {
+   ReportClock();
    Catch::cout() << std::left << std::setw(42) << "benchmark" << std::right << std::setw(12)
                  << "wall ns" << std::setw(12) << "cpu ns" << std::setw(10) << "cpu/wall"
-                 << std::setw(12) << "thread ns" << std::setw(14) << "ops/core-s" << '\n';
+                 << std::setw(12) << "thread ns" << std::setw(12) << "cycles" << std::setw(14)
+                 << "ops/core-s" << '\n';
 }
 
-/** @brief Print one promise-layer row: time, CPU and the allocations the operation performed. */
+/** @brief Print one promise-layer row: time, cycles, CPU and the allocations the operation did. */
 void
 ReportPromiseRow(std::string_view name, CpuTiming const& timing, AllocationCount counts) {
    auto const per_iteration = [&](std::chrono::nanoseconds total) {
@@ -735,12 +1060,24 @@ ReportPromiseRow(std::string_view name, CpuTiming const& timing, AllocationCount
 
    auto const wall    = per_iteration(timing.wall_);
    auto const process = per_iteration(timing.process_);
+   auto const cycles  = wall * timing.ghz_;
 
    Catch::cout() << std::left << std::setw(42) << name << std::right << std::fixed
                  << std::setprecision(1) << std::setw(12) << wall << std::setw(12) << process
                  << std::setprecision(2) << std::setw(10) << (wall > 0 ? process / wall : 0.0)
-                 << std::setprecision(1) << std::setw(8) << static_cast<double>(counts.allocations_)
-                 << std::setw(9) << static_cast<double>(counts.bytes_) << '\n';
+                 << std::setprecision(1) << std::setw(12) << cycles << std::setw(8)
+                 << static_cast<double>(counts.allocations_) << std::setw(9)
+                 << static_cast<double>(counts.bytes_) << '\n';
+}
+
+/** @brief Print where the thread ran, then the header that ReportPromiseRow() aligns to. */
+void
+ReportPromiseHeader() {
+   ReportClock();
+   Catch::cout() << std::left << std::setw(42) << "operation" << std::right << std::setw(12)
+                 << "wall ns" << std::setw(12) << "cpu ns" << std::setw(10) << "cpu/wall"
+                 << std::setw(12) << "cycles" << std::setw(8) << "allocs" << std::setw(9) << "bytes"
+                 << '\n';
 }
 
 }  // namespace
@@ -836,9 +1173,27 @@ TEST_CASE("CPU usage per operation", "[cpu][benchmark]") {
    ReportCpuRow("WebSocketProtocol::QueueText, 1 KiB", MeasureCpu([] {
                    static_cast<void>(QueueTextOnce());
                 }));
-   ReportCpuRow("HttpResponse::Serialize, 4 KiB body", MeasureCpu([] {
-                   static_cast<void>(SerializeOnce());
-                }));
+   auto const serialize = MeasureCpu([] {
+      static_cast<void>(SerializeOnce());
+   });
+   ReportCpuRow("HttpResponse::Serialize, 4 KiB body", serialize);
+
+   // The same 4 KiB through a plain memcpy, so the Serialize figure can be read against the
+   // fastest copy this machine can do rather than against an absolute number.
+   auto const copy = MeasureCpu([] {
+      static_cast<void>(CopyBodyOnce());
+   });
+   ReportCpuRow("memcpy, 4 KiB (bandwidth reference)", copy);
+
+   auto const serialize_ns = PerIterationNs(serialize);
+   auto const copy_ns      = PerIterationNs(copy);
+   Catch::cout() << "Serialize is " << std::fixed << std::setprecision(2)
+                 << (copy_ns > 0.0 ? serialize_ns / copy_ns : 0.0)
+                 << "x a plain memcpy of the same 4 KiB (memcpy at " << std::setprecision(1)
+                 << (copy_ns > 0.0 ? (4096.0 * 1e9) / (copy_ns * 1073741824.0) : 0.0)
+                 << " GiB/s; Serialize at " << std::setprecision(1)
+                 << (serialize_ns > 0.0 ? (4096.0 * 1e9) / (serialize_ns * 1073741824.0) : 0.0)
+                 << " GiB/s)\n";
 
 #if JSPRONET_HAS_COMPRESSION
    // Content coding, reported both ways: the ratio is what the client stops downloading, the time
@@ -1100,9 +1455,7 @@ TEST_CASE("JSProCpp promise layer", "[promise][benchmark]") {
    }
 
    Catch::cout() << "\nJSProCpp promise layer, per operation\n";
-   Catch::cout() << std::left << std::setw(42) << "operation" << std::right << std::setw(12)
-                 << "wall ns" << std::setw(12) << "cpu ns" << std::setw(10) << "cpu/wall"
-                 << std::setw(8) << "allocs" << std::setw(9) << "bytes" << '\n';
+   ReportPromiseHeader();
 
    ReportPromiseRow(
      "Create + resolve, no waiter",

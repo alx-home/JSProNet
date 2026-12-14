@@ -32,6 +32,7 @@ SOFTWARE.
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -100,6 +101,23 @@ public:
     *       awaits the parts in order from the calling transport, so it holds a reference to it.
     */
    virtual WPromise<void> WriteMany(std::span<std::span<char const> const> parts) noexcept(false);
+
+   /**
+    * @brief Bound every following read by one overall deadline instead of one per stall.
+    *
+    * The per-read timeout only closes a peer that goes completely silent; a peer that trickles one
+    * header byte per second keeps resetting it and can hold a connection open for ever. A server
+    * that wants a request header block to arrive within a fixed time arms this with that time:
+    * the transport then refuses every read once the deadline has passed, however much slow traffic
+    * arrived in the meantime.
+    *
+    * @param budget Time from now the upcoming reads must finish within; zero or negative removes
+    *               the overall bound and restores the per-stall timeout.
+    *
+    * @note A transport that does not override this keeps the previous per-call behaviour, so
+    *       wrapping transports and test doubles remain source compatible.
+    */
+   virtual void SetReadDeadline(Duration budget) noexcept { static_cast<void>(budget); }
 
    /** @brief Reject outstanding and future operations. Safe to call repeatedly. */
    virtual void Stop() noexcept = 0;
@@ -224,6 +242,9 @@ public:
     */
    WPromise<void> WriteMany(std::span<std::span<char const> const> parts) noexcept(false) override;
 
+   /** @brief Bound following reads by one absolute deadline; zero clears it. */
+   void SetReadDeadline(Duration budget) noexcept override;
+
    /** @brief Cancel pending waits and refuse further I/O. */
    void Stop() noexcept override;
 
@@ -316,6 +337,8 @@ private:
    Timeouts          timeouts_{};
    std::mutex        mutex_{};
    std::atomic<bool> stopped_{false};
+   /** @brief Absolute end of the overall read deadline, when one is armed; guarded by `mutex_`. */
+   std::optional<std::chrono::steady_clock::time_point> read_deadline_{};
 
    /**
     * @brief Receive buffer used by `ReadString()`, allocated once per connection.

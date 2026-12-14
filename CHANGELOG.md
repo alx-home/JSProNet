@@ -83,6 +83,21 @@ pieces a production server needs. See *Migrating from 1.x* below.
   loopback, in HTTP keep-alive or WebSocket echo mode, and asserts on served counts, metric
   agreement, resident-memory stability, descriptor release and clean drain.
 - **`stress.yml`**: nightly fuzzing plus both soak modes, kept out of the pull-request path.
+- **External security stress suite**: `scripts/security-stress.sh` starts the new `security_server`
+  target (a hardened HTTP/1.1 + h2c + WebSocket + static-files server) on loopback and points
+  third-party tools at it - `h2spec`, `h2load`, `slowhttptest`, `websocat`, `nikto`, `nmap`, `curl`
+  and the raw-socket probes in `scripts/security_probes.py` - then reports pass/fail with every
+  tool's raw output. `.github/workflows/security.yml` runs it on pull requests and pushes.
+- **`AsyncSocket::SetReadDeadline` / `ITransport::SetReadDeadline`**: an overall read deadline that
+  applies across reads instead of per stall. `PlainTransport` and `IocpTransport` enforce it; the
+  default implementation is a no-op so external transports still build. `HttpRequestReader::Read`
+  uses it to enforce `idle_`, `header_`, `body_` and `request_` as phase totals when the caller
+  supplies its `Timeouts`.
+- **Clock-independent benchmark rows**: `transport_benchmark` pins its measuring thread to a
+  performance core for the lifetime of the process, calibrates the effective core frequency in
+  process with a dependent multiply-add chain, and prints a `cycles` column (`wall ns x GHz`) next
+  to the nanoseconds in the `[cpu]` and promise tables. A `memcpy` of the same 4 KiB is reported as
+  a roofline reference for `HttpResponse::Serialize`, with the ratio printed explicitly.
 
 ### Changed
 
@@ -90,6 +105,9 @@ pieces a production server needs. See *Migrating from 1.x* below.
   reason phrase, `status_code_` carries a vendor code.
 - `HttpRequest::method_` is a `Method`; the raw token stays in `method_raw_`.
 - `HttpRequestParser` takes `Limits` in its constructor (defaulted, so existing code still builds).
+- `HttpRequestReader::Read` takes an optional `Limits` (defaulted) and `std::optional<Timeouts>`
+  after `prefix`; callers that omit them keep the previous per-stall behaviour. `Server` passes
+  both its configured `Limits` and its `Timeouts`.
 - `HttpResponse::Serialize` sizes the output in one allocation (452 ns to 294 ns for a 4 KiB body).
 - `WebSocketHandshake::Digest` hashes with the predefined BCrypt SHA-1 handle instead of opening a
   provider per handshake (1.21 us to 0.78 us).
@@ -100,6 +118,28 @@ pieces a production server needs. See *Migrating from 1.x* below.
 
 ### Fixed
 
+- **A trickling peer could hold an HTTP/1.1 connection indefinitely.** `Timeouts::header_` was applied
+  as a per-stall timeout on each wait for readability, so a slowloris sending one byte per second
+  kept every read succeeding and never hit it. Reads now also honour an absolute `SetReadDeadline`
+  armed by `HttpRequestReader` with the remaining budget, checked before the receive as well as on
+  the wait. Found by `slowhttptest` in the new external security stress suite (modes `-H`, `-B`,
+  `-R` left 50/50 connections open; all are now closed by the server).
+- **`Timeouts::body_`, `idle_` and `request_` were documented but never enforced on `Server`.** The
+  reader now switches from the header phase to the body phase when the header block completes,
+  bounds the wait for the next request on a keep-alive connection by `idle_`, and caps both by the
+  remaining `request_` budget. `SecurityServer`'s slow-body and idle probes and the `RobustnessTest`
+  cases cover each phase.
+- **`Server` ignored `config.limits_` on the HTTP/1.1 path.** `HttpRequestReader::Read` built its
+  parser with `Limits::Default()`, so a server configured with a 64 KiB body limit still accepted
+  bodies up to 1 MiB (and used the default header limit). It now receives the server's limits.
+- **An oversized `Content-Length` was only refused once body bytes arrived.** The parser now rejects
+  a declared length beyond `body_bytes_` as soon as the header block completes, with `413`,
+  before reading or buffering any body byte; a peer announcing an upload it can never send no
+  longer holds the connection until the body deadline.
+- **An HTTP/2 `HEADERS` frame with a decreasing stream identifier was ignored instead of failing
+  the connection.** nghttp2 is deliberately conservative there; the driver now scans frame headers
+  and terminates the session with `GOAWAY(PROTOCOL_ERROR)` when a new stream id does not exceed the
+  highest seen, while leaving trailers on existing streams alone. h2spec 5.1.1 #2 now passes.
 - **The benchmark's CPU-counter self-check could fail on a healthy machine.** It asserted that a
   50 ms sleep charges under 15 ms of CPU, but Windows accounts CPU in 15.625 ms ticks, so a run that
   straddled one tick was charged exactly 15.625 ms and the whole `[cpu]`/compression pass aborted.

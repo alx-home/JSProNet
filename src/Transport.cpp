@@ -140,6 +140,18 @@ PlainTransport::ReadStringImpl(std::shared_ptr<PlainTransport> self) {
    co_return std::string{self->read_buffer_.data(), count};
 }
 
+void
+PlainTransport::SetReadDeadline(Duration budget) noexcept {
+   std::scoped_lock lock{mutex_};
+   if (budget <= Duration::zero()) {
+      read_deadline_.reset();
+      return;
+   }
+
+   read_deadline_ =
+     readiness_.Now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(budget);
+}
+
 Promise<std::size_t>
 PlainTransport::ReadImpl(std::shared_ptr<PlainTransport> self, std::span<char> buffer) {
    for (;;) {
@@ -148,6 +160,13 @@ PlainTransport::ReadImpl(std::shared_ptr<PlainTransport> self, std::span<char> b
          std::scoped_lock lock{self->mutex_};
          if (self->stopped_.load()) {
             throw TransportError{ErrorCode::STOPPED, "Socket is stopped"};
+         }
+
+         // Checked before the receive, not only when the socket would block: a peer trickling one
+         // byte per second keeps `recv` succeeding, and a deadline consulted only on the waiting
+         // path would never fire for it.
+         if (self->read_deadline_ && self->readiness_.Now() >= *self->read_deadline_) {
+            throw TransportError{ErrorCode::TIMEOUT, "Read exceeded its deadline"};
          }
 
          auto const count = SocketPlatform::Receive(self->socket_, buffer);
@@ -164,9 +183,11 @@ PlainTransport::ReadImpl(std::shared_ptr<PlainTransport> self, std::span<char> b
             throw std::system_error(error, std::system_category(), "socket receive");
          }
 
-         ready.emplace(self->readiness_.Wait(
-           self->socket_, SocketReadiness::Event::READ, self->Deadline(self->timeouts_.header_)
-         ));
+         auto const deadline =
+           self->read_deadline_.value_or(self->Deadline(self->timeouts_.header_));
+         ready.emplace(
+           self->readiness_.Wait(self->socket_, SocketReadiness::Event::READ, deadline)
+         );
       }
       co_await *ready;
    }

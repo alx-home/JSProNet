@@ -1069,19 +1069,21 @@ transport::HttpRequestParser parser{limits};
 config.limits_ = limits;
 ```
 
+`Server` passes `config.limits_` to the reader, so every field applies to HTTP/1.1 requests served through the facade. A `Content-Length` beyond `body_bytes_` is refused with `413` as soon as the header block completes, before a single body byte is read or buffered; a chunked body is cut off as it crosses the limit.
+
 ### Deadlines
 
-`Timeouts` bounds each phase, which is what makes a slow or hostile peer harmless. A client that sends one byte per second still holds a connection, but the wait itself expires with `ErrorCode::TIMEOUT`:
+`Timeouts` bounds each phase **as a whole**, which is what makes a slow or hostile peer harmless. A per-stall timeout alone is not enough: a client that trickles one header byte per interval keeps every `recv` alive and resets the wait. `HttpRequestReader::Read` therefore arms `AsyncSocket::SetReadDeadline` (forwarded to `ITransport::SetReadDeadline`) with what is left of the phase on every read, and the transport rejects the read even when bytes are ready once the absolute deadline has passed:
 
 | `Timeouts` field | Default | Bounds |
 | --- | --- | --- |
-| `header_` | 10 s | Request line and header block, per request |
-| `body_` | 30 s | Reading a body once its headers arrived |
+| `header_` | 10 s | From the first byte of a request to a complete header block, per request |
+| `body_` | 30 s | From a complete header block to a complete body |
 | `write_stall_` | 30 s | A write that makes no progress (per stall, not per write) |
-| `idle_` | 60 s | An idle keep-alive connection between requests |
-| `request_` | 120 s | One request/response exchange end to end |
+| `idle_` | 60 s | The wait for the first byte of the next request on a keep-alive connection |
+| `request_` | 120 s | From the first byte of a request to a complete body, capping both phases |
 
-`Timeouts::Relaxed()` multiplies every deadline by ten, for debugging sessions where a breakpoint must not close the connection. A zero duration disables that deadline.
+`Timeouts::Relaxed()` multiplies every deadline by ten, for debugging sessions where a breakpoint must not close the connection. A zero duration disables that deadline. The `Server` facade passes its `Limits` and `Timeouts` to `HttpRequestReader::Read`; a caller driving the reader directly should pass them too, or only the transport's per-stall bound applies. The per-phase deadlines are enforced on the HTTP/1.1 path; on HTTP/2 connections the transport's per-stall timeout applies, because multiplexed streams share one connection and are not read by `HttpRequestReader`.
 
 ### Connection policy
 
@@ -1371,6 +1373,20 @@ This library is fast where it matters, and the design is the reason: a request i
 
 Measured on both platforms, **Release**, 100 samples per benchmark, **seven runs on an otherwise idle machine** (i9-14900KS, 32 logical cores, Windows 11 with a WSL2 guest). The in-memory rows are the **minimum of the seven runs**: they are pure CPU loops that never block, so the minimum is the least contaminated estimator and they reproduce to a few percent. The socket rows are **medians of the seven runs**: a blocking call never reaches a floor, so its minimum is not an estimate of anything, and these rows still move by tens of percent with the scheduler - read them as what a quiet desktop delivers, not as a hardware limit.
 
+**Clock-independent measurement.** Absolute nanoseconds answer "how fast was this run", not "how fast is this code": turbo, power state and which core class the OS scheduled the thread on change them by a factor that is larger than many code changes. `transport_benchmark` therefore pins its measuring thread for the lifetime of the process - to a performance core on Windows (`GetLogicalProcessorInformationEx` classifies P-cores and E-cores, and the highest `EfficiencyClass` wins, avoiding CPU 0) and to the CPU with the highest `sysfs` `cpu_capacity` on Linux - and calibrates the effective clock in-process before every `[cpu]` row. The calibration is a chain of dependent multiply-adds whose latency is a fixed number of cycles (4 per step on x86-64, 3 on AArch64): timing it for 20 ms after a warm-up gives the GHz the core is actually running at, including turbo. The `[cpu]` table prints that clock and a `cycles` column (`wall ns x measured GHz`) next to the nanoseconds, so a row can be compared across CPUs by its cycles, and the log records which logical CPU produced it:
+
+```
+measurement thread pinned to logical CPU 14, clock 5.54 GHz (cycles = wall ns x clock)
+benchmark                                      wall ns      cpu ns  cpu/wall   thread ns      cycles    ops/core-s
+HttpRequestParser::Feed, 2 KiB request          1641.8      2113.8      1.29      2113.8      9099.1        473088
+HttpRequestParser::Feed, 64 B chunks            2348.5      2754.8      1.17      2754.8     13131.4        363008
+...
+memcpy, 4 KiB (bandwidth reference)               16.7        19.5      1.17        19.5        93.1      51309568
+Serialize is 17.36x a plain memcpy of the same 4 KiB (memcpy at 229.0 GiB/s; Serialize at 13.2 GiB/s)
+```
+
+That `memcpy` row is the roofline reference: serializing a 4 KiB body is an allocation, the same 4 KiB copy and a few dozen bytes of header, so the plain copy of the same bytes in the same process bounds how fast the `Serialize` row can be on this machine whatever its memory bandwidth. On the same machine the measured ratio is **17.4x on Windows and 13.6x on Linux**; unlike nanoseconds or GiB/s, that ratio is a property of the code rather than of the CPU, and it is what to watch when the serialization path changes. A cycle count still contains the microarchitecture (IPC, cache and memory hierarchy) and nothing removes the kernel from the syscall rows, which is why the ratios between rows in one run are what generalise there. Hardware cycle counters would not help: `rdtsc` counts at the invariant base frequency and ignores turbo, and `perf_event_open` is unavailable or restricted in many CI and WSL environments.
+
 | Benchmark | Windows 11 / MSVC 19.52 / `poll` | Linux 6.18 / GCC 14.2 / `epoll` |
 | --- | --- | --- |
 | `HttpRequestParser::Feed`, 2232 B request, one call | 1.54 us (1.4 GiB/s) | **1.36 us** (1.5 GiB/s) |
@@ -1426,7 +1442,7 @@ How to reproduce: `transport_benchmark` is built with the tests but deliberately
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DJSPRONET_BUILD_TESTS=ON
 cmake --build build --target transport_benchmark --config Release
 ./build/transport_benchmark --benchmark-samples 100 --benchmark-resamples 300000   # wall clock
-./build/transport_benchmark "[cpu]"                                               # CPU time
+./build/transport_benchmark "[cpu]"                                               # CPU time, cycles, memcpy reference
 ./build/transport_benchmark "[promise]"                                           # promise layer
 ```
 
@@ -1493,6 +1509,44 @@ It runs a real server and a non-blocking client fleet against loopback, then ass
 - `Drain()` reports nothing left and the run loop returns.
 
 Exit code is 0 on success, 1 on an assertion failure, 2 on a usage error. `stress.yml` runs both modes nightly.
+
+### External security stress
+
+The unit tests check this library against itself. `scripts/security-stress.sh` checks it against other people's implementations of the protocols: it starts `security_server` - a target built from `tests/SecurityServer.cpp` with the hardened configuration (strict `Host` allow-list, same-origin WebSocket upgrades, 2 s header, 3 s body, 5 s idle deadlines, 64 KiB body and WebSocket message limits, 8 KiB headers, 200 connections / 100 per peer, HTTP/2 and compression when built in) - and points third-party tools at it:
+
+| Tool | What it exercises |
+| --- | --- |
+| `h2spec` | HTTP/2 conformance (RFC 9113): framing, stream states, HPACK, compression, flow control |
+| `h2load` | HTTP/2 stress: 5 000 requests over 25 connections with 20 concurrent streams each |
+| `slowhttptest` | Slow headers (Slowloris), slow body (R-U-Dead-Yet), Range header and slow-read attacks |
+| `websocat` | WebSocket client: same-origin echo accepted, foreign or missing `Origin` refused with 403 |
+| `nikto` | Generic web server scanner: banner, headers, known-file probes |
+| `nmap` | Service fingerprint and the `http-*` NSE scripts |
+| `curl` | Baseline responses, the JavaScript MIME type and the `Host` check |
+| `python3` (`scripts/security_probes.py`) | Raw sockets: request smuggling (`Transfer-Encoding` + `Content-Length`, duplicate lengths), path traversal, oversized headers and bodies, origin checks, WebSocket handshake digest, oversized messages, and deterministic trickle/idle deadline probes |
+
+```bash
+# Ubuntu / WSL: the apt packages plus two release binaries
+sudo apt-get install -y cmake ninja-build g++ zlib1g-dev nghttp2-client slowhttptest nikto nmap python3 curl
+mkdir -p ~/.local/bin && cd ~/.local/bin
+curl -sSL https://github.com/summerwind/h2spec/releases/download/v2.6.0/h2spec_linux_amd64.tar.gz | tar xz h2spec
+curl -sSL -o websocat https://github.com/vi/websocat/releases/download/v1.13.0/websocat.x86_64-unknown-linux-musl && chmod +x websocat
+
+cmake -S . -B build-security -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DJSPRONET_BUILD_TESTS=ON -DJSPRONET_HTTP2=ON -DJSPRONET_COMPRESSION=zlib
+cmake --build build-security --target security_server
+scripts/security-stress.sh --server build-security/security_server
+```
+
+The script writes `report.md`, the raw output of every tool and the server log to `security-stress-report/<stamp>/`, and exits non-zero if any check fails. `security.yml` runs it on pull requests, pushes and on demand. It is a real security tool rather than a smoke test: the first run against this code found that
+
+- a peer trickling one header byte per interval held a connection indefinitely, because the header deadline was applied per stall instead of per request (`SetReadDeadline` and the `HttpRequestReader` phase accounting above are the fix),
+- `body_`, `idle_` and `request_` were declared and documented but never enforced on the HTTP/1.1 server path,
+- `Server` parsed HTTP/1.1 requests with `Limits::Default()` rather than `config.limits_`, so a server configured with a smaller body limit accepted bodies up to 1 MiB,
+- an announced `Content-Length` beyond the limit was only refused after the body started arriving,
+- an HTTP/2 `HEADERS` frame with a stream identifier smaller than a previous stream's was ignored instead of failing the connection with `GOAWAY(PROTOCOL_ERROR)` (h2spec 5.1.1 #2).
+
+`h2spec` passes 145 of 146 cases. The exception is deliberate: it sends the bytes `INVALID CONNECTION PREFACE` and expects `GOAWAY` or a bare close, but the server serves HTTP/1.1 and h2c on the same port and cannot know which protocol a malformed byte string was meant to be, so it answers the malformed HTTP/1.1 request with `400 Bad Request` and closes - conformant HTTP/1.1, and not a protocol error. The harness allow-lists exactly that case and fails on any other. `nikto` completes with no error findings; its informational header notes (for example a missing `X-Frame-Options`, which a transport library deliberately leaves to the application) are copied into the report for triage rather than gating the build.
 
 Coverage runs in GitHub Actions on Ubuntu, with GCC 14, `--coverage` and gcovr:
 

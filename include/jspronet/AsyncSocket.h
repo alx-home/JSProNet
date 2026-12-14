@@ -113,6 +113,15 @@ public:
     * @note Only one write may be outstanding at a time, and only one of `Write`/`WriteMany`.
     */
    [[nodiscard]] WPromise<void> WriteMany(std::vector<std::string> parts);
+
+   /**
+    * @brief Bound every following read by one overall deadline rather than one per stall.
+    *
+    * @param budget Time from now within which the read(s) must complete; zero clears the bound.
+    *
+    * @see ITransport::SetReadDeadline
+    */
+   void SetReadDeadline(Duration budget) noexcept;
    /**
     * @brief Prevent further I/O and cancel pending readiness waits.
     *

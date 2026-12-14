@@ -93,6 +93,17 @@ TEST_CASE("HTTP request parsing validates lengths and syntax", "[transport]") {
      "POST / HTTP/1.1\r\nContent-Length: 1048577\r\n\r\n" + std::string(1048577, 'x');
    REQUIRE_THROWS_AS(large_body.Feed(std::span<char const>{large_message}), std::runtime_error);
 
+   // The declared length is rejected as soon as the headers are complete, without waiting for a
+   // single body byte: an announced oversized upload must not cost the server a body read or hold
+   // the connection until the body deadline.
+   transport::HttpRequestParser declared_too_large;
+   std::string const            declared_only =
+     "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048577\r\n\r\n";
+   REQUIRE_THROWS_AS(
+     declared_too_large.Feed(std::span<char const>{declared_only}), std::runtime_error
+   );
+   REQUIRE_FALSE(declared_too_large.Complete());
+
    transport::HttpRequestParser large_trailer;
    std::string const trailers = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: "
                                 + std::string(8192, 'x') + "\r\n\r\n";

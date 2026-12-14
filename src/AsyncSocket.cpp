@@ -110,6 +110,13 @@ AsyncSocket::WriteMany(std::vector<std::string> parts) {
 }
 
 void
+AsyncSocket::SetReadDeadline(Duration budget) noexcept {
+   if (transport_) {
+      transport_->SetReadDeadline(budget);
+   }
+}
+
+void
 AsyncSocket::Stop() {
    {
       std::scoped_lock lock{mutex_};

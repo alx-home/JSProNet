@@ -891,8 +891,13 @@ Server::ReadOrRefuseBody(
    try {
       // `co_await` is illegal inside a catch handler, so a failure is recorded here and answered
       // by `Refuse` after the handler has unwound.
-      auto request =
-        co_await HttpRequestReader::Read(socket, state->on_expect_, std::move(pending));
+      auto request = co_await HttpRequestReader::Read(
+        socket,
+        state->on_expect_,
+        std::move(pending),
+        state->config_.limits_,
+        state->config_.timeouts_
+      );
 
       ValidateHost(request, state->config_.allowed_hosts_);
 

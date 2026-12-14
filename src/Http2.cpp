@@ -47,6 +47,7 @@ using ssize_t = SSIZE_T;
 #   include <map>
 #   include <memory>
 #   include <optional>
+#   include <set>
 #   include <string>
 #   include <utility>
 #   include <vector>
@@ -139,6 +140,16 @@ public:
 
    /** @brief Feed received bytes into the session. */
    void Consume(std::string_view data) noexcept(false) {
+      if (!invalid_stream_) {
+         ScanFrames(data);
+      }
+
+      if (invalid_stream_) {
+         // The offending frame is not handed to nghttp2: the connection is being torn down with
+         // PROTOCOL_ERROR, and whatever followed it must not be acted on.
+         return;
+      }
+
       auto const consumed = nghttp2_session_mem_recv(
         session_, reinterpret_cast<std::uint8_t const*>(data.data()), data.size()
       );
@@ -146,6 +157,18 @@ public:
       if (consumed < 0) {
          throw TransportError{ErrorCode::INVALID_HTTP, "HTTP/2 protocol error"};
       }
+   }
+
+   /** @brief Whether a new stream with a non-increasing identifier was seen. */
+   [[nodiscard]] bool InvalidStream() const noexcept { return invalid_stream_; }
+
+   /**
+    * @brief Queue a GOAWAY with `PROTOCOL_ERROR` for the offending stream.
+    *
+    * @return True when the frame was queued.
+    */
+   [[nodiscard]] bool TerminateProtocolError() noexcept {
+      return nghttp2_session_terminate_session(session_, NGHTTP2_PROTOCOL_ERROR) == 0;
    }
 
    /**
@@ -212,6 +235,69 @@ private:
 
       self.pending_.emplace(frame->hd.stream_id, PendingRequest{});
       return 0;
+   }
+
+   /**
+    * @brief Walk the frame headers of incoming bytes and reject a stream id going backwards.
+    *
+    * RFC 9113 5.1.1 requires a client's new stream identifiers to be strictly increasing, and a
+    * server that sees one smaller than a previous stream's must fail the connection with
+    * PROTOCOL_ERROR. nghttp2 deliberately ignores such a HEADERS frame instead of failing the
+    * connection (nghttp2_session.c: "we are very conservative here"), because a library cannot
+    * remember every stream it has closed and a stale trailer must not kill a connection. This
+    * layer does know: it sees every request on this connection, so a HEADERS frame for a stream
+    * that is not currently being assembled and whose id is not greater than the highest seen is
+    * unambiguously invalid. The check runs on the frame headers before nghttp2 sees them, keeping
+    * the framing logic tiny: only the 9-byte frame header and the payload length to skip matter.
+    *
+    * @param data Raw bytes as received, possibly part-way through a frame.
+    */
+   void ScanFrames(std::string_view data) noexcept {
+      // The first 24 bytes of the connection are the client preface string, not a frame.
+      std::size_t offset = 0;
+      while (preface_remaining_ > 0 && offset < data.size()) {
+         ++offset;
+         --preface_remaining_;
+      }
+
+      for (; offset < data.size(); ++offset) {
+         auto const byte = static_cast<std::uint8_t>(data[offset]);
+         if (scan_header_size_ < scan_header_.size()) {
+            scan_header_[scan_header_size_++] = byte;
+            if (scan_header_size_ < scan_header_.size()) {
+               continue;
+            }
+
+            auto const length    = (static_cast<std::uint32_t>(scan_header_[0]) << 16)
+                                   | (static_cast<std::uint32_t>(scan_header_[1]) << 8)
+                                   | static_cast<std::uint32_t>(scan_header_[2]);
+            auto const type      = scan_header_[3];
+            auto const stream_id = ((static_cast<std::uint32_t>(scan_header_[5]) & 0x7Fu) << 24)
+                                   | (static_cast<std::uint32_t>(scan_header_[6]) << 16)
+                                   | (static_cast<std::uint32_t>(scan_header_[7]) << 8)
+                                   | static_cast<std::uint32_t>(scan_header_[8]);
+            scan_remaining_      = length;
+
+            if (type == NGHTTP2_HEADERS && stream_id != 0) {
+               auto const id = static_cast<std::int32_t>(stream_id);
+               if (id > highest_stream_id_) {
+                  highest_stream_id_ = id;
+                  seen_streams_.insert(id);
+               } else if (!pending_.contains(id) && !seen_streams_.contains(id)) {
+                  // Lower than a stream already accepted and never opened before: this is a new
+                  // stream whose identifier goes backwards, not a trailer on an existing one.
+                  invalid_stream_ = true;
+                  return;
+               }
+            }
+
+            if (scan_remaining_ == 0) {
+               scan_header_size_ = 0;
+            }
+         } else if (--scan_remaining_ == 0) {
+            scan_header_size_ = 0;
+         }
+      }
    }
 
    /** @brief Callback: one header field arrived. */
@@ -508,6 +594,18 @@ private:
    std::map<std::int32_t, PendingRequest> pending_{};
    std::vector<std::int32_t>              ready_{};
    std::string                            output_{};
+   /** @brief Client preface bytes the scanner still has to skip before the first frame header. */
+   std::size_t preface_remaining_{HTTP2_PREFACE.size()};
+   /** @brief Frame-header scanner state: the 9 bytes read so far and payload bytes left to skip. */
+   std::array<std::uint8_t, 9> scan_header_{};
+   std::size_t                 scan_header_size_{0};
+   std::uint32_t               scan_remaining_{0};
+   /** @brief Highest client-initiated stream id accepted so far; new ones must exceed it. */
+   std::int32_t highest_stream_id_{0};
+   /** @brief Every client stream identifier opened on this connection, for trailer detection. */
+   std::set<std::int32_t> seen_streams_{};
+   /** @brief Set when a new stream identifier went backwards. */
+   bool invalid_stream_{false};
 };
 
 /** @brief Drive the connection until the peer closes or the session ends. */
@@ -527,6 +625,15 @@ ServeImpl(
    // The preface (and possibly the first frames) arrived while the server was deciding which
    // protocol this connection speaks, so it is fed first. nghttp2 expects the preface as input.
    connection->Consume(pending);
+   if (connection->InvalidStream() && connection->TerminateProtocolError()) {
+      connection->Flush();
+      if (auto out = connection->TakeOutput(); !out.empty()) {
+         co_await socket->Write(std::move(out));
+      }
+
+      co_return;
+   }
+
    connection->DispatchReady();
    connection->Flush();
    if (auto out = connection->TakeOutput(); !out.empty()) {
@@ -540,6 +647,17 @@ ServeImpl(
       }
 
       connection->Consume(input);
+      if (connection->InvalidStream()) {
+         if (connection->TerminateProtocolError()) {
+            connection->Flush();
+            if (auto out = connection->TakeOutput(); !out.empty()) {
+               co_await socket->Write(std::move(out));
+            }
+         }
+
+         co_return;
+      }
+
       connection->DispatchReady();
       connection->Flush();
 

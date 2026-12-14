@@ -39,6 +39,8 @@ SOFTWARE.
 #   include <cstdint>
 #   include <exception>
 #   include <memory>
+#   include <mutex>
+#   include <optional>
 #   include <span>
 #   include <stdexcept>
 #   include <string>
@@ -137,6 +139,16 @@ public:
 
       // Outstanding operations complete with an abort status; their handlers report `CANCELLED`.
       ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
+   }
+
+   void SetReadDeadline(Duration budget) noexcept override {
+      std::scoped_lock lock{deadline_mutex_};
+      if (budget <= Duration::zero()) {
+         read_deadline_.reset();
+         return;
+      }
+
+      read_deadline_ = std::chrono::steady_clock::now() + budget;
    }
 
    [[nodiscard]] bool Stopped() const noexcept override { return stopped_.load(); }
@@ -337,10 +349,33 @@ private:
       return result == 0 || ::WSAGetLastError() == WSA_IO_PENDING;
    }
 
+   /**
+    * @brief Deadline budget for the next read: the remaining overall deadline, or the stall budget.
+    *
+    * @return Duration the read may wait, always at least one millisecond.
+    *
+    * @throws TransportError with `ErrorCode::TIMEOUT` when the armed deadline has already passed.
+    */
+   Duration ReadBudget() {
+      std::scoped_lock lock{deadline_mutex_};
+      if (!read_deadline_) {
+         return timeouts_.header_;
+      }
+
+      auto const now = std::chrono::steady_clock::now();
+      if (*read_deadline_ <= now) {
+         throw TransportError{ErrorCode::TIMEOUT, "Read exceeded its deadline"};
+      }
+
+      auto const remaining = std::chrono::duration_cast<Duration>(*read_deadline_ - now);
+      return remaining > Duration::zero() ? remaining : Duration{1};
+   }
+
    /** @brief Post a read while keeping the transport alive for the whole operation. */
    static Promise<std::size_t>
    ReadImpl(std::shared_ptr<IocpTransport> self, std::span<char> buffer) {
-      co_return co_await self->Post(IoKind::READ, buffer, {}, self->timeouts_.header_);
+      auto const budget = self->ReadBudget();
+      co_return co_await self->Post(IoKind::READ, buffer, {}, budget);
    }
 
    /** @brief Read into the shared staging buffer, then produce owned text. */
@@ -409,11 +444,13 @@ private:
       }
    }
 
-   std::shared_ptr<IIoProactor> proactor_;
-   NativeSocket                 socket_;
-   Limits                       limits_{};
-   Timeouts                     timeouts_;
-   std::atomic<bool>            stopped_{false};
+   std::shared_ptr<IIoProactor>                         proactor_;
+   NativeSocket                                         socket_;
+   Limits                                               limits_{};
+   Timeouts                                             timeouts_;
+   std::atomic<bool>                                    stopped_{false};
+   std::mutex                                           deadline_mutex_{};
+   std::optional<std::chrono::steady_clock::time_point> read_deadline_{};
 
    /** @brief Serializes settlement across this connection's completions; held by each operation. */
    std::shared_ptr<std::recursive_mutex> settle_lock_{std::make_shared<std::recursive_mutex>()};

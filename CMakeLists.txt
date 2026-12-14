@@ -384,6 +384,12 @@ if(JSPRONET_BUILD_TESTS)
         # Psapi for memory counters, DbgHelp for the crash backtrace.
         target_link_libraries(transport_load PRIVATE Psapi Dbghelp)
     endif()
+
+    # Target server for the external security-stress suite (scripts/security-stress.sh):
+    # h2spec, h2load, slowhttptest, websocat, nikto and raw probes point at it. Like the load
+    # harness it is a long-running binary, not a Catch2 test, so CTest never runs it.
+    add_executable(security_server tests/SecurityServer.cpp)
+    target_link_libraries(security_server PRIVATE JSProNet)
     # Fault injection wraps libc symbols, which needs GNU ld's `--wrap`: the suite only does real
     # work on Linux. The target is still created everywhere so the source has a compile command in
     # the compilation database - a file with no entry is analysed with guessed flags, and the whole

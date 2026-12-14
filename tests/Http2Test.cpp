@@ -716,6 +716,107 @@ TEST_CASE("A malformed HTTP/2 frame closes the connection without a fault", "[ht
    running.WaitDone();
 }
 
+TEST_CASE("An HTTP/2 stream identifier that goes backwards is a connection error", "[http2]") {
+   // RFC 9113 5.1.1: a new client stream id must exceed every previous one. nghttp2 ignores such a
+   // HEADERS frame rather than failing the connection, so the server's own frame scanner has to
+   // catch it. This is the case h2spec 5.1.1 #2 checks; without the scanner the server answers
+   // stream 5 happily and ignores stream 3 instead of sending GOAWAY(PROTOCOL_ERROR).
+   transport::ServerConfig config{};
+   config.port_ = 0;
+
+   auto server = transport::Server::Create(config);
+   server->OnRequest([](transport::Server::Request const&) {
+      return transport::HttpResponse::Text(transport::Status::OK, "ok");
+   });
+
+   auto const running = server->Run();
+   auto const socket  = Connect(*server);
+
+   auto const frame =
+     [](std::uint8_t type, std::uint8_t flags, std::uint32_t stream_id, std::string_view payload) {
+        std::string bytes{};
+        bytes.push_back(static_cast<char>((payload.size() >> 16) & 0xFF));
+        bytes.push_back(static_cast<char>((payload.size() >> 8) & 0xFF));
+        bytes.push_back(static_cast<char>(payload.size() & 0xFF));
+        bytes.push_back(static_cast<char>(type));
+        bytes.push_back(static_cast<char>(flags));
+        bytes.push_back(static_cast<char>((stream_id >> 24) & 0xFF));
+        bytes.push_back(static_cast<char>((stream_id >> 16) & 0xFF));
+        bytes.push_back(static_cast<char>((stream_id >> 8) & 0xFF));
+        bytes.push_back(static_cast<char>(stream_id & 0xFF));
+        bytes.append(payload);
+        return bytes;
+     };
+
+   // HPACK for GET http://localhost/ using only indexed static-table entries plus a literal
+   // :authority, so the test needs no encoder.
+   std::string const headers = std::string{"\x82\x86\x84\x01\x09localhost", 14};
+
+   // Preface and an empty SETTINGS frame, then a valid request on stream 5.
+   std::string first{transport::HTTP2_PREFACE};
+   first += frame(0x04, 0x00, 0, {});
+   first += frame(0x01, 0x05, 5, headers);
+   SendAll(socket, first);
+
+   std::array<char, 4096> buffer{};
+   std::string            seen{};
+   auto const             response_deadline = std::chrono::steady_clock::now() + 5s;
+   while (seen.find("ok") == std::string::npos
+          && std::chrono::steady_clock::now() < response_deadline) {
+      auto const count = recv(socket, buffer.data(), static_cast<int>(buffer.size()), 0);
+      if (count > 0) {
+         seen.append(buffer.data(), static_cast<std::size_t>(count));
+      } else {
+         std::this_thread::sleep_for(1ms);
+      }
+   }
+   REQUIRE(seen.find("ok") != std::string::npos);
+
+   // Now a new stream whose identifier (3) is smaller than the highest already opened (5).
+   seen.clear();
+   SendAll(socket, frame(0x01, 0x05, 3, headers));
+
+   auto const goaway_deadline = std::chrono::steady_clock::now() + 5s;
+   while (std::chrono::steady_clock::now() < goaway_deadline) {
+      auto const count = recv(socket, buffer.data(), static_cast<int>(buffer.size()), 0);
+      if (count > 0) {
+         seen.append(buffer.data(), static_cast<std::size_t>(count));
+      } else if (count == 0) {
+         break;
+      } else {
+         std::this_thread::sleep_for(1ms);
+      }
+   }
+
+   bool        found_goaway = false;
+   std::size_t offset       = 0;
+   while (offset + 9 <= seen.size()) {
+      auto const length =
+        (static_cast<std::uint32_t>(static_cast<unsigned char>(seen[offset])) << 16)
+        | (static_cast<std::uint32_t>(static_cast<unsigned char>(seen[offset + 1])) << 8)
+        | static_cast<std::uint32_t>(static_cast<unsigned char>(seen[offset + 2]));
+      auto const type = static_cast<unsigned char>(seen[offset + 3]);
+      if (offset + 9 + length > seen.size()) {
+         break;
+      }
+      if (type == 0x07 && length >= 8) {
+         auto const error =
+           (static_cast<std::uint32_t>(static_cast<unsigned char>(seen[offset + 13])) << 24)
+           | (static_cast<std::uint32_t>(static_cast<unsigned char>(seen[offset + 14])) << 16)
+           | (static_cast<std::uint32_t>(static_cast<unsigned char>(seen[offset + 15])) << 8)
+           | static_cast<std::uint32_t>(static_cast<unsigned char>(seen[offset + 16]));
+         found_goaway = error == 0x01;  // PROTOCOL_ERROR
+         break;
+      }
+      offset += 9 + length;
+   }
+   REQUIRE(found_goaway);
+
+   transport::SocketPlatform::Close(socket);
+   REQUIRE(server->Drain(2s) == 0);
+   running.WaitDone();
+}
+
 TEST_CASE("HTTP/1.1 still works on a server with HTTP/2 enabled", "[http2]") {
    // The protocol decision costs one read before parsing. A server that routed everything to the
    // HTTP/2 driver after the sniff would fail every existing client, so this is the regression

@@ -1,0 +1,84 @@
+name: Security stress
+
+# External tools - h2spec (HTTP/2 conformance), h2load (HTTP/2 stress), slowhttptest (Slowloris,
+# slow body, range and slow-read), websocat (WebSocket origin checks), nikto and nmap (surface
+# scanners), plus curl and raw-socket probes - run against a hardened build of `security_server`.
+#
+# Unlike the nightly Stress workflow this finishes in about a minute, so it runs on every pull
+# request and push: a protocol regression or a slowloris timeout that stops firing is caught before
+# the merge rather than the next morning.
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  external-stress:
+    name: External security stress
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build g++ zlib1g-dev \
+            nghttp2-client slowhttptest nikto nmap python3 curl
+
+          mkdir -p "$HOME/.local/bin"
+          curl -sSL -o /tmp/h2spec.tgz \
+            https://github.com/summerwind/h2spec/releases/download/v2.6.0/h2spec_linux_amd64.tar.gz
+          tar xzf /tmp/h2spec.tgz -C "$HOME/.local/bin" h2spec
+          curl -sSL -o "$HOME/.local/bin/websocat" \
+            https://github.com/vi/websocat/releases/download/v1.13.0/websocat.x86_64-unknown-linux-musl
+          chmod +x "$HOME/.local/bin/h2spec" "$HOME/.local/bin/websocat"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Configure
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-security -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DJSPRONET_BUILD_TESTS=ON \
+            -DJSPRONET_HTTP2=ON \
+            -DJSPRONET_COMPRESSION=zlib
+
+      - name: Build security target
+        run: |
+          set -euo pipefail
+          cmake --build build-security --target security_server
+
+      - name: Run external security stress suite
+        run: |
+          set -euo pipefail
+          bash scripts/security-stress.sh \
+            --server build-security/security_server \
+            --workdir security-stress-report
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: jspronet-security-stress-report
+          path: security-stress-report
+          if-no-files-found: ignore
+          retention-days: 14
