@@ -61,6 +61,15 @@ struct HttpRequest {
    std::string remaining_{};
 
    /**
+    * @brief Request body, when one was sent.
+    *
+    * Bounded by `Limits::body_bytes_`: a larger body rejects the parse with `ErrorCode::TOO_LARGE`
+    * rather than truncating. Empty for a bodyless request. Chunked bodies arrive de-chunked, since
+    * llhttp decodes them before calling the body callback.
+    */
+   std::string body_{};
+
+   /**
     * @brief Case-insensitive lookup of the first header with a known name.
     *
     * @param header Header to find.

@@ -504,3 +504,78 @@ TEST_CASE("Server answers a request, honours Connection: close and drains", "[se
 
    running.WaitDone();
 }
+TEST_CASE("Request bodies are retained, de-chunked and bounded", "[robustness]") {
+   auto const parse = [](std::string_view text, transport::Limits limits = {}) {
+      transport::HttpRequestParser parser{limits};
+      static_cast<void>(parser.Feed(std::span<char const>{text}));
+      return parser.Request();
+   };
+
+   SECTION("Content-Length body arrives verbatim") {
+      auto const request =
+        parse("POST /items HTTP/1.1\r\nHost: h\r\nContent-Length: 13\r\n\r\n{\"id\": 42}   ");
+      REQUIRE(request.body_ == "{\"id\": 42}   ");
+   }
+
+   SECTION("chunked body is de-chunked") {
+      // llhttp decodes the chunk framing, so the handler sees the payload only.
+      auto const request = parse(
+        "POST /items HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+      );
+      REQUIRE(request.body_ == "hello world");
+   }
+
+   SECTION("a binary body keeps NUL bytes") {
+      std::string const body{"a\0b\0c", 5};
+      auto const        request =
+        parse("POST /bin HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\n" + body);
+      REQUIRE(request.body_ == body);
+   }
+
+   SECTION("a bodyless request has an empty body") {
+      auto const request = parse("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+      REQUIRE(request.body_.empty());
+   }
+
+   SECTION("a body past the limit is rejected, not truncated") {
+      transport::Limits limits{};
+      limits.body_bytes_ = 4;
+
+      transport::HttpRequestParser parser{limits};
+      try {
+         static_cast<void>(parser.Feed(
+           std::span<char const>{"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 8\r\n\r\n12345678"}
+         ));
+         FAIL("an 4 byte limit accepted an 8 byte body");
+      } catch (transport::TransportError const& error) {
+         REQUIRE(error.Code() == transport::ErrorCode::TOO_LARGE);
+      }
+   }
+
+   SECTION("a body split across feeds still arrives whole") {
+      // `Feed` returns how many bytes it consumed; anything left over must be fed again. That is
+      // the same loop `HttpRequestReader` runs over socket reads, so this test exercises the
+      // contract a real caller has to follow.
+      auto const feed_all = [](transport::HttpRequestParser& parser, std::string_view text) {
+         std::size_t offset = 0;
+         while (offset < text.size() && !parser.Complete()) {
+            offset += parser.Feed(text.substr(offset));
+         }
+         REQUIRE(offset == text.size());
+      };
+
+      transport::HttpRequestParser parser{};
+      std::string const            head{"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\n"};
+
+      feed_all(parser, head);
+      REQUIRE_FALSE(parser.Complete());
+
+      feed_all(parser, "hello");
+      REQUIRE_FALSE(parser.Complete());
+
+      feed_all(parser, " worl");
+      REQUIRE(parser.Complete());
+      REQUIRE(parser.Request().body_ == "hello worl");
+   }
+}

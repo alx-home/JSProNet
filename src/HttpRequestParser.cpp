@@ -313,7 +313,10 @@ private:
    }
 
    /**
-    * @brief Enforce the body size limit without retaining unused body data.
+    * @brief Enforce the body size limit and retain the bytes.
+    *
+    * Retaining is what makes `HttpRequest::body_` usable: the previous behaviour counted the body
+    * and threw it away, which made POST and REST workloads impossible.
     *
     * @param parser llhttp callback context.
     * @param data Body fragment start.
@@ -322,7 +325,6 @@ private:
     * @return llhttp callback status.
     */
    static int Body(llhttp_t* parser, char const* data, std::size_t length) noexcept {
-      (void)data;
       auto& self = *static_cast<Impl*>(parser->data);
       if (length > self.limits_.body_bytes_ - self.body_bytes_) {
          try {
@@ -335,6 +337,7 @@ private:
       }
 
       self.body_bytes_ += length;
+      self.request_.body_.append(data, length);
       return 0;
    }
 

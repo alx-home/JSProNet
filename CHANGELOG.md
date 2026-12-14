@@ -36,6 +36,7 @@ pieces a production server needs. See *Migrating from 1.x* below.
   `ErrorCode::TIMEOUT`, `SocketPlatform::Poll` takes a timeout, and `PlainTransport` applies
   `Timeouts::header_` to reads and `Timeouts::write_stall_` to writes. This is what makes a
   slowloris peer harmless.
+- **Request bodies**: `HttpRequest::body_` now carries the body (bounded by `Limits::body_bytes_`, chunked bodies de-chunked), and `Server::Request::ReadBody()` returns it. Previously bodies were counted and discarded, so POST and REST workloads were impossible.
 - **Runtime configuration**: `Limits`, `Timeouts` and `ConnectionPolicy` replace compile-time
   constants, with `Limits::Default()`, `Limits::Local()`, `Timeouts::Default()` and
   `Timeouts::Relaxed()` profiles.

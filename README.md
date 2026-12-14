@@ -701,7 +701,7 @@ Promise<void> EchoBytes(std::shared_ptr<transport::AsyncSocket> socket) {
 | `remaining_` | Bytes received after the request: pipelined requests or the first WebSocket frames |
 
 - `Read` rejects with `EOF before HTTP request was complete` when the peer closes early, and with the parser's error for a malformed or oversized request (see [Error reference](#error-reference)).
-- Request bodies are size-checked and discarded.
+- Request bodies are retained, bounded by `Limits::body_bytes_`, and exposed as `HttpRequest::body_`. Chunked bodies arrive de-chunked. A body past the limit rejects with `ErrorCode::TOO_LARGE` rather than truncating.
 - Each `Read` parses from the socket again and never sees an earlier request's `remaining_`. On keep-alive connections, either close when `remaining_` is not empty or parse it with `HttpRequestParser` first.
 
 ```cpp
@@ -1066,7 +1066,7 @@ The remaining messages report internal failures: `HTTP parser made no progress` 
 - Server side only: no HTTP or WebSocket client.
 - HTTP/1.x without HTTP/2. No TLS backend is shipped or linked; a TLS transport is something you implement against `ITransport`, or terminate at a reverse proxy.
 - No routing, URL decoding, query parsing, cookies or compression: `target_` and `headers_` are raw.
-- Request bodies are size-checked and discarded; there is no API to read them yet. `Server::Request::ReadBody` reports the declared size and returns empty.
+- Request bodies are retained up to `Limits::body_bytes_` (1 MiB by default) and delivered whole; they are not streamed, so a very large upload should use the lower layers.
 - Keep-alive is managed by `Server` (idle timeout, `Connection: close` in both directions). When using `HttpRequestReader` directly, the application decides when to close a connection and whether to read another request.
 - WebSocket output is text only: no binary messages, no application pings, no extensions such as permessage-deflate, no subprotocol negotiation, and no close frame on `Stop()`.
 - IPv4 only, always bound to all interfaces.

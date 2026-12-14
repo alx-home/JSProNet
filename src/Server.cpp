@@ -89,11 +89,15 @@ Server::Request::Request(
 
 WPromise<std::string>
 Server::Request::ReadBody() noexcept(false) {
-   // The parser counts the body but discards it, so the bytes are not retained today. Reading from
-   // the socket here would consume the *next* pipelined request, so the contract is explicit: the
-   // body size is reported, and the bytes are not, until the streaming parser lands.
+   // The parser retains the body (bounded by `Limits::body_bytes_`), so hand it over once. A second
+   // call returns empty rather than replaying it: a handler that needs the body twice should keep
+   // the returned string.
+   if (body_consumed_) {
+      return WPromise<std::string>::Resolve(std::string{});
+   }
+
    body_consumed_ = true;
-   return WPromise<std::string>::Resolve(std::string{});
+   return WPromise<std::string>::Resolve(std::move(request_.body_));
 }
 
 Server::Server(ServerConfig config) {
