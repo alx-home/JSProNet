@@ -118,6 +118,14 @@ pieces a production server needs. See *Migrating from 1.x* below.
 
 ### Fixed
 
+- **An HTTP/2 connection could close with RST instead of FIN after the peer's GOAWAY.** Once
+  nghttp2 has received GOAWAY with no active streams it reports that it wants no more input, so
+  frames the peer sent afterwards (h2spec's generic 3.8 sends a PING right after its GOAWAY) stayed
+  unread in the kernel buffer. Closing a socket with unread received bytes makes the OS reset the
+  connection, so the peer saw `connection reset by peer` rather than an orderly close; the HTTP/2
+  driver now drains what is already buffered, bounded by a short deadline, before returning. This
+  was a race (it passed locally and failed on the GitHub runner), so h2spec is run five times in a
+  row against the fix.
 - **A trickling peer could hold an HTTP/1.1 connection indefinitely.** `Timeouts::header_` was applied
   as a per-stall timeout on each wait for readability, so a slowloris sending one byte per second
   kept every read succeeding and never hit it. Reads now also honour an absolute `SetReadDeadline`

@@ -42,6 +42,7 @@ using ssize_t = SSIZE_T;
 #   include <nghttp2/nghttp2.h>
 
 #   include <algorithm>
+#   include <chrono>
 #   include <cstdint>
 #   include <cstring>
 #   include <map>
@@ -671,6 +672,23 @@ ServeImpl(
    connection->Flush();
    if (auto out = connection->TakeOutput(); !out.empty()) {
       co_await socket->Write(std::move(out));
+   }
+
+   // Once nghttp2 has seen the peer's GOAWAY with no active streams it reports that it wants no
+   // more input, and anything the peer sent after that stays unread in the kernel buffer. Closing
+   // a socket with unread received bytes makes the OS send RST instead of FIN, so the peer sees a
+   // connection reset rather than an orderly close - which is how h2spec's generic 3.8 test (send
+   // GOAWAY, then PING) failed in CI while passing locally. Consume what is already there, bounded
+   // by a short deadline, before returning so the close is clean.
+   try {
+      socket->SetReadDeadline(std::chrono::milliseconds{50});
+
+      while (!(co_await socket->Read()).empty()) {
+      }
+
+      socket->SetReadDeadline(Duration::zero());
+   } catch (std::exception const&) {
+      // A timeout or reset during the drain is expected: the peer is gone either way.
    }
 }
 
