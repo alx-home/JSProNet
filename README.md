@@ -274,6 +274,7 @@ running.WaitDone();                     // or co_await it from a coroutine
 | --- | --- | --- |
 | `port_` | `8080` | Listen port; `0` picks an ephemeral one, readable through `server->Port()` |
 | `threads_` | `4` | Handler threads. Rounded up to the nearest supported size (1, 2, 4, 8, 16); accepting runs on its own thread regardless |
+| `proactor_threads_` | `0` | Windows only: replace the poller with an I/O completion port using this many threads. `0` keeps the reactor |
 | `limits_` | `Limits::Default()` | Header, body, trailer, WebSocket and read-buffer sizes |
 | `timeouts_` | `Timeouts::Default()` | Request-header, body, write-stall, idle and total deadlines |
 | `policy_` | `ConnectionPolicy::Default()` | Connection ceiling, per-peer cap, accept back-off, 503 shedding |
@@ -1142,7 +1143,7 @@ The remaining messages report internal failures: `HTTP parser made no progress` 
 - Keep-alive is managed by `Server` (idle timeout, `Connection: close` in both directions). When using `HttpRequestReader` directly, the application decides when to close a connection and whether to read another request.
 - WebSocket output is text only: no binary messages, no application pings, no extensions such as permessage-deflate, no subprotocol negotiation, and no close frame on `Stop()`.
 - IPv4 only, always bound to all interfaces.
-- One poller thread per `SocketReadiness`, and `ServerConfig::pollers_` defaults to `1`. `epoll` is available on Linux ([I/O backends](#io-backends)) and costs O(ready) per cycle; Windows still uses `WSAPoll`, which is O(n), and there is no IOCP backend yet. One poller fits thousands of connections; sharding multiplies that by the poller count, but there is no completion-based backend for the hundreds-of-thousands range. See the measured ceiling in [Performance](#performance).
+- One poller thread per `SocketReadiness`, and `ServerConfig::pollers_` defaults to `1`. `epoll` is available on Linux ([I/O backends](#io-backends)) and costs O(ready) per cycle; Windows uses `WSAPoll`, which is O(n), unless `ServerConfig::proactor_threads_` switches connection I/O to an I/O completion port ([completion ports](#completion-ports)). Sharding multiplies the poller ceiling by its count. See the measured ceiling in [Performance](#performance).
 - Writes are coalesced per call, not buffered across calls: `WriteMany` and `WebSocketStream` gather what is already queued, but there is no output buffer a caller can append to and flush later, and no write behind an `AsyncSocket` operation that is already in flight.
 
 ## I/O backends
@@ -1177,7 +1178,45 @@ NativeSocket WakeSocket() const;
 - **`EpollBackend`** keeps a registration set, diffs it against the descriptors it is handed each cycle (`EPOLL_CTL_ADD`/`MOD`/`DEL`), and calls `epoll_wait`. The userspace diff is O(n), but the **syscall** is O(ready): unlike `poll`, `epoll_wait` does not copy the descriptor array in either direction, and `WSAPoll` on Windows is considerably slower than either.
 - `MakeEpollBackend()` only exists where epoll does. `JSPRONET_HAS_EPOLL` is `1` on Linux and `0` everywhere else, and off Linux the factory is **not declared at all**, so a platform mistake is a compile error rather than a runtime exception nobody catches in time.
 
-**What is not here:** there is no IOCP backend. IOCP is completion-based, not readiness-based, so it does not fit this seam - it would need the transport itself to submit `WSARecv`/`WSASend` and report completions, which is a different architecture rather than another `IIoBackend`. On Windows the honest position is: `WSAPoll` serves thousands of connections, IOCP is needed past that, and it is future work rather than something to pretend is present.
+Windows has a second, completion-based path ([completion ports](#completion-ports)) for when the O(n) scan itself becomes the cost.
+
+**What is not here:** there is no IOCP *readiness* backend, because completion ports are not readiness-based - they are a separate I/O path, described next.
+
+### Completion ports (Windows)
+
+`ServerConfig::proactor_threads_` replaces the poller with an I/O completion port, which is a different model rather than another backend:
+
+```cpp
+auto config = transport::ServerConfig{};
+config.proactor_threads_ = 4;   // 0 keeps the poller
+auto server = transport::Server::Create(config);
+```
+
+`IIoBackend` is a *reactor* seam: wait until a socket is ready, then call `recv`. A completion port is a *proactor*: hand the kernel a buffer, and a completion arrives later. There is no way to ask a port "is this readable", so `PlainTransport`, its readiness waits and its write-coalescing loop have a sibling in `TransportIocp.cpp` - `WSARecv`/`WSASend` posted directly, with the waiting coroutine resumed on the thread that received the completion.
+
+What that changes:
+
+- **No linear scan.** `WSAPoll` re-scans every descriptor per call; a port reports only what finished, so cost tracks work done rather than socket count.
+- **No cross-thread hand-off.** The reactor wakes, returns from `poll`, then dispatches the continuation to a worker pool. Here the coroutine resumes where the completion landed.
+- Accepting still goes through `Acceptor`: `AcceptEx` would need a second lifecycle for the listener, and accepting is one syscall per connection rather than a per-request cost. For the same reason `pollers_` is unused in this mode.
+
+Two details of the design are worth knowing:
+
+- **Completions are settled one at a time per connection.** `AsyncSocket` allows one read and one write in flight, and their completions can land on two port threads simultaneously. Resuming both concurrently would re-enter state that is written for a single caller, so settlement is serialized per connection with a recursive mutex - a fraction of the cost of the dispatch this path removes.
+- **A deadline is registered before its operation is posted, and cancelled when it completes.** Registering it afterwards leaves the entry queued for its full duration when an operation finishes immediately, so pending timers would scale with the request rate rather than with what is in flight.
+
+**When it is faster, and when it is not.** A completion port cannot complete inline: even when the bytes are already in the socket buffer, `WSARecv` has to post an operation and a port thread has to pick the completion up. The reactor can skip that entirely - a `recv` on a socket with buffered data returns immediately, which is the `read, data already buffered` row in [Performance](#performance) and the common case for a keep-alive connection under steady load. Measured over loopback with a saturating client, the poller therefore wins on small-request throughput:
+
+| Connections | Poller | Completion port |
+| --- | --- | --- |
+| 100 | **118 800 req/s** | 98 100 req/s |
+| 500 | **112 900 req/s** | 94 100 req/s |
+| 2000 | **90 700 req/s** | 77 000 req/s |
+| 4000 | **80 100 req/s** | 70 500 req/s |
+
+So choose the completion port for the problem it actually solves - the O(n) scan when many connections are registered but only a few are busy - not as a blanket speed-up for request throughput. Because every operation must round-trip through the port, a hybrid that tries `recv`/`send` first and posts only on `WSAEWOULDBLOCK` is the obvious next step; it is not implemented here. The same measurement applies to the reactor's own ceiling: at these sizes neither path is limited by the poll scan, they are limited by the per-request work above the transport.
+
+TLS composes with it: the port builds the transport, then `ITlsEngine::Wrap(std::shared_ptr<ITransport>, ...)` decorates it. An engine that only implements the readiness overload rejects the connection with `ErrorCode::TLS` instead of serving it unencrypted.
 
 ### Sharding
 
@@ -1349,6 +1388,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DJSPRONET_BUILD_TESTS=ON
 cmake --build build --target transport_load
 .\build\transport_load --connections 1000 --duration 60          # HTTP, keep-alive
 .\build\transport_load --connections 500 --duration 60 --ws      # WebSocket echo
+.\build\transport_load --connections 1000 --duration 60 --iocp  # completion ports (Windows)
 ```
 
 It runs a real server and a non-blocking client fleet against loopback, then asserts on numbers rather than return values:
@@ -1359,8 +1399,6 @@ It runs a real server and a non-blocking client fleet against loopback, then ass
 - `Drain()` reports nothing left and the run loop returns.
 
 Exit code is 0 on success, 1 on an assertion failure, 2 on a usage error. `stress.yml` runs both modes nightly.
-
-This harness earned its keep immediately: at 1000 connections it reproduced an accept-loop stall - only 4 of 100 connections were being accepted - which turned out to be two distinct defects. The accept loop shared the handler pool, so handlers that never yielded starved it; and each session ran inline on the accept thread up to its first suspension, so a *blocking* handler stopped accepting outright. The listener now has its own poller and thread, and sessions are started on the handler pool. `A blocking handler does not stall the accept loop` in `robustness_test` pins the second half of that fix.
 
 Coverage runs in GitHub Actions on Ubuntu, with GCC 14, `--coverage` and gcovr:
 

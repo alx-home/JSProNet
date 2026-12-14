@@ -45,11 +45,14 @@ SOFTWARE.
 
 #include <jspronet/HttpResponse.h>
 #include <jspronet/Observability.h>
+#include <jspronet/Proactor.h>
 #include <jspronet/Server.h>
 #include <jspronet/SocketPlatform.h>
 #include <jspronet/Types.h>
+#include <jspronet/WebSocketStream.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -64,6 +67,7 @@ SOFTWARE.
 #ifdef _WIN32
 #   include <windows.h>
 #   include <psapi.h>
+#   include <dbghelp.h>
 #else
 #   include <arpa/inet.h>
 #   include <cerrno>
@@ -80,6 +84,58 @@ using Clock = std::chrono::steady_clock;
 
 /** @brief Body every HTTP response carries, so the client knows when a response is complete. */
 constexpr std::string_view BODY = R"({"status":"ok"})";
+
+#ifdef _WIN32
+/**
+ * @brief Print a symbolized stack when the process faults.
+ *
+ * A soak run that dies without output is useless: "heap corruption, some time in the first second"
+ * says nothing about where. This walks the faulting thread's stack and resolves it against the PDBs
+ * in the build tree, so a crash names its frames.
+ */
+LONG WINAPI
+FaultHandler(EXCEPTION_POINTERS* info) {
+   // Only the fatal ones: a first-chance C++ exception is handled and must not print.
+   // `STATUS_HEAP_CORRUPTION` has no `EXCEPTION_` spelling in the SDK headers.
+   constexpr DWORD HEAP_CORRUPTION = 0xC0000374u;
+
+   auto const code = info->ExceptionRecord->ExceptionCode;
+   if (
+     code != HEAP_CORRUPTION && code != EXCEPTION_ACCESS_VIOLATION
+     && code != EXCEPTION_STACK_OVERFLOW
+   ) {
+      return EXCEPTION_CONTINUE_SEARCH;
+   }
+
+   auto const process = GetCurrentProcess();
+   SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
+   SymInitialize(process, nullptr, TRUE);
+
+   std::cerr << "\n=== fault 0x" << std::hex << code << std::dec << "\n";
+
+   std::array<void*, 48> frames{};
+   auto const            count = CaptureStackBackTrace(0, 48, frames.data(), nullptr);
+   alignas(SYMBOL_INFO) std::array<std::byte, sizeof(SYMBOL_INFO) + 256> storage{};
+   auto* symbol         = reinterpret_cast<SYMBOL_INFO*>(storage.data());
+   symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
+   symbol->MaxNameLen   = 255;
+
+   for (WORD i = 0; i < count; ++i) {
+      DWORD64 const address = reinterpret_cast<DWORD64>(frames[i]);
+      DWORD64       offset  = 0;
+
+      if (SymFromAddr(process, address, &offset, symbol)) {
+         std::cerr << "  " << i << ": " << symbol->Name << " + 0x" << std::hex << offset << std::dec
+                   << "\n";
+      } else {
+         std::cerr << "  " << i << ": 0x" << std::hex << address << std::dec << "\n";
+      }
+   }
+
+   std::cerr.flush();
+   return EXCEPTION_EXECUTE_HANDLER;
+}
+#endif
 
 /**
  * @brief Resident set size in bytes.
@@ -151,6 +207,10 @@ struct Options {
    std::size_t duration_{30};
    bool        websocket_{false};
    bool        quiet_{false};
+   /** @brief Whether to drive connections through a completion port (Windows only). */
+   bool proactor_{false};
+   /** @brief Completion threads when `proactor_` is set. */
+   std::size_t proactor_threads_{4};
 };
 
 /** @brief Parse the command line, or report why it is unusable. */
@@ -178,11 +238,19 @@ Parse(int argc, char** argv, Options& options) {
          }
       } else if (flag == "--ws") {
          options.websocket_ = true;
+      } else if (flag == "--iocp") {
+#if JSPRONET_HAS_IOCP
+         options.proactor_ = true;
+#else
+         std::cerr << "--iocp needs Windows\n";
+         return false;
+#endif
       } else if (flag == "--quiet") {
          options.quiet_ = true;
       } else if (flag == "--help" || flag == "-h") {
          std::cout
-           << "usage: transport_load [--connections N] [--duration SECONDS] [--ws] [--quiet]\n";
+           << "usage: transport_load [--connections N] [--duration SECONDS] [--ws] [--iocp] "
+              "[--quiet]\n";
          return false;
       } else {
          std::cerr << "unknown option " << flag << "\n";
@@ -312,6 +380,10 @@ main(int argc, char** argv) {
       return 2;
    }
 
+#ifdef _WIN32
+   AddVectoredExceptionHandler(1, &FaultHandler);
+#endif
+
    // The server owns its own pool and poller; the client fleet is driven from this thread.
    transport::ServerConfig config{};
    config.port_                 = 0;  // ephemeral, so concurrent runs never collide
@@ -319,7 +391,11 @@ main(int argc, char** argv) {
    config.limits_.body_bytes_   = 64 * 1024;
    config.policy_.max_connections_ =
      static_cast<std::size_t>(options.connections_) + 64;  // headroom for keep-alive churn
-
+#if JSPRONET_HAS_IOCP
+   if (options.proactor_) {
+      config.proactor_threads_ = options.proactor_threads_;
+   }
+#endif
    auto server = transport::Server::Create(config);
    server->OnRequest(RequestHandler());
 
@@ -372,7 +448,8 @@ main(int argc, char** argv) {
 
    if (!options.quiet_) {
       std::cout << "connections=" << opened << " duration=" << options.duration_
-                << "s ws=" << (options.websocket_ ? "on" : "off") << " port=" << port << "\n";
+                << "s ws=" << (options.websocket_ ? "on" : "off")
+                << " io=" << (options.proactor_ ? "iocp" : "poll") << " port=" << port << "\n";
    }
 
    std::string const request = "GET / HTTP/1.1\r\nHost: load\r\nAccept: application/json\r\n\r\n";
@@ -603,6 +680,11 @@ main(int argc, char** argv) {
              << "fds baseline / peak    : " << baseline_fds << " / " << peak_fds << "\n"
              << "fds after shutdown     : " << after_fds << "\n"
              << "connections after drain: " << open_after << "\n";
+#if JSPRONET_HAS_IOCP
+   if (options.proactor_) {
+      std::cout << "live iocp operations   : " << transport::LiveIocpOperations() << "\n";
+   }
+#endif
 
    bool ok = true;
 
@@ -645,8 +727,16 @@ main(int argc, char** argv) {
       ok = false;
    }
 
-   // 4. Descriptors were released. Allow a small slack for the pollers' wake pairs and logs.
-   if (after_fds > baseline_fds + 8) {
+   // 4. Descriptors were released. Windows counts *handles*, not file descriptors: threads, the
+   //    completion port and its wake mechanisms are all handles, so the baseline taken at start-up
+   //    misses what later appears. Allow per-platform slack rather than pretending they are the
+   //    same quantity.
+#ifdef _WIN32
+   auto const slack = static_cast<std::size_t>(40);
+#else
+   auto const slack = static_cast<std::size_t>(8);
+#endif
+   if (after_fds > baseline_fds + slack) {
       std::cerr << "FAIL: " << (after_fds - baseline_fds) << " descriptors leaked\n";
       ok = false;
    }

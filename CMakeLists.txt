@@ -57,9 +57,11 @@ src/AsyncSocket.cpp
         src/SocketReadiness.cpp
         src/IoBackendEpoll.cpp
 src/IoBackendPoll.cpp
+src/IocpProactor.cpp
 src/Observability.cpp
 src/Tls.cpp
 src/Transport.cpp
+src/TransportIocp.cpp
         src/HttpRequestParser.cpp
         src/HttpRequestReader.cpp
         src/HttpResponse.cpp
@@ -110,6 +112,10 @@ if(JSPRONET_BUILD_TESTS)
     transport_test(robustness_test RobustnessTest)
     transport_test(websocket_protocol_test WebSocketProtocolTest)
     transport_test(transport_integration_test TransportIntegrationTest)
+    if(WIN32)
+        # Completion ports only exist on Windows, and so does this suite.
+        transport_test(iocp_transport_test IocpTransportTest)
+    endif()
     # Benchmarks are opt-in: built with the tests, never registered with CTest, so CI keeps its
     # runtime and the numbers are only produced when someone asks for them.
     add_executable(transport_benchmark tests/BenchmarkTest.cpp)
@@ -121,7 +127,8 @@ if(JSPRONET_BUILD_TESTS)
     add_executable(transport_load tests/LoadTest.cpp)
     target_link_libraries(transport_load PRIVATE JSProNet)
     if(WIN32)
-        target_link_libraries(transport_load PRIVATE Psapi)
+        # Psapi for memory counters, DbgHelp for the crash backtrace.
+        target_link_libraries(transport_load PRIVATE Psapi Dbghelp)
     endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         transport_test(socket_fault_test SocketFaultTest)

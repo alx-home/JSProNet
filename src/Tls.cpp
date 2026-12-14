@@ -24,6 +24,8 @@ SOFTWARE.
 
 #include <jspronet/Tls.h>
 
+#include <jspronet/Error.h>
+
 #include <utility>
 
 namespace transport {
@@ -42,6 +44,29 @@ NullTlsEngine::Wrap(
    };
 
    return WPromise<std::shared_ptr<ITransport>>{std::move(task)};
+}
+
+WPromise<std::shared_ptr<ITransport>>
+NullTlsEngine::Wrap(std::shared_ptr<ITransport> inner, Limits, Timeouts) noexcept(false) {
+   return WPromise<std::shared_ptr<ITransport>>::Resolve(std::move(inner));
+}
+
+WPromise<std::shared_ptr<ITransport>>
+ITlsEngine::Wrap(std::shared_ptr<ITransport> inner, Limits limits, Timeouts timeouts) noexcept(
+  false
+) {
+   // Engines written against the readiness overload cannot decorate a transport they did not
+   // build. Saying so is better than returning the transport unsecured, which would silently drop
+   // TLS for a server that asked for it.
+   static_cast<void>(inner);
+   static_cast<void>(limits);
+   static_cast<void>(timeouts);
+
+   return WPromise<std::shared_ptr<ITransport>>::template Reject<TransportError>(
+     ErrorCode::TLS,
+     "This TLS engine cannot wrap a transport it did not build; override "
+     "ITlsEngine::Wrap(std::shared_ptr<ITransport>, Limits, Timeouts) to support it"
+   );
 }
 
 std::shared_ptr<ITlsEngine>

@@ -94,7 +94,13 @@ struct Server::State {
           MakeDefaultIoBackend()
         }
       , readiness_{BuildPollers(config_)}
-      , acceptor_{accept_readiness_, SocketPlatform::Listen(config_.port_), config_.policy_} {}
+      , acceptor_{accept_readiness_, SocketPlatform::Listen(config_.port_), config_.policy_} {
+#if JSPRONET_HAS_IOCP
+      if (config_.proactor_threads_ > 0) {
+         proactor_ = MakeIocpProactor(config_.proactor_threads_);
+      }
+#endif
+   }
    /** @brief Configuration, kept here so a detached session never reads a dead `Server`. */
    ServerConfig config_;
 
@@ -182,6 +188,17 @@ struct Server::State {
 
    /** @brief Poller that drives the listener, kept apart from the connection shards. */
    SocketReadiness accept_readiness_;
+
+#if JSPRONET_HAS_IOCP
+   /**
+    * @brief Completion port used for connection I/O, or null when the reactor is in charge.
+    *
+    * Transports keep a reference to it, so it is stopped explicitly before this state is destroyed:
+    * closing the port discards queued completions, and a discarded completion is a coroutine that
+    * never resumes.
+    */
+   std::shared_ptr<IIoProactor> proactor_{};
+#endif
 
    /**
     * @brief One poller per configured shard, each serving the connections assigned to it.
@@ -326,10 +343,17 @@ Server::~Server() {
    for (auto const& poller : state_->readiness_) {
       poller->Stop();
    }
-
    state_->accept_readiness_.Stop();
    state_->StopPools();
    state_->accept_pool_.Stop();
+
+#if JSPRONET_HAS_IOCP
+   // Last: every transport holds a reference, so its operations have all settled by now, and
+   // closing the port with completions still queued would strand their coroutines.
+   if (state_->proactor_) {
+      state_->proactor_->Stop();
+   }
+#endif
 }
 
 Server&
@@ -604,14 +628,38 @@ Server::Run() noexcept(false) {
                continue;
 
             case AcceptOutcome::CONNECTED: {
-               // The TLS engine decides what the connection actually is. `NullTlsEngine` hands back
-               // a plain transport, so a build with no crypto library behaves exactly as before.
-               auto transport = co_await state->config_.tls_->Wrap(
-                 state->NextPoller(),
-                 result.socket_,
-                 state->config_.limits_,
-                 state->config_.timeouts_
-               );
+               // The transport decides what the connection actually is. With a completion port the
+               // socket is associated with it and every read and write is posted; otherwise a plain
+               // readiness-driven transport is built by the TLS engine.
+               //
+               // TLS then decorates whichever transport won, rather than replacing it: that is what
+               // lets it compose with both I/O models instead of forcing the poller.
+               auto transport = std::shared_ptr<ITransport>{};
+#if JSPRONET_HAS_IOCP
+               if (state->proactor_) {
+                  transport = MakeIocpTransport(
+                    state->proactor_,
+                    result.socket_,
+                    state->config_.limits_,
+                    state->config_.timeouts_
+                  );
+               } else
+#endif
+               {
+                  transport = co_await state->config_.tls_->Wrap(
+                    state->NextPoller(),
+                    result.socket_,
+                    state->config_.limits_,
+                    state->config_.timeouts_
+                  );
+               }
+
+               if (state->config_.tls_->Secured()) {
+                  transport = co_await state->config_.tls_->Wrap(
+                    std::move(transport), state->config_.limits_, state->config_.timeouts_
+                  );
+               }
+
                auto socket = AsyncSocket::Wrap(transport, result.socket_);
 
                auto& metrics = *state->config_.metrics_;

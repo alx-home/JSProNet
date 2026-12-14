@@ -30,9 +30,9 @@ SOFTWARE.
 #include "HttpRequestParser.h"
 #include "HttpResponse.h"
 #include "Observability.h"
+#include "Proactor.h"
 #include "Tls.h"
 #include "Types.h"
-#include "WebSocketStream.h"
 
 #include <promise/promise.h>
 
@@ -82,6 +82,26 @@ struct ServerConfig {
 
    /** @brief Whether to reuse connections for further requests when the peer allows it. */
    bool keep_alive_{true};
+
+#if JSPRONET_HAS_IOCP
+   /**
+    * @brief Number of I/O completion port threads; `0` keeps the readiness poller.
+    *
+    * Setting this switches connection I/O from the poller to a completion port, which removes the
+    * `WSAPoll` scan and the per-completion hand-off to the handler pool: a waiting coroutine is
+    * resumed on the thread that received the completion. Accepting still goes through `Acceptor`,
+    * so `pollers_` is unused in this mode.
+    *
+    * It composes with TLS: the transport the port produces is handed to `ITlsEngine::Wrap`, so an
+    * engine that supports decorating a transport keeps working. An engine that only implements the
+    * readiness overload rejects the connection with `ErrorCode::TLS` rather than serving it
+    * unsecured.
+    *
+    * Only declared where completion ports exist, so selecting it on another platform is a compile
+    * error rather than a runtime surprise.
+    */
+   std::size_t proactor_threads_{0};
+#endif
 
    /**
     * @brief TLS engine used for every accepted connection.

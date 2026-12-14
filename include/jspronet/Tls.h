@@ -87,6 +87,31 @@ public:
    ) noexcept(false) = 0;
 
    /**
+    * @brief Wrap a transport the server already built, instead of an accepted socket.
+    *
+    * This is the seam that lets TLS compose with any I/O model. `Wrap(readiness, socket, ...)`
+    * assumes the transport it builds is readiness-driven, which is true for the poller and false
+    * for a completion port: there is nothing to wait on, so a handshake cannot be driven that way.
+    * Given an already-built transport, an engine just decorates it - decrypt on read, encrypt on
+    * write - and the I/O model underneath is irrelevant.
+    *
+    * The default implementation reports that the engine cannot do this, so engines written against
+    * the readiness overload keep compiling and keep working on the poller; only a server configured
+    * with both TLS and a completion port needs the override.
+    *
+    * @param inner Transport to decorate; ownership transfers on success.
+    * @param limits Size limits to apply.
+    * @param timeouts Deadlines to apply, including a TLS handshake budget.
+    *
+    * @return A handle for the secured transport.
+    *
+    * @throws TransportError with `ErrorCode::TLS` when the engine does not support it, and
+    *         `std::system_error` if the handshake fails.
+    */
+   [[nodiscard]] virtual WPromise<std::shared_ptr<ITransport>>
+   Wrap(std::shared_ptr<ITransport> inner, Limits limits, Timeouts timeouts) noexcept(false);
+
+   /**
     * @brief Whether this engine secures connections.
     *
     * @return True for a real TLS engine; false for `NullTlsEngine`. Lets a server log which mode it
@@ -117,6 +142,19 @@ public:
     * @return Always false.
     */
    [[nodiscard]] bool Secured() const noexcept override { return false; }
+
+   /**
+    * @brief Hand the transport back unchanged.
+    *
+    * Nothing to negotiate, so the server's own transport is already the answer. This is what makes
+    * a completion port usable without a TLS engine.
+    *
+    * @param inner Transport to hand back; ownership transfers.
+    *
+    * @return A handle resolving to @p inner.
+    */
+   WPromise<std::shared_ptr<ITransport>>
+   Wrap(std::shared_ptr<ITransport> inner, Limits, Timeouts) noexcept(false) override;
 };
 
 /**

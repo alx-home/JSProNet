@@ -38,15 +38,16 @@ SOFTWARE.
 #include <jspronet/Error.h>
 #include <jspronet/HttpRequestParser.h>
 #include <jspronet/HttpRequestReader.h>
-#include <jspronet/SocketPlatform.h>
 #include <jspronet/IoBackend.h>
 #include <jspronet/Observability.h>
 #include <jspronet/Server.h>
-#include <jspronet/Tls.h>
+#include <jspronet/SocketPlatform.h>
 #include <jspronet/SocketReadiness.h>
+#include <jspronet/Tls.h>
 #include <jspronet/Transport.h>
 #include <jspronet/Types.h>
 #include <jspronet/WebSocketHandshake.h>
+#include <jspronet/WebSocketStream.h>
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
@@ -917,6 +918,23 @@ TEST_CASE("A custom TLS engine can replace the transport for every connection", 
          };
 
          return WPromise<std::shared_ptr<transport::ITransport>>{std::move(task)};
+      }
+
+      /**
+       * @brief Decorate the transport the server already built.
+       *
+       * This is the overload that composes with any I/O model. An engine that only implements the
+       * readiness form gets the default, which rejects - deliberately, so a secured server never
+       * silently serves plaintext.
+       */
+      WPromise<std::shared_ptr<transport::ITransport>> Wrap(
+        std::shared_ptr<transport::ITransport> inner,
+        transport::Limits,
+        transport::Timeouts
+      ) noexcept(false) override {
+         return WPromise<std::shared_ptr<transport::ITransport>>::Resolve(
+           std::make_shared<RecordingTransport>(std::move(inner), bytes_)
+         );
       }
 
       [[nodiscard]] bool Secured() const noexcept override { return true; }

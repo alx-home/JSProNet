@@ -506,6 +506,58 @@ jobs:
           if-no-files-found: error
           path: release-artifacts-windows/
 
+  windows-test:
+    name: Windows tests (MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Ensure Ninja
+        shell: powershell
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+             choco install -y ninja --no-progress
+          }
+          ninja --version
+
+      - name: Configure Windows Debug with cl.exe
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          if not defined VSINSTALL (
+            echo Visual Studio not found
+            exit /b 1
+          )
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build-win-test -G "Ninja" ^
+            -DCMAKE_C_COMPILER=cl.exe ^
+            -DCMAKE_CXX_COMPILER=cl.exe ^
+            -DCMAKE_BUILD_TYPE=Debug ^
+            -DJSPRONET_BUILD_TESTS=ON ^
+            -DJSPROCPP_BUILD_TESTS=OFF
+
+      - name: Build tests
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake --build build-win-test --config Debug
+
+      # Windows is the only platform with the completion-port transport, so this job is the only
+      # place `iocp_transport_test` runs. Its absence was the reason a regression there could reach
+      # master unnoticed.
+      - name: Run tests
+        shell: cmd
+        run: |
+          ctest --test-dir build-win-test --output-on-failure --timeout 300
+
   windows-release-msvc:
     name: Windows Release with cl.exe (MSVC)
     runs-on: windows-latest
