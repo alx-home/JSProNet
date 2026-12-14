@@ -29,6 +29,8 @@ SOFTWARE.
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
+#include <iostream>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -74,7 +76,22 @@ PlainTransport::PlainTransport(
    read_buffer_.resize(limits_.read_buffer_bytes_);
 }
 
-PlainTransport::~PlainTransport() { SocketPlatform::Close(socket_); }
+PlainTransport::~PlainTransport() {
+   // Cancel before closing. The poller still holds this descriptor in its registration set, and it
+   // calls `epoll_ctl` on it from another thread, so closing first is a use-after-close that a
+   // sanitizer reports as a race on the descriptor - and that a real run reports as the poller
+   // acting on whatever socket the kernel handed the same number to next. `Cancel` waits for the
+   // poller to publish a revision that no longer contains the socket, which is what makes the
+   // `Close` below safe. A `Stop()` before the destructor already did this; the repeat is harmless.
+   try {
+      readiness_.Cancel(socket_);
+   } catch (std::exception const& error) {
+      // Nothing useful can be done from a destructor, but a silent no-op would hide a leak.
+      std::cerr << "Socket cancellation on destruction failed: " << error.what() << std::endl;
+   }
+
+   SocketPlatform::Close(socket_);
+}
 
 void
 PlainTransport::Stop() noexcept {

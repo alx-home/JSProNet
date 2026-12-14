@@ -230,8 +230,7 @@ TEST_CASE("Invalid socket adoption and nonblocking setup fail explicitly", "[tra
      std::invalid_argument
    );
    REQUIRE_THROWS_AS(
-     transport::SocketPlatform::Nonblocking(transport::SocketPlatform::INVALID),
-     std::system_error
+     transport::SocketPlatform::Nonblocking(transport::SocketPlatform::INVALID), std::system_error
    );
 }
 
@@ -285,18 +284,18 @@ TEST_CASE("Socket readiness poller has a debug thread name", "[transport]") {
       try {
          co_await readiness.Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
       } catch (QueueStopped const&) {
-#ifdef _WIN32
+#   ifdef _WIN32
          PWSTR description = nullptr;
          if (SUCCEEDED(GetThreadDescription(GetCurrentThread(), &description))) {
             named = description && std::wstring_view{description} == L"SocketReadiness";
             LocalFree(description);
          }
-#else
+#   else
          std::array<char, 16> description{};
          if (pthread_getname_np(pthread_self(), description.data(), description.size()) == 0) {
             named = std::string_view{description.data()} == "SocketReadiness";
          }
-#endif
+#   endif
       }
    }};
 
@@ -316,6 +315,11 @@ TEST_CASE("Socket readiness poller has a debug thread name", "[transport]") {
    REQUIRE(PromiseCheck::DoneWithin(observer));
    REQUIRE(observer.Resolved());
    REQUIRE(named);
+
+   // The receiver is a raw descriptor registered with the poller, so the test owes the same
+   // cancellation a transport does before it closes: `Cancel` is what waits for the poller to
+   // publish a revision without this socket, and closing first would race `epoll_ctl`.
+   readiness.Cancel(receiver.socket_);
 }
 #endif
 
