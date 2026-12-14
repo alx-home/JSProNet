@@ -80,12 +80,10 @@ AsyncSocket::Wrap(std::shared_ptr<ITransport> transport, NativeSocket handle) {
 }
 
 AsyncSocket::AsyncSocket(SocketReadiness& readiness, NativeSocket socket)
-   : transport_{PlainTransport::Adopt(readiness, socket)}
-   , socket_{socket} {}
+   : transport_{PlainTransport::Adopt(readiness, socket)} {}
 
-AsyncSocket::AsyncSocket(NativeSocket handle, std::shared_ptr<ITransport> transport)
-   : transport_{std::move(transport)}
-   , socket_{handle} {}
+AsyncSocket::AsyncSocket(NativeSocket, std::shared_ptr<ITransport> transport)
+   : transport_{std::move(transport)} {}
 
 AsyncSocket::~AsyncSocket() = default;
 

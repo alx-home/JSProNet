@@ -39,6 +39,7 @@ SOFTWARE.
 #include <jspronet/HttpRequestParser.h>
 #include <jspronet/HttpRequestReader.h>
 #include <jspronet/SocketPlatform.h>
+#include <jspronet/IoBackend.h>
 #include <jspronet/Observability.h>
 #include <jspronet/Server.h>
 #include <jspronet/Tls.h>
@@ -67,6 +68,7 @@ SOFTWARE.
 #   include <sys/socket.h>
 #endif
 
+#if defined(_MSC_VER)
 namespace Catch {
 
 /** @brief Render `std::string_view` readably; Catch2 3.5 only compiles this under a config flag. */
@@ -76,6 +78,7 @@ StringMaker<std::string_view>::convert(std::string_view value) {
 }
 
 }  // namespace Catch
+#endif
 
 namespace {
 
@@ -868,14 +871,17 @@ TEST_CASE("Metrics count real traffic through the server", "[observability]") {
 
    // One exchange on one connection.
    std::array<char, 4096> const request{"GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"};
-   REQUIRE(send(client, request.data(), request.size() - 1, 0) == request.size() - 1);
+   REQUIRE(
+     send(client, request.data(), static_cast<int>(request.size() - 1), 0)
+     == static_cast<int>(request.size() - 1)
+   );
 
    std::string response{};
    auto const  deadline = std::chrono::steady_clock::now() + 10s;
    while (response.find("\r\n\r\n") == std::string::npos
           && std::chrono::steady_clock::now() < deadline) {
       std::array<char, 4096> buffer;
-      auto const             count = recv(client, buffer.data(), buffer.size(), 0);
+      auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
       if (count > 0) {
          response.append(buffer.data(), static_cast<std::size_t>(count));
       } else {
@@ -960,4 +966,91 @@ TEST_CASE("Metric and log-level names are stable", "[observability]") {
    REQUIRE(clock);
    auto const first = clock->Now();
    REQUIRE(clock->Now() >= first);
+}
+TEST_CASE("The I/O backend is selectable and the poller survives the swap", "[backend]") {
+   // Phase 5 is about not being welded to `poll`. The seam is what has to be right here: the same
+   // reactor must run over an explicitly chosen backend, report which one it used, and serve
+   // traffic. The epoll implementation is Linux-only, so its parity is checked by the same suite
+   // running on Linux; asking for it on Windows is a compile error, not a runtime throw.
+   // fall back.
+   auto const poll = transport::MakePollBackend();
+   REQUIRE(poll);
+   REQUIRE(poll->Name() == "poll");
+   REQUIRE(transport::SocketPlatform::Valid(poll->WakeSocket()));
+
+   SECTION("the default backend is usable and named") {
+      auto const backend = transport::MakeDefaultIoBackend();
+      REQUIRE(backend);
+#if JSPRONET_HAS_EPOLL
+      REQUIRE(backend->Name() == "epoll");
+#else
+      REQUIRE(backend->Name() == "poll");
+#endif
+   }
+
+#if JSPRONET_HAS_EPOLL
+   SECTION("epoll is available and selectable where it exists") {
+      auto const backend = transport::MakeEpollBackend();
+      REQUIRE(backend);
+      REQUIRE(backend->Name() == "epoll");
+   }
+#endif
+
+   SECTION("a poller built on an explicit backend serves a wait") {
+      Pool<true, 1>              pool{"backend pool"};
+      transport::SocketReadiness readiness{
+        [&pool](std::function<void()> completion) { pool.Dispatch(std::move(completion)); },
+        nullptr,
+        poll
+      };
+
+      REQUIRE(readiness.BackendName() == "poll");
+
+      Pair pair{};
+
+      char const byte = 'x';
+      REQUIRE(transport::SocketPlatform::Send(pair.client_, std::span<char const>{&byte, 1}) == 1);
+
+      auto wait = readiness.Wait(
+        pair.server_, transport::SocketReadiness::Event::READ, std::chrono::steady_clock::now() + 5s
+      );
+      wait.WaitDone();
+      REQUIRE(wait.Resolved());
+
+      readiness.Cancel(pair.server_);
+   }
+
+   SECTION("the default backend expires a silent wait on time") {
+      // The deadline path must behave identically whichever backend is selected, so this pins it
+      // through `MakeDefaultIoBackend()`.
+      Pool<true, 1>              pool{"backend deadline pool"};
+      transport::SocketReadiness readiness{
+        [&pool](std::function<void()> completion) { pool.Dispatch(std::move(completion)); },
+        nullptr,
+        transport::MakeDefaultIoBackend()
+      };
+
+      Pair pair{};
+
+      auto const started = std::chrono::steady_clock::now();
+      auto       wait =
+        readiness.Wait(pair.server_, transport::SocketReadiness::Event::READ, started + 200ms);
+
+      while (!wait.Done() && (std::chrono::steady_clock::now() - started) < 10s) {
+         std::this_thread::sleep_for(1ms);
+      }
+
+      REQUIRE(wait.Done());
+      REQUIRE(wait.Rejected());
+
+      auto const error = wait.Exception();
+      REQUIRE(error);
+      try {
+         std::rethrow_exception(error);
+      } catch (transport::TransportError const& failure) {
+         REQUIRE(failure.Code() == transport::ErrorCode::TIMEOUT);
+      }
+
+      readiness.Cancel(pair.server_);
+   }
 }

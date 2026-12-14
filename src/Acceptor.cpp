@@ -24,6 +24,14 @@ SOFTWARE.
 
 #include <jspronet/Acceptor.h>
 
+#ifdef _WIN32
+#   include <ws2tcpip.h>
+#else
+#   include <arpa/inet.h>
+#   include <netinet/in.h>
+#   include <sys/socket.h>
+#endif
+
 #include <algorithm>
 #include <stdexcept>
 #include <system_error>

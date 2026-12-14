@@ -25,6 +25,7 @@ SOFTWARE.
 #pragma once
 
 #include "NativeSocket.h"
+#include "IoBackend.h"
 #include "Observability.h"
 
 #include <promise/promise.h>
@@ -42,6 +43,9 @@ namespace transport {
  */
 class SocketReadiness {
 public:
+   /** @brief Schedules a completion on the pool. */
+   using CompletionDispatcher = std::function<void(std::function<void()>)>;
+
    /** @brief Direction a socket is being waited on for. */
    enum class Event {
       /** @brief The socket can be read without blocking. */
@@ -140,8 +144,32 @@ public:
     */
    void Stop() noexcept;
 
+   /**
+    * @brief Backend this poller waits with.
+    *
+    * @return Its name, for logs and tests.
+    */
+   [[nodiscard]] std::string_view BackendName() const noexcept;
+
+   /**
+    * @brief Construct the poller with an explicit I/O backend.
+    *
+    * The injection point for phase 5: the reactor is identical whichever backend it waits with.
+    *
+    * @param dispatcher Schedules completion work on the pool.
+    * @param metrics Counters that receive completed and expired waits; may be null.
+    * @param backend How to wait for readiness, for example `MakeEpollBackend()`.
+    *
+    * @throws std::bad_alloc if the poller state or its thread cannot be allocated.
+    * @throws std::system_error if the poller thread or the backend cannot start.
+    */
+   SocketReadiness(
+     CompletionDispatcher        dispatcher,
+     std::shared_ptr<Metrics>    metrics,
+     std::shared_ptr<IIoBackend> backend
+   ) noexcept(false);
+
 private:
-   using CompletionDispatcher = std::function<void(std::function<void()>)>;
    /**
     * @brief Construct the poller with a completion dispatcher.
     *

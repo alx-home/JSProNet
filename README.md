@@ -81,6 +81,7 @@ The promise layer costs little because it does little: a wait that can be satisf
 | Socket-free protocol pieces | `HttpRequestParser`, `WebSocketHandshake::Accept`, `WebSocketProtocol` |
 | Pluggable transport | `ITransport` / `PlainTransport`, injected per connection through `ITlsEngine` |
 | Observability | `Metrics` counters (always on), `Metrics::Sink`, `LogSink`, injectable `Clock` |
+| I/O backends | `IIoBackend`: portable `poll`/`WSAPoll`, or `epoll` on Linux |
 | TLS seam | `ServerConfig::tls_`: `NullTlsEngine` by default (no crypto linked), your engine to negotiate TLS |
 | Runtime limits | `Limits`, `Timeouts`, `ConnectionPolicy` - all configurable, no rebuild |
 | Benchmarks | `transport_benchmark`: wall-clock **and** CPU time per operation, per-core throughput |
@@ -1133,8 +1134,43 @@ The remaining messages report internal failures: `HTTP parser made no progress` 
 - Keep-alive is managed by `Server` (idle timeout, `Connection: close` in both directions). When using `HttpRequestReader` directly, the application decides when to close a connection and whether to read another request.
 - WebSocket output is text only: no binary messages, no application pings, no extensions such as permessage-deflate, no subprotocol negotiation, and no close frame on `Stop()`.
 - IPv4 only, always bound to all interfaces.
-- One poller thread using `poll`/`WSAPoll`. There is no epoll or IOCP backend yet, so the poller is O(n) per cycle and a single thread: it fits thousands of connections, not hundreds of thousands. See the measured ceiling in [Performance](#performance).
+- One poller thread. `epoll` is available on Linux ([I/O backends](#io-backends)) and costs O(ready) per cycle; Windows still uses `WSAPoll`, which is O(n), and there is no IOCP backend yet. A single poller fits thousands of connections, not hundreds of thousands. See the measured ceiling in [Performance](#performance).
 
+## I/O backends
+
+The poller waits through an `IIoBackend`, chosen per poller. The reactor above it is identical either way, so switching is one argument:
+
+```cpp
+#include <jspronet/IoBackend.h>
+
+// Portable: poll / WSAPoll. O(n) per call, everywhere.
+auto readiness = transport::SocketReadiness{dispatcher, metrics, transport::MakePollBackend()};
+
+// Linux: epoll. The syscall costs O(ready) instead of O(n).
+auto readiness = transport::SocketReadiness{dispatcher, metrics, transport::MakeEpollBackend()};
+
+// Whatever this platform does best: epoll on Linux, otherwise poll.
+auto readiness = transport::SocketReadiness{dispatcher, metrics, transport::MakeDefaultIoBackend()};
+
+readiness.BackendName();   // "poll" or "epoll"
+```
+
+`IIoBackend` is deliberately one call wide - hand it the descriptors you care about and a timeout, get back how many are ready:
+
+```cpp
+int Wait(std::span<SocketPlatform::PollDescriptor> descriptors, std::chrono::milliseconds timeout);
+void Wake() const;
+void Drain() const;
+NativeSocket WakeSocket() const;
+```
+
+- **`PollBackend`** forwards to `poll`/`WSAPoll`. It is the pre-2.0 behaviour behind the seam, so nothing changes for existing users.
+- **`EpollBackend`** keeps a registration set, diffs it against the descriptors it is handed each cycle (`EPOLL_CTL_ADD`/`MOD`/`DEL`), and calls `epoll_wait`. The userspace diff is O(n), but the **syscall** is O(ready): unlike `poll`, `epoll_wait` does not copy the descriptor array in either direction, and `WSAPoll` on Windows is considerably slower than either.
+- `MakeEpollBackend()` throws `std::logic_error` off Linux rather than silently falling back, so a platform mistake is loud.
+
+**What is not here:** there is no IOCP backend. IOCP is completion-based, not readiness-based, so it does not fit this seam - it would need the transport itself to submit `WSARecv`/`WSASend` and report completions, which is a different architecture rather than another `IIoBackend`. On Windows the honest position is: `WSAPoll` serves thousands of connections, IOCP is needed past that, and it is future work rather than something to pretend is present.
+
+**Sharding** (N pollers, connections assigned at accept) is also not implemented. The seam makes it possible - construct several pollers and assign sockets - but `Server` still runs one.
 ## Observability
 
 A server you cannot see into is not operable. The counters are **always maintained** (cheap atomics); a sink only decides where they go.
@@ -1175,21 +1211,30 @@ Names come from `MetricName()`, which is a stable contract: dashboards can key o
 - Reading without a sink works too: `metrics.Get(Metric::REQUESTS_TOTAL)` from anywhere.
 ## Performance
 
-This library is fast where it matters, and the design is the reason: a request is validated in a single pass, a response is written with one allocation, a wait costs one promise and one poll registration, and nothing is copied that the caller already owns. Measured on Windows 11 24H2, MSVC 19.52, x86-64, **Release** (`/O2`), 100 samples per benchmark:
+This library is fast where it matters, and the design is the reason: a request is validated in a single pass, a response is written with one allocation, a wait costs one promise and one poll registration, and nothing is copied that the caller already owns.
 
-| Benchmark | Wall | CPU | Per core | Derived rate |
-| --- | --- | --- | --- | --- |
-| `HttpRequestParser::Feed`, 2232 B request, one call | 1.65 us | 1.67 us | 598 k/s | **1.4 GiB/s** |
-| `HttpRequestParser::Feed`, same request in 64 B chunks | 2.39 us | 2.36 us | 423 k/s | 61 ns per chunk |
-| `WebSocketHandshake::Accept`, SHA-1 + Base64 | 0.78 us | 0.62 us | 1.6 M/s | **1.3 M handshakes/s** |
-| `WebSocketProtocol::Feed`, 1 KiB text frame | 2.17 us | 2.22 us | 451 k/s | 0.45 GiB/s |
-| `WebSocketProtocol::QueueText`, 1 KiB payload (masked) | 0.42 us | 0.42 us | 2.4 M/s | **2.4 GiB/s** |
-| `HttpResponse::Serialize`, 4 KiB body | 0.30 us | 0.30 us | 3.4 M/s | **13.6 GiB/s** |
-| `AsyncSocket` round trip, 64 B echo | 13.2 us | 13.3 us | 75 k/s | 1 echo per round trip |
-| `AsyncSocket` round trip, 16 KiB echo | 17.5 us | 17.6 us | 57 k/s | 1 echo per round trip |
-| `AsyncSocket` read, data already buffered | 5.9 us | 6.5 us | 153 k/s | send + recv, no wait |
-| `AsyncSocket` read, socket **not** ready | 25.4 us | 24-43 us | 19-41 k/s | one poller wake + dispatch |
-| `SocketReadiness`, 64 sockets ready at once, per socket | 9.2 us | 13-19 us | 52-79 k/s | 1 of 64 in one poll cycle |
+Measured on both platforms, **Release**, 100 samples per benchmark. In-memory numbers are stable across runs; socket numbers are not (see the note below).
+
+| Benchmark | Windows 11 / MSVC 19.52 / `poll` | Linux 6.18 / GCC 14.2 / `epoll` |
+| --- | --- | --- |
+| `HttpRequestParser::Feed`, 2232 B request, one call | **1.55 us** (1.4 GiB/s) | **1.62 us** (1.4 GiB/s) |
+| `HttpRequestParser::Feed`, same request in 64 B chunks | 2.24 us | 3.28 us |
+| `WebSocketHandshake::Accept`, SHA-1 + Base64 | 0.72 us | **0.57 us** |
+| `WebSocketProtocol::Feed`, 1 KiB text frame | 2.14 us | 2.10 us |
+| `WebSocketProtocol::QueueText`, 1 KiB payload (masked) | 0.38 us | **0.35 us** |
+| `HttpResponse::Serialize`, 4 KiB body | 0.33 us (12 GiB/s) | **0.22 us** (18 GiB/s) |
+| `AsyncSocket` round trip, 64 B echo | 19.5 us | **10.7 us** |
+| `AsyncSocket` round trip, 16 KiB echo | 21.7 us | **14.3 us** |
+| `AsyncSocket` read, data already buffered | 5.9 us | **4.5 us** |
+| `AsyncSocket` read, socket **not** ready | 25.4 us | 48.4 us |
+| `SocketReadiness`, 64 sockets ready at once, per socket | **9.2 us** | 14.8 us |
+
+The same test suite runs on both (`62` cases on Linux, `56` on Windows - the epoll and fault-injection cases only exist there), and the CPU column from `transport_benchmark "[cpu]"` shows `cpu/wall` of 1.00 for every in-memory row on both platforms.
+
+Two things the cross-platform numbers say, which a single-machine table could not:
+
+- **GCC 14 wins the in-memory paths**, by 20-30 % on serialization and the handshake. Nothing in the code is platform-specific there, so this is the compiler, not the design.
+- **Polling differs for real.** `epoll` halves the round-trip latency (10.7 us against 19.5 us) because `WSAPoll` is a linear scan every call, and that gap is exactly what the [I/O backends](#io-backends) seam exists to close on Linux. The 64-socket batch row is faster on Windows only because it is dominated by thread wake-ups rather than by the scan at that size.
 
 **CPU is measured, not assumed.** The benchmark reports the CPU time the operating system charges the process (`GetProcessTimes` / `CLOCK_PROCESS_CPUTIME_ID`) alongside wall-clock, so each row states how much CPU one operation actually consumes, and "per core" is the throughput a single fully busy core sustains (`1 / cpu`). Two things follow from the numbers:
 
@@ -1245,7 +1290,7 @@ Read against the transport numbers above:
 
 One usage note that cost real debugging time: **destroying a `WPromise` that was never resolved blocks in `~WPromise()`**, which waits for the promise to complete. Create a promise, decide not to use it, and the destructor hangs. Store it, resolve it, or `Detach()` it - this is what the `[[nodiscard("Either store this promise or call Detach()")]]` on `Then`/`Catch`/`Finally` is warning about.
 
-The loopback rows are sensitive to the host, the scheduler and virtualisation, and vary by tens of percent between runs on a shared machine; the in-memory rows are stable to a few percent. The CPU counters are quantised by the operating system (about 15 ms on Windows), which is why each measurement runs until a fixed amount of CPU has accumulated instead of timing a single call. Both are measured in Release: never compare against a sanitizer or Debug run. When the environment forbids loopback connections (many CI sandboxes do) the loopback rows report a skip rather than a failure, so the in-memory numbers stay available everywhere.
+The loopback rows are sensitive to the host, the scheduler and virtualisation, and vary by tens of percent between runs; the in-memory rows are stable to a few percent. The Linux figures come from a Release build of the same commit in WSL2 on the same machine, and the build used for them disables the profiling flags (`-pg`) so the numbers are comparable to MSVC's `/O2`. The CPU counters are quantised by the operating system (about 15 ms on Windows), which is why each measurement runs until a fixed amount of CPU has accumulated instead of timing a single call. Both are measured in Release: never compare against a sanitizer or Debug run. When the environment forbids loopback connections (many CI sandboxes do) the loopback rows report a skip rather than a failure, so the in-memory numbers stay available everywhere.
 
 ## Testing and coverage
 

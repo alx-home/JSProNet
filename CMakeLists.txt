@@ -55,7 +55,9 @@ win32_library(TARGET_NAME JSProNet
 src/AsyncSocket.cpp
         src/SocketPlatform.cpp
         src/SocketReadiness.cpp
-        src/Observability.cpp
+        src/IoBackendEpoll.cpp
+src/IoBackendPoll.cpp
+src/Observability.cpp
 src/Tls.cpp
 src/Transport.cpp
         src/HttpRequestParser.cpp

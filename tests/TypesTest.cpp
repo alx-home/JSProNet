@@ -33,6 +33,7 @@ SOFTWARE.
 #include <string>
 #include <string_view>
 
+#if defined(_MSC_VER)
 namespace Catch {
 
 /**
@@ -43,11 +44,13 @@ namespace Catch {
  * the declaration resolves to a missing symbol as soon as an assertion stringifies a view - which
  * this API does everywhere. Defining it here is the supported escape hatch.
  */
-std::string StringMaker<std::string_view>::convert(std::string_view value) {
+std::string
+StringMaker<std::string_view>::convert(std::string_view value) {
    return std::string{value};
 }
 
 }  // namespace Catch
+#endif
 
 TEST_CASE("Status codes round-trip and classify", "[transport]") {
    REQUIRE(transport::ToCode(transport::Status::OK) == 200);
@@ -88,7 +91,8 @@ TEST_CASE("Methods map to and from their wire tokens", "[transport]") {
    REQUIRE(transport::MethodName(transport::Method::UNKNOWN).empty());
 
    SECTION("every named method round-trips") {
-      for (std::uint8_t raw = 0; raw < static_cast<std::uint8_t>(transport::Method::UNKNOWN); ++raw) {
+      for (std::uint8_t raw = 0; raw < static_cast<std::uint8_t>(transport::Method::UNKNOWN);
+           ++raw) {
          auto const method = static_cast<transport::Method>(raw);
          REQUIRE(transport::MethodFromName(transport::MethodName(method)) == method);
       }
@@ -126,11 +130,15 @@ TEST_CASE("Transport errors expose a switchable code", "[transport]") {
    transport::TransportError const bare{transport::ErrorCode::TIMEOUT};
    REQUIRE(std::string_view{bare.what()} == "Timeout");
 
-   REQUIRE(transport::StatusFor(transport::ErrorCode::INVALID_HTTP) == transport::Status::BAD_REQUEST);
-   REQUIRE(transport::StatusFor(transport::ErrorCode::TOO_LARGE)
-           == transport::Status::CONTENT_TOO_LARGE);
-   REQUIRE(transport::StatusFor(transport::ErrorCode::TIMEOUT)
-           == transport::Status::REQUEST_TIMEOUT);
+   REQUIRE(
+     transport::StatusFor(transport::ErrorCode::INVALID_HTTP) == transport::Status::BAD_REQUEST
+   );
+   REQUIRE(
+     transport::StatusFor(transport::ErrorCode::TOO_LARGE) == transport::Status::CONTENT_TOO_LARGE
+   );
+   REQUIRE(
+     transport::StatusFor(transport::ErrorCode::TIMEOUT) == transport::Status::REQUEST_TIMEOUT
+   );
    REQUIRE(transport::StatusFor(transport::ErrorCode::CANCELLED) == std::nullopt);
 }
 
@@ -157,9 +165,7 @@ TEST_CASE("Requests expose typed header lookups and keep-alive", "[transport]") 
    REQUIRE(request.WantsKeepAlive());
 
    SECTION("Connection: close opts out") {
-      auto const closing = parse(
-        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-      );
+      auto const closing = parse("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
       REQUIRE_FALSE(closing.WantsKeepAlive());
    }
 
@@ -167,9 +173,8 @@ TEST_CASE("Requests expose typed header lookups and keep-alive", "[transport]") 
       auto const legacy = parse("GET / HTTP/1.0\r\nHost: localhost\r\n\r\n");
       REQUIRE_FALSE(legacy.WantsKeepAlive());
 
-      auto const legacy_keep = parse(
-        "GET / HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
-      );
+      auto const legacy_keep =
+        parse("GET / HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
       REQUIRE(legacy_keep.WantsKeepAlive());
    }
 
@@ -178,8 +183,9 @@ TEST_CASE("Requests expose typed header lookups and keep-alive", "[transport]") 
       // mapping: `Method::UNKNOWN` exists for method values a future llhttp adds.
       transport::HttpRequestParser parser{};
       try {
-         static_cast<void>(parser.Feed(std::span<char const>{
-           "BREW /pot HTTP/1.1\r\nHost: localhost\r\n\r\n"}));
+         static_cast<void>(
+           parser.Feed(std::span<char const>{"BREW /pot HTTP/1.1\r\nHost: localhost\r\n\r\n"})
+         );
          FAIL("llhttp accepted an unknown method");
       } catch (transport::TransportError const& error) {
          REQUIRE(error.Code() == transport::ErrorCode::INVALID_HTTP);
@@ -210,7 +216,7 @@ TEST_CASE("Parser limits are configurable per request", "[transport]") {
 
    SECTION("a smaller body limit rejects a body as TooLarge") {
       transport::HttpRequestParser parser{transport::Limits{.body_bytes_ = 4}};
-      std::string const body{
+      std::string const            body{
         "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8\r\n\r\n12345678"
       };
       try {
@@ -237,14 +243,18 @@ TEST_CASE("Response builders set consistent status, type and length", "[transpor
       REQUIRE(text.Code() == 200);
       REQUIRE(text.Phrase() == "OK");
       REQUIRE(text.body_ == "hello");
-      REQUIRE(text.Serialize()
-              == "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
-                 "Content-Length: 5\r\n\r\nhello");
+      REQUIRE(
+        text.Serialize()
+        == "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+           "Content-Length: 5\r\n\r\nhello"
+      );
    }
 
    SECTION("json") {
       auto const json = transport::HttpResponse::Json(transport::Status::CREATED, "{}");
-      REQUIRE(json.Serialize().starts_with("HTTP/1.1 201 Created\r\nContent-Type: application/json"));
+      REQUIRE(
+        json.Serialize().starts_with("HTTP/1.1 201 Created\r\nContent-Type: application/json")
+      );
    }
 
    SECTION("empty") {

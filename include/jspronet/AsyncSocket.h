@@ -135,7 +135,6 @@ private:
    static Promise<void> WriteImpl(std::shared_ptr<AsyncSocket> self, std::string data);
 
    std::shared_ptr<ITransport> transport_;
-   NativeSocket                socket_;
    std::mutex                  mutex_;
    bool                        stopped_{};
    bool                        reading_{};

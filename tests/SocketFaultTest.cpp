@@ -23,6 +23,8 @@ SOFTWARE.
 */
 
 #include <jspronet/SocketPlatform.h>
+#include <jspronet/IoBackend.h>
+#include <functional>
 #include <jspronet/SocketReadiness.h>
 #include <jspronet/WebSocketProtocol.h>
 #include <catch2/catch_test_macros.hpp>
@@ -38,34 +40,49 @@ SOFTWARE.
 namespace {
 
 enum class Call {
-   NONE, SOCKET, BIND, SETSOCKOPT, LISTEN, GETSOCKNAME, CONNECT, ACCEPT, SEND, RECV, POLL,
-   WS_INIT, WS_RECV, WS_SEND, WS_QUEUE
+   NONE,
+   SOCKET,
+   BIND,
+   SETSOCKOPT,
+   LISTEN,
+   GETSOCKNAME,
+   CONNECT,
+   ACCEPT,
+   SEND,
+   RECV,
+   POLL,
+   WS_INIT,
+   WS_RECV,
+   WS_SEND,
+   WS_QUEUE
 };
 std::atomic<Call> failing_call{Call::NONE};
-std::atomic<int> remaining_calls{0};
-std::atomic<int> failure_errno{EIO};
+std::atomic<int>  remaining_calls{0};
+std::atomic<int>  failure_errno{EIO};
 
-bool Fail(Call call) {
+bool
+Fail(Call call) {
    if (call != failing_call.load() || remaining_calls.fetch_sub(1) != 1) {
       return false;
    }
    failing_call = Call::NONE;
-   errno = failure_errno.load();
+   errno        = failure_errno.load();
    return true;
 }
 
 class Failure {
 public:
    explicit Failure(Call call, int error = EIO, int occurrence = 1) {
-      failure_errno = error;
+      failure_errno   = error;
       remaining_calls = occurrence;
-      failing_call = call;
+      failing_call    = call;
    }
    ~Failure() { failing_call = Call::NONE; }
 };
 
 template <typename T>
-bool DoneWithin(WPromise<T> const& promise) {
+bool
+DoneWithin(WPromise<T> const& promise) {
    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
    while (!promise.Done() && std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -76,66 +93,84 @@ bool DoneWithin(WPromise<T> const& promise) {
 }  // namespace
 
 extern "C" {
-int __real_socket(int, int, int);
-int __real_bind(int, sockaddr const*, socklen_t);
-int __real_setsockopt(int, int, int, void const*, socklen_t);
-int __real_listen(int, int);
-int __real_getsockname(int, sockaddr*, socklen_t*);
-int __real_connect(int, sockaddr const*, socklen_t);
-int __real_accept(int, sockaddr*, socklen_t*);
+int     __real_socket(int, int, int);
+int     __real_bind(int, sockaddr const*, socklen_t);
+int     __real_setsockopt(int, int, int, void const*, socklen_t);
+int     __real_listen(int, int);
+int     __real_getsockname(int, sockaddr*, socklen_t*);
+int     __real_connect(int, sockaddr const*, socklen_t);
+int     __real_accept(int, sockaddr*, socklen_t*);
 ssize_t __real_send(int, void const*, size_t, int);
 ssize_t __real_recv(int, void*, size_t, int);
-int __real_poll(pollfd*, nfds_t, int);
-int __real_wslay_event_context_server_init(
-  wslay_event_context_ptr*, wslay_event_callbacks const*, void*
+int     __real_poll(pollfd*, nfds_t, int);
+int     __real_wslay_event_context_server_init(
+  wslay_event_context_ptr*,
+  wslay_event_callbacks const*,
+  void*
 );
 int __real_wslay_event_recv(wslay_event_context_ptr);
 int __real_wslay_event_send(wslay_event_context_ptr);
 int __real_wslay_event_queue_msg(wslay_event_context_ptr, wslay_event_msg const*);
 
-int __wrap_socket(int domain, int type, int protocol) {
+int
+__wrap_socket(int domain, int type, int protocol) {
    return Fail(Call::SOCKET) ? -1 : __real_socket(domain, type, protocol);
 }
-int __wrap_bind(int fd, sockaddr const* address, socklen_t length) {
+int
+__wrap_bind(int fd, sockaddr const* address, socklen_t length) {
    return Fail(Call::BIND) ? -1 : __real_bind(fd, address, length);
 }
-int __wrap_setsockopt(int fd, int level, int name, void const* value, socklen_t length) {
+int
+__wrap_setsockopt(int fd, int level, int name, void const* value, socklen_t length) {
    return Fail(Call::SETSOCKOPT) ? -1 : __real_setsockopt(fd, level, name, value, length);
 }
-int __wrap_listen(int fd, int backlog) {
+int
+__wrap_listen(int fd, int backlog) {
    return Fail(Call::LISTEN) ? -1 : __real_listen(fd, backlog);
 }
-int __wrap_getsockname(int fd, sockaddr* address, socklen_t* length) {
+int
+__wrap_getsockname(int fd, sockaddr* address, socklen_t* length) {
    return Fail(Call::GETSOCKNAME) ? -1 : __real_getsockname(fd, address, length);
 }
-int __wrap_connect(int fd, sockaddr const* address, socklen_t length) {
+int
+__wrap_connect(int fd, sockaddr const* address, socklen_t length) {
    return Fail(Call::CONNECT) ? -1 : __real_connect(fd, address, length);
 }
-int __wrap_accept(int fd, sockaddr* address, socklen_t* length) {
+int
+__wrap_accept(int fd, sockaddr* address, socklen_t* length) {
    return Fail(Call::ACCEPT) ? -1 : __real_accept(fd, address, length);
 }
-ssize_t __wrap_send(int fd, void const* data, size_t length, int flags) {
+ssize_t
+__wrap_send(int fd, void const* data, size_t length, int flags) {
    return Fail(Call::SEND) ? -1 : __real_send(fd, data, length, flags);
 }
-ssize_t __wrap_recv(int fd, void* data, size_t length, int flags) {
+ssize_t
+__wrap_recv(int fd, void* data, size_t length, int flags) {
    return Fail(Call::RECV) ? -1 : __real_recv(fd, data, length, flags);
 }
-int __wrap_poll(pollfd* descriptors, nfds_t count, int timeout) {
+int
+__wrap_poll(pollfd* descriptors, nfds_t count, int timeout) {
    return Fail(Call::POLL) ? -1 : __real_poll(descriptors, count, timeout);
 }
-int __wrap_wslay_event_context_server_init(
-  wslay_event_context_ptr* context, wslay_event_callbacks const* callbacks, void* data
+int
+__wrap_wslay_event_context_server_init(
+  wslay_event_context_ptr*     context,
+  wslay_event_callbacks const* callbacks,
+  void*                        data
 ) {
    return Fail(Call::WS_INIT) ? WSLAY_ERR_NOMEM
                               : __real_wslay_event_context_server_init(context, callbacks, data);
 }
-int __wrap_wslay_event_recv(wslay_event_context_ptr context) {
+int
+__wrap_wslay_event_recv(wslay_event_context_ptr context) {
    return Fail(Call::WS_RECV) ? WSLAY_ERR_CALLBACK_FAILURE : __real_wslay_event_recv(context);
 }
-int __wrap_wslay_event_send(wslay_event_context_ptr context) {
+int
+__wrap_wslay_event_send(wslay_event_context_ptr context) {
    return Fail(Call::WS_SEND) ? WSLAY_ERR_CALLBACK_FAILURE : __real_wslay_event_send(context);
 }
-int __wrap_wslay_event_queue_msg(wslay_event_context_ptr context, wslay_event_msg const* message) {
+int
+__wrap_wslay_event_queue_msg(wslay_event_context_ptr context, wslay_event_msg const* message) {
    return Fail(Call::WS_QUEUE) ? WSLAY_ERR_NOMEM : __real_wslay_event_queue_msg(context, message);
 }
 }
@@ -184,11 +219,13 @@ TEST_CASE("Wake socket setup reports native failures", "[transport]") {
 }
 
 TEST_CASE("Listener retries transient accept failures", "[transport]") {
-   transport::SocketPlatform platform;
+   transport::SocketPlatform         platform;
    transport::SocketPlatform::Socket listener{transport::SocketPlatform::Listen(0)};
    for (int error : {EINTR, ECONNABORTED, ECONNRESET}) {
       Failure failure{Call::ACCEPT, error};
-      REQUIRE(transport::SocketPlatform::Accept(listener.Get()) == transport::SocketPlatform::INVALID);
+      REQUIRE(
+        transport::SocketPlatform::Accept(listener.Get()) == transport::SocketPlatform::INVALID
+      );
    }
 }
 
@@ -210,13 +247,22 @@ TEST_CASE("Wake operations handle socket failures", "[transport]") {
 }
 
 TEST_CASE("Readiness reports poller and wake failures", "[transport]") {
-   Pool<true, 2> pool{"poller fault"};
+   Pool<true, 2>                     pool{"poller fault"};
    transport::SocketPlatform::Socket socket{::socket(AF_INET, SOCK_DGRAM, 0)};
    REQUIRE(transport::SocketPlatform::Valid(socket.Get()));
 
+   // The faults below are injected by linker-wrapping `poll` and `recv`, so the poller must be
+   // pinned to the poll backend: since the I/O seam landed the *default* backend on Linux is
+   // epoll, which never calls `poll` and would make these injections unreachable.
+   auto const poll = transport::MakePollBackend();
+
    SECTION("poll failure rejects pending or subsequent waits") {
-      Failure failure{Call::POLL};
-      transport::SocketReadiness readiness{pool};
+      Failure                    failure{Call::POLL};
+      transport::SocketReadiness readiness{
+        [&pool](std::function<void()> completion) { pool.Dispatch(std::move(completion)); },
+        nullptr,
+        poll
+      };
       auto wait = readiness.Wait(socket.Get(), transport::SocketReadiness::Event::READ);
       if (!DoneWithin(wait)) {
          readiness.Stop();
@@ -226,9 +272,19 @@ TEST_CASE("Readiness reports poller and wake failures", "[transport]") {
       REQUIRE(wait.Rejected());
    }
    SECTION("wake receive failure rejects pending or subsequent waits") {
-      Failure failure{Call::RECV};
-      transport::SocketReadiness readiness{pool};
+      Failure                    failure{Call::RECV};
+      transport::SocketReadiness readiness{
+        [&pool](std::function<void()> completion) { pool.Dispatch(std::move(completion)); },
+        nullptr,
+        poll
+      };
       auto wait = readiness.Wait(socket.Get(), transport::SocketReadiness::Event::READ);
+
+      // Force a wake so the poller has to drain the wake socket: since the parked-wake optimisation
+      // a registration that happens while the poller is running does not wake it, so without this
+      // the injected `recv` failure would never be reached.
+      readiness.Cancel(socket.Get());
+
       if (!DoneWithin(wait)) {
          readiness.Stop();
          FAIL("Readiness did not report wake failure");
@@ -236,8 +292,12 @@ TEST_CASE("Readiness reports poller and wake failures", "[transport]") {
       REQUIRE(wait.Rejected());
    }
    SECTION("interrupted poll is retried") {
-      Failure failure{Call::POLL, EINTR};
-      transport::SocketReadiness readiness{pool};
+      Failure                    failure{Call::POLL, EINTR};
+      transport::SocketReadiness readiness{
+        [&pool](std::function<void()> completion) { pool.Dispatch(std::move(completion)); },
+        nullptr,
+        poll
+      };
       auto wait = readiness.Wait(socket.Get(), transport::SocketReadiness::Event::WRITE);
       if (!DoneWithin(wait)) {
          readiness.Stop();
@@ -256,17 +316,17 @@ TEST_CASE("WebSocket framing reports library failures", "[transport]") {
    }
    SECTION("receive") {
       transport::WebSocketProtocol protocol;
-      Failure failure{Call::WS_RECV};
+      Failure                      failure{Call::WS_RECV};
       REQUIRE_THROWS_WITH(protocol.Feed({}), "WebSocket receive failed: -400");
    }
    SECTION("send") {
       transport::WebSocketProtocol protocol;
-      Failure failure{Call::WS_SEND};
+      Failure                      failure{Call::WS_SEND};
       REQUIRE_THROWS_WITH(protocol.TakeOutput(), "WebSocket send failed: -400");
    }
    SECTION("queue") {
       transport::WebSocketProtocol protocol;
-      Failure failure{Call::WS_QUEUE};
+      Failure                      failure{Call::WS_QUEUE};
       REQUIRE_THROWS_WITH(protocol.QueueText("hello"), "WebSocket queue failed: -500");
    }
 }

@@ -154,7 +154,7 @@ PollFailure(std::exception_ptr& failure) noexcept(false) {
  * @throws std::bad_alloc if the drain failure cannot be stored.
  */
 CycleOutcome
-DrainWake(SocketPlatform& platform, Cycle const& cycle, std::exception_ptr& failure) noexcept(
+DrainWake(IIoBackend const& backend, Cycle const& cycle, std::exception_ptr& failure) noexcept(
   false
 ) {
    if (!cycle.descriptors_.front().revents) {
@@ -162,7 +162,7 @@ DrainWake(SocketPlatform& platform, Cycle const& cycle, std::exception_ptr& fail
    }
 
    try {
-      platform.DrainWake();
+      backend.Drain();
       return CycleOutcome::READY;
    } catch (std::system_error const&) {
       failure = std::current_exception();
@@ -545,9 +545,17 @@ public:
     *
     * @throws std::bad_alloc if the dispatcher cannot be stored.
     */
-   explicit Impl(CompletionDispatcher dispatcher, std::shared_ptr<Metrics> metrics) noexcept(false)
-      : metrics_(std::move(metrics))
+   Impl(
+     CompletionDispatcher        dispatcher,
+     std::shared_ptr<Metrics>    metrics,
+     std::shared_ptr<IIoBackend> backend
+   ) noexcept(false)
+      : io_(backend ? std::move(backend) : MakeDefaultIoBackend())
+      , metrics_(std::move(metrics))
       , dispatcher_(std::move(dispatcher)) {}
+
+   /** @brief Backend in use, for logs and tests. */
+   std::string_view BackendName() const noexcept { return io_ ? io_->Name() : "none"; }
 
    /**
     * @brief Start the poller with shared state retained until its thread exits.
@@ -580,7 +588,7 @@ public:
    ) noexcept(false) {
       auto [promise, resolve, reject] = Promise<void>::Create();
       if (registry_.Register(socket, event, std::move(resolve), std::move(reject), deadline)) {
-         platform_.Wake();
+         io_->Wake();
       }
 
       return std::move(promise);
@@ -599,7 +607,7 @@ public:
       std::vector<Waiter> cancelled = registry_.TakeCancelled(socket, revision, wake);
 
       if (wake) {
-         platform_.Wake();
+         io_->Wake();
       }
 
       registry_.WaitForRevision(revision);
@@ -627,7 +635,7 @@ private:
     */
    bool RequestStop() noexcept {
       registry_.MarkStopped();
-      platform_.Wake();
+      io_->Wake();
 
       if (!registry_.OnReactor()) {
          return false;
@@ -709,7 +717,7 @@ private:
     * @throws std::bad_alloc if the failure cannot be stored.
     */
    CycleOutcome PollOnce(Cycle& cycle, std::exception_ptr& failure) noexcept(false) {
-      int const result = platform_.Poll(cycle.descriptors_, cycle.timeout_);
+      int const result = io_->Wait(cycle.descriptors_, cycle.timeout_);
 
       // The poller is running again, so registrations no longer need to wake it.
       registry_.MarkAwake();
@@ -718,7 +726,7 @@ private:
          return PollFailure(failure);
       }
 
-      return DrainWake(platform_, cycle, failure);
+      return DrainWake(*io_, cycle, failure);
    }
 
    /**
@@ -796,7 +804,7 @@ private:
       std::exception_ptr failure{};
 
       for (;;) {
-         auto cycle = registry_.Snapshot(platform_.WakeSocket());
+         auto cycle = registry_.Snapshot(io_->WakeSocket());
          if (cycle.stop_) {
             break;
          }
@@ -819,16 +827,16 @@ private:
       Shutdown(failure);
    }
 
-   std::shared_ptr<Metrics> metrics_{};
-   SocketPlatform           platform_{};
-   CompletionDispatcher     dispatcher_{};
-   WaitRegistry             registry_{};
-   std::mutex               stop_mutex_{};
-   std::mutex               dispatch_mutex_{};
-   std::mutex               failure_mutex_{};
-   std::exception_ptr       dispatch_error_{};
-   std::exception_ptr       failure_{};
-   std::thread              thread_{};
+   std::shared_ptr<IIoBackend> io_{};
+   std::shared_ptr<Metrics>    metrics_{};
+   CompletionDispatcher        dispatcher_{};
+   WaitRegistry                registry_{};
+   std::mutex                  stop_mutex_{};
+   std::mutex                  dispatch_mutex_{};
+   std::mutex                  failure_mutex_{};
+   std::exception_ptr          dispatch_error_{};
+   std::exception_ptr          failure_{};
+   std::thread                 thread_{};
 };
 
 SocketReadiness::SocketReadiness(CompletionDispatcher dispatcher) noexcept(false)
@@ -838,8 +846,21 @@ SocketReadiness::SocketReadiness(
   CompletionDispatcher     dispatcher,
   std::shared_ptr<Metrics> metrics
 ) noexcept(false)
-   : impl_(std::make_shared<Impl>(std::move(dispatcher), std::move(metrics))) {
+   : SocketReadiness(std::move(dispatcher), std::move(metrics), MakeDefaultIoBackend()) {}
+
+SocketReadiness::SocketReadiness(
+  CompletionDispatcher        dispatcher,
+  std::shared_ptr<Metrics>    metrics,
+  std::shared_ptr<IIoBackend> backend
+) noexcept(false)
+   : impl_(std::make_shared<Impl>(std::move(dispatcher), std::move(metrics), std::move(backend))) {
    impl_->Start();
+}
+
+std::string_view
+SocketReadiness::BackendName() const noexcept {
+   auto const impl = impl_;
+   return impl->BackendName();
 }
 
 SocketReadiness::~SocketReadiness() noexcept { impl_->Stop(); }
