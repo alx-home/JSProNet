@@ -39,9 +39,12 @@ jobs:
       - name: Install tools
         run: |
           set -euo pipefail
+          # gcc-14/g++-14 explicitly: ubuntu-24.04's default g++ is 13, which lacks the C++23
+          # deducing-this support JSProCpp (a dependency) relies on. libssl-dev supplies the SHA-1
+          # used by the WebSocket handshake on Linux.
           sudo apt-get update
           sudo apt-get install -y \
-            cmake ninja-build g++ zlib1g-dev \
+            cmake ninja-build gcc-14 g++-14 libssl-dev zlib1g-dev \
             nghttp2-client slowhttptest nikto nmap python3 curl
 
           mkdir -p "$HOME/.local/bin"
@@ -57,6 +60,8 @@ jobs:
         run: |
           set -euo pipefail
           cmake -S . -B build-security -G Ninja \
+            -DCMAKE_C_COMPILER=gcc-14 \
+            -DCMAKE_CXX_COMPILER=g++-14 \
             -DCMAKE_BUILD_TYPE=Release \
             -DJSPRONET_BUILD_TESTS=ON \
             -DJSPRONET_HTTP2=ON \
