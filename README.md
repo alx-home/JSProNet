@@ -82,6 +82,7 @@ The promise layer costs little because it does little: a wait that can be satisf
 | Pluggable transport | `ITransport` / `PlainTransport`, injected per connection through `ITlsEngine` |
 | Observability | `Metrics` counters (always on), `Metrics::Sink`, `LogSink`, injectable `Clock` |
 | Content coding | `CompressionPolicy`: gzip (zlib or zlib-ng) and optional brotli, RFC 9110 negotiation, `Vary` |
+| Static files | `StaticFiles`: MIME by extension, embedded or mapped resources, mount prefix, SPA fallback, `Cache-Control` |
 | HTTP/2 | `JSPRONET_HTTP2`: cleartext `h2c` through nghttp2 on the same port, multiplexed streams |
 | HTTP conformance | `HEAD` returns `GET` headers with no body on both protocols; `Expect: 100-continue`; `Date`; request smuggling rejected |
 | I/O backends | `IIoBackend`: portable `poll`/`WSAPoll`, or `epoll` on Linux |
@@ -112,6 +113,7 @@ The promise layer costs little because it does little: a wait that can be satisf
 - [Error reference](#error-reference)
 - [Scope and non-goals](#scope-and-non-goals)
 - [Compression](#compression)
+- [Static files](#static-files)
 - [HTTP/2](#http2)
 - [Performance](#performance)
 - [Testing and coverage](#testing-and-coverage)
@@ -821,7 +823,8 @@ and `NoContent()` returns `HTTP/1.1 204 No Content\r\n\r\n`.
 `WebSocketStream::Accept(socket, std::move(request))` validates the upgrade, writes the `101 Switching Protocols` response and resolves with a `std::shared_ptr<WebSocketStream>`. Frames that arrived with the upgrade (`request.remaining_`) are kept for the first `Read`. An invalid handshake rejects before anything is written, so you can still answer with an HTTP error.
 
 - `Read()` resolves with the next complete message (text or binary, fragments reassembled, empty messages included), or with `std::nullopt` once the peer closes. Pings are answered, and a close frame is echoed, before `Read` resolves. Keep a single reader.
-- `WriteText(text)` sends one text frame and resolves once it is written. Calls from one thread are sent in call order; concurrent calls from several threads each send a whole frame, in no particular order.
+- `WriteText(text)` sends one text frame and resolves once it is written. `WriteBinary(bytes)` does the same with a binary frame and applies no UTF-8 validation. Calls from one thread are sent in call order; concurrent calls from several threads each send a whole frame, in no particular order.
+- `LastMessageWasBinary()` reports the frame type of the message the last `Read` returned. A relay that forwards payloads in both directions needs it: re-sending binary bytes as a text frame is rejected by the peer (or silently corrupts it), and a payload of type `std::string` cannot say which it was.
 - Queued and in-flight output is limited to 2 MiB. A `WriteText` beyond that rejects with `WebSocket output queue limit exceeded` and the stream stays open, so you can drop messages for a slow client or `Stop()` it.
 - Once the peer has closed, `WriteText` throws `std::runtime_error` (`WebSocket queue failed: -302`) instead of returning a promise. Inside a coroutine, `co_await` sees an ordinary exception; elsewhere, wrap the call in `try` as `Broadcast` does below.
 - `Stop()` rejects queued writes with `WebSocket is stopped`, cancels a pending `Read` and stops the socket. Later writes reject with `WebSocket is stopped`, and later reads with `Socket is stopped`. No close frame is sent; the connection closes when the last owner releases the socket. A failed write stops the stream the same way.
@@ -1144,10 +1147,10 @@ The remaining messages report internal failures: `HTTP parser made no progress` 
 
 - Server side only: no HTTP or WebSocket client.
 - HTTP/1.1 and cleartext HTTP/2 (`h2c`, [opt-in](#http2)); no HTTP/3. No TLS backend is shipped or linked; a TLS transport is something you implement against `ITransport`, or terminate at a reverse proxy.
-- No routing, URL decoding, query parsing or cookies: `target_` and `headers_` are raw.
+- No routing, URL decoding, query parsing or cookies: `target_` and `headers_` are raw. [`StaticFiles`](#static-files) is the one opinionated handler, and it does no more than look a path up in a map.
 - Request bodies are retained up to `Limits::body_bytes_` (1 MiB by default) and delivered whole; they are not streamed, so a very large upload should use the lower layers.
 - Keep-alive is managed by `Server` (idle timeout, `Connection: close` in both directions). When using `HttpRequestReader` directly, the application decides when to close a connection and whether to read another request.
-- WebSocket output is text only: no binary messages, no application pings, no extensions such as permessage-deflate, no subprotocol negotiation, and no close frame on `Stop()`.
+- WebSocket has no application pings, no extensions such as permessage-deflate, no subprotocol negotiation, and no close frame on `Stop()`. Text and binary messages are both supported in both directions.
 - IPv4 only, always bound to all interfaces.
 - One poller thread per `SocketReadiness`, and `ServerConfig::pollers_` defaults to `1`. `epoll` is available on Linux ([I/O backends](#io-backends)) and costs O(ready) per cycle; Windows uses `WSAPoll`, which is O(n), unless `ServerConfig::proactor_threads_` switches connection I/O to an I/O completion port ([completion ports](#completion-ports)). Sharding multiplies the poller ceiling by its count. See the measured ceiling in [Performance](#performance).
 - Writes are coalesced per call, not buffered across calls: `WriteMany` and `WebSocketStream` gather what is already queued, but there is no output buffer a caller can append to and flush later, and no write behind an `AsyncSocket` operation that is already in flight.
@@ -1308,6 +1311,41 @@ What it does, and what it deliberately does not:
 - **`Vary: Accept-Encoding` is added whenever compression is possible**, not only when applied. That is what stops a shared cache handing a compressed body to a client that cannot decode it - the bug that makes a correct implementation look broken.
 
 Measured on Release, 100 KiB of repetitive HTML: **gzip 175 us, brotli 225 us**, and the ratio is unrealistically good there (0.4 % and 0.1 %) because the body is one repeated string. Realistic mixed markup lands at 10-20 %. The `CompressionTest` suite covers the negotiation corner cases, the skip rules, double-encoding and the bodyless-status case.
+
+## Static files
+
+A server that embeds a web UI has to serve a bundle, and the obvious version of that is wrong in one specific, silent way: a production build emits a separate `.css`, browsers apply strict MIME checking to a stylesheet, and a `.css` answered as `text/html` is **refused** — so the app renders unstyled and the console blames a file that is fine. `StaticFiles.h` is that handler, written once:
+
+```cpp
+#include <jspronet/Server.h>
+#include <jspronet/StaticFiles.h>
+
+// Usually a generated table: path -> bytes, so nothing is read from disk at run time.
+extern std::map<std::string, std::string, std::less<>> const& WEB_BUNDLE;
+
+auto server = transport::Server::Create(config);
+server->OnRequest(transport::StaticFiles(
+  WEB_BUNDLE,
+  transport::StaticFilesConfig{
+    .mount_  = "/ui",                              // strip this prefix before the lookup
+    .index_  = "index.html",
+    .fallback_ = transport::SpaFallback::INDEX,    // unknown extensionless path -> index.html
+    .cache_control_ = "public, max-age=31536000, immutable",
+  }
+));
+server->OnUpgrade(...);  // your WebSocket relay, mounted outside /ui
+```
+
+What it decides for you, and why:
+
+- **`Content-Type` from the extension**, with the four that matter spelled correctly: `text/javascript` (not the older `application/javascript`, per RFC 9239), `text/css`, `text/html`, `font/woff2`. Extensions are matched case-insensitively, and anything unknown becomes `application/octet-stream` so the browser downloads it instead of guessing.
+- **A missing file stays a 404 even with the SPA fallback on.** This is the rule that is usually wrong: answering `index.html` for a missing `.js` makes the browser parse HTML as JavaScript and report a syntax error in a file that is not the one at fault. The fallback applies to extensionless paths only — which is exactly what a client-side router produces.
+- **The mount point is stripped**, so `/ui` and `/ui/` both resolve to the index, `/ui/assets/app.css` resolves to `assets/app.css`, and `/uix/...` is correctly *not* matched.
+- **The query and fragment are removed** before the lookup, so `app.js?v=abc` finds `app.js` instead of 404-ing.
+- **`Cache-Control` applies to matches only** — a 404 must not be cached, or the browser remembers the failure after you deploy the fix.
+- **Folder and resource lookups are a seam**: a `std::map` by reference, or your own `ResourceLookup` over a memory-mapped archive. Nothing is read from disk.
+
+The bodies are copied into the response, because `HttpResponse` owns its bytes once compression may rewrite them. For a bundle of a few hundred kilobytes that is one copy per request; `ETag`/`Last-Modified` in front is the next step if it ever shows in a profile.
 
 ## HTTP/2
 

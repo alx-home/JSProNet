@@ -61,7 +61,7 @@ StringMaker<std::string_view>::convert(std::string_view value) {
 namespace {
 
 /** @brief A body large enough to be worth encoding, and repetitive enough to compress well. */
-std::string
+[[maybe_unused]] std::string
 RepetitiveBody(std::size_t size = 8192) {
    std::string body{};
    body.reserve(size);
@@ -75,7 +75,7 @@ RepetitiveBody(std::size_t size = 8192) {
 }
 
 /** @brief Look up a header on a response. */
-std::string_view
+[[maybe_unused]] std::string_view
 HeaderOf(transport::HttpResponse const& response, std::string_view name) {
    for (auto const& [field, value] : response.headers_) {
       if (transport::EqualsAsciiNoCase(field, name)) {

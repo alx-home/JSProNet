@@ -270,6 +270,7 @@ src/IoBackendPoll.cpp
 src/IocpProactor.cpp
 src/Observability.cpp
 src/Compression.cpp
+src/StaticFiles.cpp
 src/Http2.cpp
 src/Tls.cpp
 src/Transport.cpp
@@ -357,6 +358,7 @@ if(JSPRONET_BUILD_TESTS)
     transport_test(websocket_protocol_test WebSocketProtocolTest)
     transport_test(transport_integration_test TransportIntegrationTest)
     transport_test(compression_test CompressionTest)
+    transport_test(static_files_test StaticFilesTest)
     if(JSPRONET_HTTP2)
         # The HTTP/2 test drives a real nghttp2 *client* session, so it needs the headers that
         # `JSProNet` links privately. Without nghttp2 there is no target at all rather than an empty

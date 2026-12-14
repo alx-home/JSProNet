@@ -61,9 +61,9 @@ public:
     *
     * @param input Bytes received from the client.
     *
-    * @return Complete messages.
+    * @return Complete messages, with their frame types alongside.
     */
-   std::vector<std::string> Feed(std::span<char const> input) {
+   std::pair<std::vector<std::string>, std::vector<bool>> Feed(std::span<char const> input) {
       if (!WantsInput()) {
          throw std::logic_error("WebSocket is not accepting input");
       }
@@ -81,16 +81,17 @@ public:
          throw std::runtime_error("WebSocket receive failed: " + std::to_string(result));
       }
 
-      return std::exchange(messages_, {});
+      return {std::exchange(messages_, {}), std::exchange(types_, {})};
    }
 
    /**
-    * @brief Queue a UTF-8 text message.
-    * @param message Message to send.
+    * @brief Queue a message with an explicit opcode.
+    * @param message Payload; not validated, which is what separates a binary frame from a text one.
+    * @param opcode Frame type.
     */
-   void QueueText(std::string_view message) {
+   void QueueMessage(std::string_view message, wslay_opcode opcode) {
       wslay_event_msg const item{
-        .opcode     = WSLAY_TEXT_FRAME,
+        .opcode     = static_cast<std::uint8_t>(opcode),
         .msg        = reinterpret_cast<std::uint8_t const*>(message.data()),
         .msg_length = message.size()
       };
@@ -100,6 +101,12 @@ public:
          throw std::runtime_error("WebSocket queue failed: " + std::to_string(result));
       }
    }
+
+   /** @brief Queue a UTF-8 text message. */
+   void QueueText(std::string_view message) { QueueMessage(message, WSLAY_TEXT_FRAME); }
+
+   /** @brief Queue a binary message. */
+   void QueueBinary(std::string_view message) { QueueMessage(message, WSLAY_BINARY_FRAME); }
 
    /** @brief Produce and return queued frames. */
    std::string TakeOutput() {
@@ -225,6 +232,9 @@ private:
          );
 
          self.messages_.push_back(std::move(value));
+         // Parallel to `messages_`, so a relay can pick the outgoing frame type without inspecting
+         // the bytes: the opcode is the only place that information exists.
+         self.types_.push_back(message->opcode == WSLAY_BINARY_FRAME);
       } catch (...) {
          self.callback_error_ = std::current_exception();
       }
@@ -233,6 +243,7 @@ private:
    wslay_event_context_ptr  context_{};
    std::span<char const>    input_{};
    std::vector<std::string> messages_{};
+   std::vector<bool>        types_{};
    std::string              output_{};
    std::exception_ptr       callback_error_{};
 };
@@ -248,12 +259,27 @@ WebSocketProtocol& WebSocketProtocol::operator=(WebSocketProtocol&&) noexcept = 
 
 std::vector<std::string>
 WebSocketProtocol::Feed(std::span<char const> input) {
-   return impl_->Feed(input);
+   auto [messages, types] = impl_->Feed(input);
+   // Kept on the protocol object, not on the implementation: the caller needs to recover the frame
+   // type of a message whose payload is an opaque string, and it is this object the caller holds.
+   types_ = std::move(types);
+
+   return messages;
+}
+
+std::vector<bool> const&
+WebSocketProtocol::MessageTypes() const {
+   return types_;
 }
 
 void
 WebSocketProtocol::QueueText(std::string_view message) {
    impl_->QueueText(message);
+}
+
+void
+WebSocketProtocol::QueueBinary(std::string_view message) {
+   impl_->QueueBinary(message);
 }
 
 std::string

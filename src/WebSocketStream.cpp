@@ -82,8 +82,17 @@ WebSocketStream::ReadImpl(std::shared_ptr<WebSocketStream> self) {
       std::string control{};
       {
          std::scoped_lock lock{self->protocol_mutex_};
-         for (auto& message : self->protocol_.Feed(std::span<char const>{input})) {
-            self->received_.push_back(std::move(message));
+         auto             messages = self->protocol_.Feed(std::span<char const>{input});
+         // The frame type travels with the message: a relay has to forward a binary payload as a
+         // binary frame, and the bytes alone cannot tell it that.
+         auto const& types = self->protocol_.MessageTypes();
+         for (std::size_t i = 0; i < messages.size(); ++i) {
+            self->received_.push_back(
+              IncomingMessage{
+                .data_   = std::move(messages[i]),
+                .binary_ = i < types.size() && types[i],
+              }
+            );
          }
 
          control = self->protocol_.TakeOutput();
@@ -96,7 +105,13 @@ WebSocketStream::ReadImpl(std::shared_ptr<WebSocketStream> self) {
    }
    auto message = std::move(self->received_.front());
    self->received_.pop_front();
-   co_return std::optional<std::string>{std::move(message)};
+   self->last_binary_ = message.binary_;
+   co_return std::optional<std::string>{std::move(message.data_)};
+}
+
+bool
+WebSocketStream::LastMessageWasBinary() const noexcept {
+   return last_binary_;
 }
 
 WPromise<void>
@@ -105,6 +120,18 @@ WebSocketStream::WriteText(std::string_view message) {
    {
       std::scoped_lock lock{protocol_mutex_};
       protocol_.QueueText(message);
+      frame = protocol_.TakeOutput();
+   }
+
+   return QueueFrame(std::move(frame));
+}
+
+WPromise<void>
+WebSocketStream::WriteBinary(std::string_view message) {
+   std::string frame;
+   {
+      std::scoped_lock lock{protocol_mutex_};
+      protocol_.QueueBinary(message);
       frame = protocol_.TakeOutput();
    }
 

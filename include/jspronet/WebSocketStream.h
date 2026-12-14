@@ -48,8 +48,19 @@ public:
    Accept(std::shared_ptr<AsyncSocket> socket, HttpRequest request);
    /** @brief Read one complete message, or nullopt on peer close. Use one reader at a time. */
    WPromise<std::optional<std::string>> Read();
+   /**
+    * @brief Whether the message most recently returned by `Read` arrived as a binary frame.
+    *
+    * Read it immediately after the `Read` it belongs to: the value describes that message, and a
+    * relay that forwards payloads in both directions needs it to preserve the frame type.
+    *
+    * @return True when the last message read was a binary frame.
+    */
+   [[nodiscard]] bool LastMessageWasBinary() const noexcept;
    /** @brief Queue a UTF-8 message and resolve only after writing it to the socket. */
    WPromise<void> WriteText(std::string_view message);
+   /** @brief Queue a binary message and resolve only after writing it to the socket. */
+   WPromise<void> WriteBinary(std::string_view message);
    /** @brief Cancel reads and reject queued writes. Safe to call repeatedly. */
    void Stop();
    /** @brief Return whether local shutdown has started. */
@@ -80,12 +91,19 @@ private:
    WebSocketProtocol            protocol_{};
    std::mutex                   protocol_mutex_{};
    std::string                  initial_input_;
-   std::deque<std::string>      received_{};
-   std::mutex                   output_mutex_{};
-   std::deque<OutputFrame>      output_{};
-   std::size_t                  output_size_{};
-   bool                         writing_{};
-   std::atomic<bool>            stopped_{};
+   /** @brief One decoded message with the frame type it arrived in. */
+   struct IncomingMessage {
+      std::string data_{};
+      bool        binary_{};
+   };
+   std::deque<IncomingMessage> received_{};
+   std::mutex                  received_mutex_{};
+   bool                        last_binary_{};
+   std::mutex                  output_mutex_{};
+   std::deque<OutputFrame>     output_{};
+   std::size_t                 output_size_{};
+   bool                        writing_{};
+   std::atomic<bool>           stopped_{};
 };
 
 }  // namespace transport

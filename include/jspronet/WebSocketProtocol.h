@@ -65,6 +65,20 @@ public:
    [[nodiscard]] std::vector<std::string> Feed(std::span<char const> input);
 
    /**
+    * @brief Frame type of each message returned by the most recent `Feed` call.
+    *
+    * `Feed` returns every message as an opaque `std::string`, so the opcode would otherwise be lost
+    * and a relay could not tell a text payload from a binary one. The flags are parallel to the
+    * vector that call returned: `MessageTypes()[i]` is true when message `i` was a binary frame.
+    *
+    * @return One flag per message of the previous `Feed`, empty when nothing was decoded.
+    *
+    * @note Read it immediately after `Feed`; the next call replaces it. This mirrors `TakeOutput`,
+    *       which is likewise read right after the call that produced the frames.
+    */
+   [[nodiscard]] std::vector<bool> const& MessageTypes() const;
+
+   /**
     * @brief Queue a text message for framing.
     *
     * @param message UTF-8 message to send.
@@ -74,6 +88,16 @@ public:
     * @note The connection owner must provide bounded queuing and producer backpressure.
     */
    void QueueText(std::string_view message);
+
+   /**
+    * @brief Queue a binary message for framing.
+    *
+    * @param message Bytes to send; no UTF-8 validation is applied, which is the point of the frame
+    *        type.
+    *
+    * @throws std::runtime_error if the message cannot be queued.
+    */
+   void QueueBinary(std::string_view message);
 
    /**
     * @brief Produce pending frames, including automatic pong and close responses.
@@ -90,6 +114,8 @@ public:
 private:
    class Impl;
    std::unique_ptr<Impl> impl_{};
+   /** @brief Frame types of the messages returned by the most recent `Feed`. */
+   std::vector<bool> types_{};
 };
 
 }  // namespace transport

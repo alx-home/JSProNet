@@ -259,6 +259,48 @@ TEST_CASE("WebSocket framing rejects oversized client messages", "[transport]") 
    REQUIRE(protocol.TakeOutput() == "\x88\x02\x03\xf1"s);
 }
 
+TEST_CASE("WebSocket framing reports the frame type of every message", "[transport]") {
+   // A relay forwards an opaque payload and has to preserve the frame type: re-sending binary bytes
+   // as a text frame makes the peer reject the message (or, worse, silently corrupt it). The type
+   // is therefore reported per message, not per call: one `Feed` can legitimately return a text and
+   // a binary message at once.
+   transport::WebSocketProtocol protocol;
+
+   // One text frame ("hi") followed by one binary frame (0x00 0xff), both masked.
+   auto const frames = "\x81\x82\x01\x02\x03\x04\x69\x6b"s   // text "hi"
+                       "\x82\x82\x01\x02\x03\x04\x01\xfd"s;  // binary {0x00, 0xff}
+
+   auto const messages = protocol.Feed(std::span<char const>{frames});
+   REQUIRE(messages.size() == 2);
+   REQUIRE(messages[0] == "hi");
+   REQUIRE(messages[1] == "\x00\xff"s);
+
+   auto const& types = protocol.MessageTypes();
+   REQUIRE(types.size() == 2);
+   REQUIRE_FALSE(types[0]);
+   REQUIRE(types[1]);
+
+   // The flags describe the last call only, like `TakeOutput` describes the last `Feed`.
+   REQUIRE(protocol.Feed(std::span<char const>{}).empty());
+   REQUIRE(protocol.MessageTypes().empty());
+}
+
+TEST_CASE("A binary message is queued as a binary frame", "[transport]") {
+   // The outgoing side has to match: `QueueBinary` must produce opcode 0x2, and must not reject
+   // bytes that are not valid UTF-8 - that is the whole point of the binary frame type.
+   for (auto const opcode : {std::uint8_t{0x81}, std::uint8_t{0x82}}) {
+      transport::WebSocketProtocol protocol;
+      if (opcode == 0x81) {
+         protocol.QueueText("x");
+      } else {
+         protocol.QueueBinary(std::string_view{"\x00\xff\xfe", 3});
+      }
+
+      auto const frame = protocol.TakeOutput();
+      REQUIRE_FALSE(frame.empty());
+      REQUIRE(static_cast<std::uint8_t>(frame[0]) == opcode);
+   }
+}
 TEST_CASE("WebSocket framing accepts binary data and reports peer closure", "[transport]") {
    transport::WebSocketProtocol protocol;
    auto const                   binary   = "\x82\x83\x01\x02\x03\x04\x01\xfd\x62"s;
