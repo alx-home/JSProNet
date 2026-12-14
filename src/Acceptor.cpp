@@ -89,7 +89,19 @@ Acceptor::Stop() noexcept {
 }
 
 std::size_t
-Acceptor::Released() noexcept {
+Acceptor::Released(std::uint32_t peer) noexcept {
+   {
+      // Decremented first: a peer whose last connection closes must be able to connect again, and
+      // a map entry that reached zero is erased rather than kept, so a long-running server does not
+      // accumulate one entry per address it has ever seen.
+      std::scoped_lock lock{peers_mutex_};
+      if (auto const it = peers_.find(peer); it != peers_.end()) {
+         if (--it->second == 0) {
+            peers_.erase(it);
+         }
+      }
+   }
+
    auto const live = connections_.load();
    if (live == 0) {
       return 0;
@@ -97,6 +109,17 @@ Acceptor::Released() noexcept {
 
    connections_.store(live - 1);
    return live - 1;
+}
+
+bool
+Acceptor::PerPeerExceeded(std::uint32_t peer) noexcept {
+   if (policy_.max_per_peer_ == 0) {
+      return false;  // zero means unlimited, not "refuse everything"
+   }
+
+   std::scoped_lock lock{peers_mutex_};
+   auto const       it = peers_.find(peer);
+   return it != peers_.end() && it->second >= policy_.max_per_peer_;
 }
 
 AcceptOutcome
@@ -115,6 +138,11 @@ Acceptor::TryAccept(NativeSocket& socket, std::uint32_t& peer) noexcept(false) {
       socket = client;
       peer   = ntohl(address.sin_addr.s_addr);
       ++connections_;
+
+      {
+         std::scoped_lock lock{peers_mutex_};
+         ++peers_[peer];
+      }
 
       return AcceptOutcome::CONNECTED;
    }
@@ -157,11 +185,14 @@ Acceptor::Next() noexcept(false) {
          return AcceptResult{.outcome_ = outcome};
       }
 
-      // Over the ceiling. The slot was already counted, so give it back, then either hand the
-      // connection to the caller to answer 503 or close it outright - never leave it queued, which
-      // would silently drop SYNs for every other client.
-      if (connections_.load() > policy_.max_connections_) {
-         Released();
+      // Over either ceiling: the global connection count, or this peer's share of it. One address
+      // opening thousands of connections is the cheapest denial of service against a server with a
+      // total cap, so the per-peer limit is enforced at the same point. The slot was already
+      // counted, so give it back, then either hand the connection to the caller to answer 503 or
+      // close it outright - never leave it queued, which would silently drop SYNs for every other
+      // client.
+      if (connections_.load() > policy_.max_connections_ || PerPeerExceeded(peer)) {
+         Released(peer);
          if (!policy_.shed_with_503_) {
             SocketPlatform::Close(client);
             continue;

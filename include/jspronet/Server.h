@@ -43,6 +43,7 @@ SOFTWARE.
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 #include <string_view>
 
 namespace transport {
@@ -178,6 +179,51 @@ struct ServerConfig {
     */
    bool http2_{true};
 #endif
+
+   /**
+    * @brief Authorities this server answers to; empty accepts any well-formed one.
+    *
+    * RFC 9110 7.2 asks a server to reject a request whose `Host` it does not recognise, and that is
+    * what stops DNS rebinding: an attacker points `evil.example` at `127.0.0.1`, the browser then
+    * sends `Host: evil.example`, and a server that only checks "a Host is present" serves the
+    * request to the attacker's page. Listing the names this service is reachable under closes it.
+    *
+    * Entries are compared case-insensitively against the `Host` header, with the port ignored, so
+    * `localhost` matches `localhost:8080` and `127.0.0.1:8080` matches an entry of `127.0.0.1`.
+    *
+    * @note Empty by default, because the correct set is deployment knowledge - a library cannot
+    *       know whether it is reachable as `localhost`, a LAN name or a public host. A
+    *       control-plane server should always set it; see also `require_same_origin_`.
+    */
+   std::vector<std::string> allowed_hosts_{};
+
+   /**
+    * @brief Refuse a WebSocket upgrade whose `Origin` is not one of `allowed_origins_`.
+    *
+    * `true` by default. This is the check that matters for a local control server: a page on any
+    * site can open `ws://127.0.0.1:<port>`, and the WebSocket handshake is not subject to CORS, so
+    * without an `Origin` check the browser is a confused deputy that lets a random website drive
+    * whatever the socket controls.
+    *
+    * A request with no `Origin` is refused while this is on: a browser always sends one for a
+    * WebSocket handshake, so its absence means a non-browser client, which is exactly the case a
+    * relayed control socket should not accept by default. Set `allowed_origins_` to `{"*"}` to
+    * accept any origin, or turn this off for a non-browser client.
+    */
+   bool require_same_origin_{true};
+
+   /**
+    * @brief Origins accepted by `require_same_origin_`; empty accepts the server's own authority.
+    *
+    * Matched exactly (case-insensitive) against the `Origin` header, which is a scheme, host and
+    * port: `http://localhost:8080`, not `localhost`. The special value `*` accepts anything.
+    *
+    * When empty, an origin is accepted when its host is one of `allowed_hosts_` - so a server that
+    * lists its authorities gets same-origin enforcement without repeating them. With neither set,
+    * every upgrade is refused, which is the safe end of the scale: it fails closed and the message
+    * says how to fix it.
+    */
+   std::vector<std::string> allowed_origins_{};
 };
 
 /**
@@ -418,7 +464,8 @@ private:
    static Promise<void> ServeImpl(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
-     bool                         over_limit
+     bool                         over_limit,
+     std::uint32_t                peer
    ) noexcept(false);
 
    /**

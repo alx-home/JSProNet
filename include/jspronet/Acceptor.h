@@ -32,6 +32,9 @@ SOFTWARE.
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <unordered_map>
 
 namespace transport {
 
@@ -119,9 +122,13 @@ public:
    /**
     * @brief Record that a connection closed, freeing a slot.
     *
+    * @param peer Peer address the connection came from. Passing it is what keeps
+    *        `ConnectionPolicy::max_per_peer_` from locking a peer out forever: the count has to
+    * fall with the connection, not only rise.
+    *
     * @return The number of live connections after the decrement.
     */
-   std::size_t Released() noexcept;
+   std::size_t Released(std::uint32_t peer) noexcept;
 
    /**
     * @brief How long the loop should wait before retrying after `EXHAUSTED`.
@@ -167,12 +174,35 @@ private:
     */
    AcceptOutcome TryAccept(NativeSocket& socket, std::uint32_t& peer) noexcept(false);
 
+   /**
+    * @brief Whether one more connection from `peer` would exceed `policy_.max_per_peer_`.
+    *
+    * @param peer Peer address, as returned by `TryAccept`.
+    *
+    * @return True when the peer already holds the maximum.
+    */
+   [[nodiscard]] bool PerPeerExceeded(std::uint32_t peer) noexcept;
+
    SocketReadiness&         readiness_;
    NativeSocket             listener_;
    ConnectionPolicy         policy_{};
    std::atomic<std::size_t> connections_{0};
    std::atomic<bool>        stopped_{false};
    Duration                 backoff_{};
+
+   /**
+    * @brief Live connections per peer address.
+    *
+    * `max_per_peer_` was declared and never read, which is worse than absent: it reads as a limit
+    * that is enforced. One peer opening thousands of connections is the cheapest denial of service
+    * against a server with a connection ceiling, so the count is kept per address.
+    *
+    * Not atomic and not lock-free: `TryAccept` and `Released` are called from the accept thread and
+    * from whichever thread finishes a connection, so the map is mutex-guarded. Accepting is one
+    * syscall per connection; a mutex around a hash lookup does not change its order.
+    */
+   std::mutex                                     peers_mutex_{};
+   std::unordered_map<std::uint32_t, std::size_t> peers_{};
 };
 
 }  // namespace transport

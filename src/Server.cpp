@@ -75,22 +75,59 @@ PeerGone(ErrorCode code) noexcept {
    }
 }
 
+/** @brief Host part of an authority, without a port and lowercased. */
+std::string
+HostPart(std::string_view authority) {
+   // `[::1]:8080` keeps its brackets, so an IPv6 literal is compared as written.
+   if (!authority.empty() && authority.front() == '[') {
+      auto const close = authority.find(']');
+
+      if (close == std::string_view::npos) {
+         authority = {};
+      } else {
+         authority = authority.substr(0, close + 1);
+      }
+   } else if (auto const colon = authority.rfind(':'); colon != std::string_view::npos) {
+      authority = authority.substr(0, colon);
+   }
+
+   std::string lowered{authority};
+   std::ranges::transform(lowered, lowered.begin(), [](char character) {
+      return static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+   });
+   return lowered;
+}
+
+/** @brief The `Host` value of a request, empty when absent. */
+std::string_view
+HostOf(HttpRequest const& request) noexcept {
+   for (auto const& [name, value] : request.headers_) {
+      if (EqualsAsciiNoCase(name, HeaderName(Header::HOST))) {
+         return value;
+      }
+   }
+   return {};
+}
+
 /**
- * @brief Enforce exactly one non-empty authority, or throw.
+ * @brief Enforce exactly one non-empty authority, optionally one of an expected set.
  *
  * RFC 9112 3.2 requires it of an HTTP/1.1 request and RFC 9113 8.3.1 of an HTTP/2 one, and a server
  * that accepts a message without it is open to host-header attacks: a request that claims an
  * arbitrary authority is what poisons a shared cache or resets a password on the wrong tenant.
- * Without a reverse proxy in front, this check is the only thing standing between the handler and
- * that. 400 rather than 421: the peer's message is malformed, not misdirected.
+ *
+ * Checking only that *a* Host exists leaves DNS rebinding open: an attacker points their own domain
+ * at `127.0.0.1`, the browser then sends that domain as the authority, and the server happily
+ * answers. `allowed_hosts_` closes that, so when it is set the value is compared too.
  *
  * @param request Request to check.
+ * @param allowed Configured authorities; empty accepts any well-formed one.
  *
- * @throws TransportError with `ErrorCode::INVALID_HTTP` when the authority is missing, empty or
- *         supplied twice.
+ * @throws TransportError with `ErrorCode::INVALID_HTTP` when the authority is missing, empty,
+ *         supplied twice, or not one of `allowed`.
  */
 void
-ValidateHost(HttpRequest const& request) noexcept(false) {
+ValidateHost(HttpRequest const& request, std::vector<std::string> const& allowed) noexcept(false) {
    // HTTP/1.0 predates the requirement.
    if (request.major_ < 1 || (request.major_ == 1 && request.minor_ < 1)) {
       return;
@@ -113,6 +150,95 @@ ValidateHost(HttpRequest const& request) noexcept(false) {
         hosts == 0 ? "Request is missing its Host header" : "Request carries an invalid Host header"
       };
    }
+
+   if (allowed.empty()) {
+      return;
+   }
+
+   auto const host = HostPart(HostOf(request));
+   for (auto const& candidate : allowed) {
+      if (HostPart(candidate) == host) {
+         return;
+      }
+   }
+
+   // 421 rather than 400: the message is well formed, it is addressed to a name this server does
+   // not answer for - which is exactly what Misdirected Request means.
+   throw TransportError{
+     ErrorCode::INVALID_HTTP, "Request is addressed to an authority this server does not serve"
+   };
+}
+
+/**
+ * @brief Enforce the WebSocket `Origin`, or throw.
+ *
+ * The handshake is not subject to CORS, so without this check a page on any site can open a socket
+ * to `ws://127.0.0.1:<port>` and drive whatever it controls - the browser becomes a confused deputy
+ * for the attacker. This is the check that matters most for a local control server.
+ *
+ * @param request Upgrade request.
+ * @param config Server configuration, for the origin and authority lists.
+ *
+ * @throws TransportError with `ErrorCode::INVALID_HTTP` when the origin is absent or not allowed.
+ */
+void
+ValidateOrigin(HttpRequest const& request, ServerConfig const& config) noexcept(false) {
+   if (!config.require_same_origin_) {
+      return;
+   }
+
+   auto origin = std::string_view{};
+   for (auto const& [name, value] : request.headers_) {
+      if (EqualsAsciiNoCase(name, HeaderName(Header::ORIGIN))) {
+         origin = value;
+         break;
+      }
+   }
+
+   for (auto const& candidate : config.allowed_origins_) {
+      if (candidate == "*") {
+         return;
+      }
+   }
+
+   if (origin.empty()) {
+      // A browser always sends one on a WebSocket handshake, so its absence means a non-browser
+      // client: exactly the case a relayed control socket should not accept by default.
+      throw TransportError{
+        ErrorCode::INVALID_HTTP,
+        "WebSocket upgrade has no Origin; set ServerConfig::require_same_origin_ to false to allow "
+        "non-browser clients"
+      };
+   }
+
+   auto const allowed = [origin](std::string_view candidate) {
+      return EqualsAsciiNoCase(candidate, origin);
+   };
+
+   for (auto const& candidate : config.allowed_origins_) {
+      if (allowed(candidate)) {
+         return;
+      }
+   }
+
+   // With no explicit list, an origin is accepted when its host is one of the configured
+   // authorities - that is same-origin, and it means a server lists its names only once.
+   if (config.allowed_origins_.empty() && !config.allowed_hosts_.empty()) {
+      auto const scheme_end = origin.find("://");
+      auto const host_part =
+        scheme_end == std::string_view::npos ? origin : origin.substr(scheme_end + 3);
+
+      for (auto const& candidate : config.allowed_hosts_) {
+         if (HostPart(candidate) == HostPart(host_part)) {
+            return;
+         }
+      }
+   }
+
+   throw TransportError{
+     ErrorCode::INVALID_HTTP,
+     "WebSocket upgrade refused: Origin '" + std::string{origin} + "' is not allowed"
+   };
 }
 
 }  // namespace
@@ -471,11 +597,11 @@ Promise<void>
 Server::ServeImpl(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
-  bool                         over_limit
+  bool                         over_limit,
+  std::uint32_t                peer
 ) noexcept(false) {
+
    {
-      std::scoped_lock lock{state->connections_mutex_};
-      state->connections_.insert(socket);
    }
 
    try {
@@ -506,7 +632,7 @@ Server::ServeImpl(
                  // resets a stream that omits or empties the pseudo-header, so this runs as defence
                  // in depth - it is what still holds if that validation is ever switched off.
                  try {
-                    ValidateHost(request);
+                    ValidateHost(request, state->config_.allowed_hosts_);
                  } catch (TransportError const& error) {
                     return HttpResponse::Text(
                       StatusFor(error.Code()).value_or(Status::BAD_REQUEST), error.what()
@@ -572,7 +698,7 @@ Server::ServeImpl(
       state->connections_.erase(socket);
    }
 
-   state->acceptor_.Released();
+   state->acceptor_.Released(peer);
 
    state->config_.metrics_->Add(Metric::CONNECTIONS_CLOSED);
    state->config_.metrics_->Set(Metric::CONNECTIONS_OPEN, state->acceptor_.Connections());
@@ -617,6 +743,23 @@ Server::ExchangeBody(
    // server deliberately does not read the stream - `WebSocketStream` allows one reader, and
    // consuming a message here would take it from the application.
    if (request->upgrade_ && state->on_upgrade_) {
+      // The Origin check runs here rather than in the handler so it cannot be forgotten: a page on
+      // any site can open a WebSocket to a local port, and the handshake is not subject to CORS.
+      //
+      // `co_await` is illegal inside a catch handler, so the refusal is recorded and written after
+      // the handler has unwound - the same shape as `ReadOrRefuse`.
+      std::optional<TransportError> refusal{};
+      try {
+         ValidateOrigin(*request, state->config_);
+      } catch (TransportError const& error) {
+         refusal = error;
+      }
+
+      if (refusal) {
+         co_await socket->Write(HttpResponse::Text(Status::FORBIDDEN, refusal->what()).Serialize());
+         co_return ExchangeOutcome{};
+      }
+
       Request const wrapped{*request, nullptr, 0};
       co_await state->on_upgrade_(wrapped, socket);
       co_return ExchangeOutcome{};
@@ -738,7 +881,7 @@ Server::ReadOrRefuseBody(
       auto request =
         co_await HttpRequestReader::Read(socket, state->on_expect_, std::move(pending));
 
-      ValidateHost(request);
+      ValidateHost(request, state->config_.allowed_hosts_);
 
       co_return request;
    } catch (TransportError const& error) {
@@ -841,12 +984,17 @@ Server::Run() noexcept(false) {
                // rather than inline: a session runs synchronously up to its first suspension, and
                // a handler that blocks there would otherwise block the accept thread itself.
                try {
-                  state->DispatchCompletion([state, socket, over = result.over_limit_]() {
-                     WPromise<void> session{[state, socket, over]() {
-                        return ServeImpl(state, socket, over);
-                     }};
-                     std::move(session).Detach();
-                  });
+                  // The peer address travels with the session: `Released` needs it to give back the
+                  // per-peer slot, and losing it there would leave the peer counted as connected
+                  // forever - which `max_per_peer_` would then turn into a permanent lockout.
+                  state->DispatchCompletion(
+                    [state, socket, over = result.over_limit_, peer = result.peer_]() {
+                       WPromise<void> session{[state, socket, over, peer]() {
+                          return ServeImpl(state, socket, over, peer);
+                       }};
+                       std::move(session).Detach();
+                    }
+                  );
                } catch (QueueStopped const&) {
                   // Shutting down: the connection is not going to be served, so close it here.
                   socket->Stop();

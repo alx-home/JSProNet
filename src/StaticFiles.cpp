@@ -64,96 +64,126 @@ Serve(std::string_view path, std::string_view body, StaticFilesConfig const& con
    return response;
 }
 
+/** @brief Lowercase `value`, so extension and type comparisons are case-insensitive. */
+std::string
+Lowered(std::string_view value) {
+   std::string result{value};
+   std::ranges::transform(result, result.begin(), [](char character) {
+      return static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+   });
+
+   return result;
+}
+
+/**
+ * @brief One row of the media-type table.
+ *
+ * A table rather than a chain of comparisons: the chain is what a reviewer reads as a list and a
+ * complexity metric rightly flags as 27 branches, while the data itself is flat and auditable.
+ */
+struct MimeEntry {
+   std::string_view extension_;
+   std::string_view type_;
+};
+
+/**
+ * @brief The extensions a web build actually emits.
+ *
+ * `text/javascript` rather than the older `application/javascript`, which is what RFC 9239
+ * designates; a stylesheet served as `text/html` is refused by the browser, which is the failure
+ * this whole handler exists to prevent.
+ */
+constexpr MimeEntry MIME_TABLE[] = {
+  {.extension_ = "html", .type_ = "text/html; charset=utf-8"},
+  {.extension_ = "htm", .type_ = "text/html; charset=utf-8"},
+  {.extension_ = "js", .type_ = "text/javascript; charset=utf-8"},
+  {.extension_ = "mjs", .type_ = "text/javascript; charset=utf-8"},
+  {.extension_ = "css", .type_ = "text/css; charset=utf-8"},
+  {.extension_ = "json", .type_ = "application/json"},
+  {.extension_ = "map", .type_ = "application/json"},
+  {.extension_ = "svg", .type_ = "image/svg+xml"},
+  {.extension_ = "png", .type_ = "image/png"},
+  {.extension_ = "jpg", .type_ = "image/jpeg"},
+  {.extension_ = "jpeg", .type_ = "image/jpeg"},
+  {.extension_ = "gif", .type_ = "image/gif"},
+  {.extension_ = "webp", .type_ = "image/webp"},
+  {.extension_ = "avif", .type_ = "image/avif"},
+  {.extension_ = "ico", .type_ = "image/x-icon"},
+  {.extension_ = "woff", .type_ = "font/woff"},
+  {.extension_ = "woff2", .type_ = "font/woff2"},
+  {.extension_ = "ttf", .type_ = "font/ttf"},
+  {.extension_ = "otf", .type_ = "font/otf"},
+  {.extension_ = "txt", .type_ = "text/plain; charset=utf-8"},
+  {.extension_ = "md", .type_ = "text/plain; charset=utf-8"},
+  {.extension_ = "xml", .type_ = "application/xml"},
+  {.extension_ = "wasm", .type_ = "application/wasm"},
+  {.extension_ = "pdf", .type_ = "application/pdf"},
+  {.extension_ = "webmanifest", .type_ = "application/manifest+json"},
+};
+
 }  // namespace
 
 std::string_view
 MimeType(std::string_view path) noexcept {
    auto const extension = ExtensionOf(path);
-
    if (extension.empty()) {
       return "application/octet-stream";
    }
 
-   // Lowercased in place for comparison: extensions are case-insensitive on the platforms a build
-   // runs on, so `App.JS` must not fall through to the binary type.
-   auto lowered = [extension] {
-      std::string value{extension};
-      std::ranges::transform(value, value.begin(), [](char character) {
-         return static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
-      });
-      return value;
-   }();
-
-   auto const matches = [&lowered](std::string_view candidate) {
-      return lowered == candidate;
-   };
-
-   // The types a web build actually emits. `text/javascript` rather than the older
-   // `application/javascript` because that is what RFC 9239 designates.
-   if (matches("html") || matches("htm")) {
-      return "text/html; charset=utf-8";
-   }
-   if (matches("js") || matches("mjs")) {
-      return "text/javascript; charset=utf-8";
-   }
-   if (matches("css")) {
-      return "text/css; charset=utf-8";
-   }
-   if (matches("json") || matches("map")) {
-      return "application/json";
-   }
-   if (matches("svg")) {
-      return "image/svg+xml";
-   }
-   if (matches("png")) {
-      return "image/png";
-   }
-   if (matches("jpg") || matches("jpeg")) {
-      return "image/jpeg";
-   }
-   if (matches("gif")) {
-      return "image/gif";
-   }
-   if (matches("webp")) {
-      return "image/webp";
-   }
-   if (matches("avif")) {
-      return "image/avif";
-   }
-   if (matches("ico")) {
-      return "image/x-icon";
-   }
-   if (matches("woff")) {
-      return "font/woff";
-   }
-   if (matches("woff2")) {
-      return "font/woff2";
-   }
-   if (matches("ttf")) {
-      return "font/ttf";
-   }
-   if (matches("otf")) {
-      return "font/otf";
-   }
-   if (matches("txt") || matches("md")) {
-      return "text/plain; charset=utf-8";
-   }
-   if (matches("xml")) {
-      return "application/xml";
-   }
-   if (matches("wasm")) {
-      return "application/wasm";
-   }
-   if (matches("pdf")) {
-      return "application/pdf";
-   }
-   if (matches("webmanifest")) {
-      return "application/manifest+json";
+   auto const lowered = Lowered(extension);
+   for (auto const& entry : MIME_TABLE) {
+      if (lowered == entry.extension_) {
+         return entry.type_;
+      }
    }
 
    // Unknown: octet-stream makes the browser download it rather than interpret it as something.
    return "application/octet-stream";
 }
+
+namespace {
+
+/** @brief Strip the query and fragment: `?v=1` and `#top` are not part of the path. */
+std::string_view
+PathOf(std::string_view target) noexcept {
+   if (auto const cut = target.find_first_of("?#"); cut != std::string_view::npos) {
+      target = target.substr(0, cut);
+   }
+
+   return target;
+}
+
+/**
+ * @brief Map a request target onto a resource key.
+ *
+ * @param target Request target, already stripped of its query.
+ * @param mount Mount point, or an empty string for the root.
+ * @param index Index file name.
+ *
+ * @return The key to look up, or `nullopt` when the target is outside the mount point.
+ */
+std::optional<std::string>
+KeyOf(std::string_view target, std::string_view mount, std::string_view index) {
+   if (!mount.empty() && mount != "/") {
+      if (target == mount) {
+         target = "/";
+      } else if (
+        target.size() > mount.size() && target.starts_with(mount) && target[mount.size()] == '/'
+      ) {
+         target.remove_prefix(mount.size());
+      } else {
+         return std::nullopt;
+      }
+   }
+
+   if (target.empty() || target == "/") {
+      return std::string{index};
+   }
+
+   return std::string{target.starts_with("/") ? target.substr(1) : target};
+}
+
+}  // namespace
 
 std::function<HttpResponse(HttpRequest const&)>
 StaticFiles(ResourceLookup resources, StaticFilesConfig config) {
@@ -175,42 +205,19 @@ StaticFiles(ResourceLookup resources, StaticFilesConfig config) {
    return [resources = std::move(resources),
            config    = std::move(config),
            mount     = std::move(mount)](HttpRequest const& request) -> HttpResponse {
-      auto target = request.target_;
-
-      // Strip the query and fragment before anything else: `?v=1` is not part of the path.
-      if (auto const query = target.find_first_of("?#"); query != std::string::npos) {
-         target.resize(query);
+      auto const key = KeyOf(PathOf(request.target_), mount, config.index_);
+      if (!key) {
+         return HttpResponse::Text(Status::NOT_FOUND, "Not Found");
       }
 
-      if (!mount.empty() && mount != "/") {
-         if (target == mount) {
-            target = "/";
-         } else if (
-           target.size() > mount.size() && target.starts_with(mount) && target[mount.size()] == '/'
-         ) {
-            target.erase(0, mount.size());
-         } else {
-            // Outside the mount point.
-            return HttpResponse::Text(Status::NOT_FOUND, "Not Found");
-         }
-      }
-
-      // A directory request means the index.
-      if (target.empty() || target == "/") {
-         target = "/" + config.index_;
-      }
-
-      // Strip the leading slash: resources are keyed by relative path.
-      auto const key = target.starts_with("/") ? target.substr(1) : target;
-
-      if (auto const found = resources(key); !found.empty()) {
-         return Serve(key, found, config);
+      if (auto const found = resources(*key); !found.empty()) {
+         return Serve(*key, found, config);
       }
 
       // A missing file must stay a 404 even with a SPA fallback: answering HTML where the browser
-      // asked for JavaScript produces a syntax error in an unrelated file, which is a memorable way
-      // to lose an afternoon.
-      if (config.fallback_ == SpaFallback::NONE || HasExtension(key)) {
+      // asked for JavaScript produces a syntax error in an unrelated file, which is a memorable
+      // way to lose an afternoon.
+      if (config.fallback_ == SpaFallback::NONE || HasExtension(*key)) {
          return HttpResponse::Text(Status::NOT_FOUND, "Not Found");
       }
 
