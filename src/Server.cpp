@@ -122,6 +122,34 @@ struct Server::State {
    std::mutex                                       connections_mutex_{};
    std::unordered_set<std::shared_ptr<AsyncSocket>> connections_{};
 
+   /**
+    * @brief Stop every connection that is still live.
+    *
+    * `Stop()` and `Drain()` both need it, and both must take the snapshot under the lock rather
+    * than stopping sockets while holding it: `Stop()` on a socket takes other locks.
+    */
+   void StopAllConnections() {
+      std::vector<std::shared_ptr<AsyncSocket>> live{};
+      {
+         std::scoped_lock lock{connections_mutex_};
+         live.assign(connections_.begin(), connections_.end());
+      }
+
+      for (auto& socket : live) {
+         socket->Stop();
+      }
+   }
+
+   /**
+    * @brief Count the connections still open.
+    *
+    * @return How many live connections the server is tracking.
+    */
+   std::size_t OpenConnections() {
+      std::scoped_lock lock{connections_mutex_};
+      return connections_.size();
+   }
+
    std::atomic<bool> stopping_{false};
    std::atomic<bool> drained_{false};
 };
@@ -237,16 +265,7 @@ Server::Stop() noexcept {
    }
 
    state_->acceptor_.Stop();
-
-   std::vector<std::shared_ptr<AsyncSocket>> live{};
-   {
-      std::scoped_lock lock{state_->connections_mutex_};
-      live.assign(state_->connections_.begin(), state_->connections_.end());
-   }
-
-   for (auto& socket : live) {
-      socket->Stop();
-   }
+   state_->StopAllConnections();
 }
 
 std::size_t
@@ -256,24 +275,11 @@ Server::Drain(Duration deadline) noexcept {
 
    auto const until = std::chrono::steady_clock::now() + deadline;
    for (;;) {
-      std::size_t remaining = 0;
-      {
-         std::scoped_lock lock{state_->connections_mutex_};
-         remaining = state_->connections_.size();
-      }
+      auto const remaining = state_->OpenConnections();
 
       if (remaining == 0 || std::chrono::steady_clock::now() >= until) {
          // Out of time (or out of work): force whatever is left, then report how much there was.
-         std::vector<std::shared_ptr<AsyncSocket>> live{};
-         {
-            std::scoped_lock lock{state_->connections_mutex_};
-            live.assign(state_->connections_.begin(), state_->connections_.end());
-         }
-
-         for (auto& socket : live) {
-            socket->Stop();
-         }
-
+         state_->StopAllConnections();
          state_->drained_.store(true);
          return remaining;
       }
@@ -372,25 +378,14 @@ Server::ExchangeBody(
       co_return false;
    }
 
-   HttpRequest                 request{};
-   std::optional<HttpResponse> failure{};
-   try {
-      request = co_await HttpRequestReader::Read(socket, state->on_expect_);
-   } catch (TransportError const& error) {
-      // Build the answer here and send it below: `co_await` is illegal inside a catch handler.
-      if (auto const status = StatusFor(error.Code())) {
-         failure = HttpResponse::Text(*status, error.what());
-      }
-   }
-
-   if (failure) {
-      co_await socket->Write(failure->Serialize());
+   auto request = co_await ReadOrRefuse(state, socket);
+   if (!request) {
       co_return false;
    }
 
    // An upgrade takes over the connection: the stream owns it from here.
-   if (request.upgrade_ && state->on_upgrade_) {
-      Request const wrapped{request, nullptr, 0};
+   if (request->upgrade_ && state->on_upgrade_) {
+      Request const wrapped{*request, nullptr, 0};
       auto const    stream = co_await state->on_upgrade_(wrapped, socket);
       if (!stream) {
          co_await socket->Write(
@@ -410,10 +405,10 @@ Server::ExchangeBody(
       co_return false;
    }
 
-   auto response = state->on_request_ ? state->on_request_(Request{request, nullptr, 0})
+   auto response = state->on_request_ ? state->on_request_(Request{*request, nullptr, 0})
                                       : HttpResponse::Text(Status::NOT_FOUND, "Not Found");
 
-   bool const keep_alive = request.WantsKeepAlive() && state->config_.keep_alive_;
+   bool const keep_alive = request->WantsKeepAlive() && state->config_.keep_alive_;
 
    if (!keep_alive || state->stopping_.load()) {
       response.SetHeader("Connection", "close");
@@ -426,6 +421,40 @@ Server::ExchangeBody(
 
    co_await socket->Write(serialized);
    co_return keep_alive && !state->stopping_.load();
+}
+
+WPromise<std::optional<HttpRequest>>
+Server::ReadOrRefuse(std::shared_ptr<State> state, std::shared_ptr<AsyncSocket> socket) noexcept(
+  false
+) {
+   // Same split as `Exchange`: the body must be a `Promise` coroutine, the caller needs a handle.
+   auto task = [state, socket]() { return ReadOrRefuseBody(state, socket); };
+
+   return WPromise<std::optional<HttpRequest>>{std::move(task)};
+}
+
+Promise<std::optional<HttpRequest>>
+Server::ReadOrRefuseBody(
+  std::shared_ptr<State>       state,
+  std::shared_ptr<AsyncSocket> socket
+) noexcept(false) {
+   HttpRequest                 request{};
+   std::optional<HttpResponse> failure{};
+   try {
+      request = co_await HttpRequestReader::Read(socket, state->on_expect_);
+   } catch (TransportError const& error) {
+      // Build the answer here and send it below: `co_await` is illegal inside a catch handler.
+      if (auto const status = StatusFor(error.Code())) {
+         failure = HttpResponse::Text(*status, error.what());
+      }
+   }
+
+   if (failure) {
+      co_await socket->Write(failure->Serialize());
+      co_return std::nullopt;
+   }
+
+   co_return request;
 }
 
 WPromise<void>

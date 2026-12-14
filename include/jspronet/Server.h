@@ -366,6 +366,31 @@ private:
     */
    WPromise<bool> Exchange(std::shared_ptr<AsyncSocket> socket, bool over_limit) noexcept(false);
 
+   /**
+    * @brief Read one request, writing the failure response if the peer cannot be read.
+    *
+    * @param state Server state.
+    * @param socket Connection to read from.
+    *
+    * @return A promise handle resolved with the request, or `std::nullopt` once an error response
+    *         has already been written and the connection must close.
+    */
+   static WPromise<std::optional<HttpRequest>>
+   ReadOrRefuse(std::shared_ptr<State> state, std::shared_ptr<AsyncSocket> socket) noexcept(false);
+
+   /**
+    * @brief Body of `ReadOrRefuse`, split for the same reason as `ExchangeBody`.
+    *
+    * @param state Server state.
+    * @param socket Connection to read from.
+    *
+    * @return The request, or `std::nullopt` after writing the failure response.
+    */
+   static Promise<std::optional<HttpRequest>> ReadOrRefuseBody(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket
+   ) noexcept(false);
+
    /** @brief Register and unregister a live connection for draining. */
    void Track(std::shared_ptr<AsyncSocket> const& socket);
    void Untrack(std::shared_ptr<AsyncSocket> const& socket);

@@ -32,6 +32,26 @@ SOFTWARE.
 
 namespace transport {
 
+HttpRequestReader::ExpectDecision
+HttpRequestReader::DecideExpect(
+  HttpRequestParser const& parser,
+  ContinueHandler const&   on_continue,
+  HttpResponse&            refusal
+) {
+   auto const& headers = parser.Headers();
+   auto const  expect  = headers.Get(Header::EXPECT);
+   if (!expect || !EqualsAsciiNoCase(*expect, "100-continue")) {
+      return ExpectDecision::SKIP;
+   }
+
+   if (on_continue && !on_continue(headers)) {
+      refusal = HttpResponse::Text(Status::EXPECTATION_FAILED, "Expectation Failed");
+      return ExpectDecision::REFUSE;
+   }
+
+   return ExpectDecision::CONTINUE;
+}
+
 WPromise<HttpRequest>
 HttpRequestReader::Read(std::shared_ptr<AsyncSocket> socket, ContinueHandler on_continue) {
    auto task = [socket = std::move(socket), on_continue = std::move(on_continue)]() {
@@ -57,29 +77,21 @@ HttpRequestReader::ReadImpl(std::shared_ptr<AsyncSocket> socket, ContinueHandler
          throw TransportError{ErrorCode::INVALID_HTTP, "HTTP parser made no progress"};
       }
 
-      // RFC 9110 10.1.1: a peer that sent `Expect: 100-continue` is waiting for the interim
-      // response before transmitting its body. The header block is complete here and the body is
-      // not, which is the only moment the answer is both meaningful and early enough to save the
-      // upload.
       if (!continued && parser.HeaderBlockComplete()) {
          continued = true;
 
-         auto const& headers = parser.Headers();
-         auto const  expect  = headers.Get(Header::EXPECT);
-         if (expect && EqualsAsciiNoCase(*expect, "100-continue")) {
-            bool accept = true;
-            if (on_continue) {
-               accept = on_continue(headers);
-            }
+         HttpResponse refusal{};
+         switch (DecideExpect(parser, on_continue, refusal)) {
+            case ExpectDecision::SKIP:
+               break;
 
-            if (!accept) {
-               co_await socket->Write(
-                 HttpResponse::Text(Status::EXPECTATION_FAILED, "Expectation Failed").Serialize()
-               );
+            case ExpectDecision::REFUSE:
+               co_await socket->Write(refusal.Serialize());
                throw TransportError{ErrorCode::INVALID_HTTP, "Expect: 100-continue was refused"};
-            }
 
-            co_await socket->Write(std::string{"HTTP/1.1 100 Continue\r\n\r\n"});
+            case ExpectDecision::CONTINUE:
+               co_await socket->Write(std::string{"HTTP/1.1 100 Continue\r\n\r\n"});
+               break;
          }
       }
 

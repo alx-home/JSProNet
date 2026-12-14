@@ -25,13 +25,17 @@ SOFTWARE.
 #include <jspronet/Error.h>
 #include <jspronet/HttpRequestParser.h>
 #include <jspronet/HttpResponse.h>
+#include <jspronet/Observability.h>
 #include <jspronet/Types.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_tostring.hpp>
 
+#include <cstdint>
+#include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #if defined(_MSC_VER)
 namespace Catch {
@@ -274,4 +278,190 @@ TEST_CASE("Response builders set consistent status, type and length", "[transpor
       REQUIRE(response.headers_.size() == 1);
       REQUIRE(response.headers_.front().second == "text/html");
    }
+}
+
+namespace {
+
+/** @brief Whether every character of @p text is printable ASCII and not a control character. */
+bool
+IsPrintablePhrase(std::string_view text) {
+   if (text.empty()) {
+      return false;
+   }
+   for (char const character : text) {
+      auto const code = static_cast<unsigned char>(character);
+      if (code < 0x20 || code > 0x7e) {
+         return false;
+      }
+   }
+   // A reason phrase is a single line with no surrounding noise: a stray space is invisible in a
+   // response line but shows up here.
+   return text.front() != ' ' && text.back() != ' ';
+}
+
+/** @brief Whether @p text is a lowercase HTTP field name token (RFC 9110 5.1). */
+bool
+IsLowercaseToken(std::string_view text) {
+   if (text.empty()) {
+      return false;
+   }
+   for (char const character : text) {
+      bool const valid = (character >= 'a' && character <= 'z')
+                         || (character >= '0' && character <= '9') || character == '-';
+      if (!valid) {
+         return false;
+      }
+   }
+   return true;
+}
+
+/** @brief Whether @p text is a lowercase snake_case identifier, as metric names are. */
+bool
+IsSnakeIdentifier(std::string_view text) {
+   if (text.empty()) {
+      return false;
+   }
+   for (char const character : text) {
+      bool const valid = (character >= 'a' && character <= 'z')
+                         || (character >= '0' && character <= '9') || character == '_';
+      if (!valid) {
+         return false;
+      }
+   }
+   // No leading, trailing or doubled separator: `_a`, `a_` and `a__b` are not identifiers.
+   return text.front() != '_' && text.back() != '_' && text.find("__") == std::string_view::npos;
+}
+
+}  // namespace
+
+TEST_CASE("Every status code has a canonical phrase and round-trips", "[transport]") {
+   // A reason phrase is the human-readable half of the status line, and a typo there is invisible
+   // to every test that only checks numeric codes. This walks the whole table instead: every code
+   // the library names must produce a well-formed phrase, map back to itself, and classify
+   // consistently with its number.
+   std::set<std::string_view> phrases{};
+   std::size_t                named = 0;
+
+   for (std::uint16_t code = 100; code <= 599; ++code) {
+      auto const status = transport::FromCode(code);
+      if (!status) {
+         continue;
+      }
+
+      ++named;
+      INFO("status code " << code);
+
+      REQUIRE(transport::ToCode(*status) == code);
+
+      auto const phrase = transport::ReasonPhrase(*status);
+      REQUIRE(IsPrintablePhrase(phrase));
+      REQUIRE(phrase.find('\r') == std::string_view::npos);
+      REQUIRE(phrase.find('\n') == std::string_view::npos);
+
+      // Distinct codes must not share a phrase, or logs and metrics become ambiguous.
+      REQUIRE(phrases.insert(phrase).second);
+
+      REQUIRE(transport::StatusClass(*status) == static_cast<std::uint16_t>(code / 100));
+
+      // RFC 9110 6.4.1: these are the only statuses that must never carry a body.
+      bool const expect_bodyless = code == 204 || code == 304 || (code >= 100 && code < 200);
+      REQUIRE(transport::IsBodyless(*status) == expect_bodyless);
+
+      // `<code> <phrase>` is what actually goes on the wire, so parse it back.
+      auto const line = std::to_string(code) + " " + std::string{phrase};
+      REQUIRE(transport::ParseStatusCode(line) == code);
+   }
+
+   REQUIRE(named >= 60);
+}
+
+TEST_CASE("Every method and header name is a unique, well-formed token", "[transport]") {
+   std::set<std::string_view> method_tokens{};
+   for (std::uint8_t raw = 0; raw < static_cast<std::uint8_t>(transport::Method::UNKNOWN); ++raw) {
+      auto const method = static_cast<transport::Method>(raw);
+      auto const token  = transport::MethodName(method);
+      INFO("method index " << static_cast<int>(raw));
+
+      // RFC 9110 9.1: a method token is uppercase letters, digits and the tchar punctuation.
+      REQUIRE_FALSE(token.empty());
+      REQUIRE(token.find(' ') == std::string_view::npos);
+      REQUIRE(token.front() != '-');
+      REQUIRE(method_tokens.insert(token).second);
+      REQUIRE(transport::MethodFromName(token) == method);
+   }
+
+   std::set<std::string_view> header_names{};
+   for (std::uint8_t raw = 0; raw < static_cast<std::uint8_t>(transport::Header::COUNT); ++raw) {
+      auto const header = static_cast<transport::Header>(raw);
+      auto const name   = transport::HeaderName(header);
+      INFO("header index " << static_cast<int>(raw));
+
+      REQUIRE(IsLowercaseToken(name));
+      REQUIRE(header_names.insert(name).second);
+   }
+
+   REQUIRE(header_names.size() >= 20);
+}
+
+TEST_CASE("Every error code and metric has a distinct, stable name", "[transport]") {
+   // Names end up in logs and in dashboards, so a duplicate or an empty one is a real defect
+   // rather than a cosmetic one.
+   std::set<std::string_view> error_names{};
+   for (int raw = 0; raw <= static_cast<int>(transport::ErrorCode::SYSTEM); ++raw) {
+      auto const code = static_cast<transport::ErrorCode>(raw);
+      auto const name = transport::ErrorCodeName(code);
+      INFO("error code index " << raw);
+
+      REQUIRE(IsPrintablePhrase(name));
+      REQUIRE(error_names.insert(name).second);
+
+      // `StatusFor` answers only for failures a peer can still be told about; every other code
+      // means the connection is already gone, so the exact set is part of the contract.
+      auto const status = transport::StatusFor(code);
+      switch (code) {
+         case transport::ErrorCode::INVALID_HTTP:
+         case transport::ErrorCode::INVALID_UPGRADE:
+         case transport::ErrorCode::INVALID_FRAME:
+            REQUIRE(status == transport::Status::BAD_REQUEST);
+            break;
+
+         case transport::ErrorCode::TOO_LARGE:
+            REQUIRE(status == transport::Status::CONTENT_TOO_LARGE);
+            break;
+
+         case transport::ErrorCode::TIMEOUT:
+            REQUIRE(status == transport::Status::REQUEST_TIMEOUT);
+            break;
+
+         case transport::ErrorCode::UNAVAILABLE:
+            REQUIRE(status == transport::Status::SERVICE_UNAVAILABLE);
+            break;
+
+         default:
+            REQUIRE_FALSE(status.has_value());
+            break;
+      }
+   }
+
+   std::set<std::string_view> metric_names{};
+   for (std::uint8_t raw = 0; raw < static_cast<std::uint8_t>(transport::Metric::COUNT); ++raw) {
+      auto const metric = static_cast<transport::Metric>(raw);
+      auto const name   = transport::MetricName(metric);
+      INFO("metric index " << static_cast<int>(raw));
+
+      REQUIRE(IsSnakeIdentifier(name));
+      REQUIRE(metric_names.insert(name).second);
+   }
+
+   std::set<std::string_view> level_names{};
+   for (int raw = 0; raw <= static_cast<int>(transport::LogLevel::ERR); ++raw) {
+      auto const level = static_cast<transport::LogLevel>(raw);
+      auto const name  = transport::LogLevelName(level);
+      INFO("log level index " << raw);
+
+      REQUIRE(IsPrintablePhrase(name));
+      REQUIRE(level_names.insert(name).second);
+   }
+
+   REQUIRE(level_names.size() == 4);
 }
