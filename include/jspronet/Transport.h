@@ -125,6 +125,23 @@ public:
    Adopt(SocketReadiness& readiness, NativeSocket socket) noexcept(false);
 
    /**
+    * @brief Adopt a native socket with explicit limits and deadlines.
+    *
+    * @param readiness Readiness service, which must outlive this transport.
+    * @param socket Valid native socket; ownership transfers on success.
+    * @param limits Size limits to apply.
+    * @param timeouts Deadlines to apply.
+    *
+    * @return Shared transport owning the socket.
+    */
+   [[nodiscard]] static std::shared_ptr<PlainTransport> Adopt(
+     SocketReadiness& readiness,
+     NativeSocket     socket,
+     Limits           limits,
+     Timeouts         timeouts
+   ) noexcept(false);
+
+   /**
     * @brief Adopt a native socket and make it nonblocking.
     *
     * @param readiness Readiness service, which must outlive this transport.
@@ -260,8 +277,9 @@ private:
    /**
     * @brief Receive buffer used by `ReadString()`, allocated once per connection.
     *
-    * A `std::array` cannot express it because `Limits::read_buffer_bytes_` is runtime configuration,
-    * and allocating per read would put a heap call on the hottest path in the library.
+    * A `std::array` cannot express it because `Limits::read_buffer_bytes_` is runtime
+    * configuration, and allocating per read would put a heap call on the hottest path in the
+    * library.
     *
     * @note Only one read may be in flight at a time (see the class contract), so one buffer is
     *       enough; a caller issuing two concurrent `ReadString()` calls breaks that contract.

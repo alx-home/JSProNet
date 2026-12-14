@@ -389,7 +389,9 @@ Server::Run() noexcept(false) {
                continue;
 
             case AcceptOutcome::CONNECTED: {
-               auto transport = std::make_shared<PlainTransport>(
+               // The TLS engine decides what the connection actually is. `NullTlsEngine` hands back
+               // a plain transport, so a build with no crypto library behaves exactly as before.
+               auto transport = co_await state->config_.tls_->Wrap(
                  state->readiness_, result.socket_, state->config_.limits_, state->config_.timeouts_
                );
                auto socket = AsyncSocket::Wrap(transport, result.socket_);

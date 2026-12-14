@@ -38,6 +38,7 @@ pieces a production server needs. See *Migrating from 1.x* below.
   slowloris peer harmless.
 - **`Expect: 100-continue`**: `HttpRequestReader::Read` takes an optional decision callback and answers the peer after the headers, before the body arrives, so an unwanted upload can be refused with `417` without receiving it. `HttpRequestParser::HeaderBlockComplete()` and `Headers()` expose the same window.
 - **Request bodies**: `HttpRequest::body_` now carries the body (bounded by `Limits::body_bytes_`, chunked bodies de-chunked), and `Server::Request::ReadBody()` returns it. Previously bodies were counted and discarded, so POST and REST workloads were impossible.
+- **TLS seam**: `ITlsEngine` with `NullTlsEngine` as the default engine. `ServerConfig::tls_` selects it per server, so a connection can be TLS, plain, or any `ITransport` the application writes. No crypto library is linked by default; the library deliberately ships no backend.
 - **Runtime configuration**: `Limits`, `Timeouts` and `ConnectionPolicy` replace compile-time
   constants, with `Limits::Default()`, `Limits::Local()`, `Timeouts::Default()` and
   `Timeouts::Relaxed()` profiles.

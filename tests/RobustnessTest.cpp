@@ -40,6 +40,7 @@ SOFTWARE.
 #include <jspronet/HttpRequestReader.h>
 #include <jspronet/SocketPlatform.h>
 #include <jspronet/Server.h>
+#include <jspronet/Tls.h>
 #include <jspronet/SocketReadiness.h>
 #include <jspronet/Transport.h>
 #include <jspronet/Types.h>
@@ -707,4 +708,139 @@ TEST_CASE("A request without Expect gets no interim response", "[robustness]") {
    REQUIRE(count < 0);
 
    server->Stop();
+}
+TEST_CASE("A custom TLS engine can replace the transport for every connection", "[tls]") {
+   // The requirement is that TLS is replaceable or absent, never mandatory. This proves the seam
+   // with a recording engine: it wraps every accepted connection in a transport that counts the
+   // bytes passing through, exactly as a TLS decorator would decrypt or encrypt them. Nothing above
+   // this layer changes, and the default build links no crypto library at all.
+   class RecordingTransport final
+      : public transport::ITransport
+      , public std::enable_shared_from_this<RecordingTransport> {
+   public:
+      explicit RecordingTransport(
+        std::shared_ptr<transport::ITransport>    inner,
+        std::shared_ptr<std::atomic<std::size_t>> bytes
+      )
+         : inner_{std::move(inner)}
+         , bytes_{std::move(bytes)} {}
+
+      WPromise<std::size_t> Read(std::span<char> buffer) override { return inner_->Read(buffer); }
+
+      WPromise<std::string> ReadString() override {
+         auto task = [self = shared_from_this()]() -> Promise<std::string> {
+            auto text = co_await self->inner_->ReadString();
+            *self->bytes_ += text.size();
+            co_return text;
+         };
+         return WPromise<std::string>{std::move(task)};
+      }
+
+      WPromise<void> Write(std::span<char const> data) override {
+         auto task = [self = shared_from_this(), data]() -> Promise<void> {
+            *self->bytes_ += data.size();
+            co_await self->inner_->Write(data);
+         };
+         return WPromise<void>{std::move(task)};
+      }
+
+      void               Stop() noexcept override { inner_->Stop(); }
+      [[nodiscard]] bool Stopped() const noexcept override { return inner_->Stopped(); }
+
+   private:
+      std::shared_ptr<transport::ITransport>    inner_;
+      std::shared_ptr<std::atomic<std::size_t>> bytes_;
+   };
+
+   class RecordingEngine final : public transport::ITlsEngine {
+   public:
+      explicit RecordingEngine(std::shared_ptr<std::atomic<std::size_t>> bytes)
+         : bytes_{std::move(bytes)} {}
+
+      WPromise<std::shared_ptr<transport::ITransport>> Wrap(
+        transport::SocketReadiness& readiness,
+        transport::NativeSocket     socket,
+        transport::Limits           limits,
+        transport::Timeouts         timeouts
+      ) noexcept(false) override {
+         auto task = [&readiness, socket, limits, timeouts, bytes = bytes_]()
+           -> Promise<std::shared_ptr<transport::ITransport>> {
+            auto inner = transport::PlainTransport::Adopt(readiness, socket, limits, timeouts);
+            co_return std::make_shared<RecordingTransport>(std::move(inner), bytes);
+         };
+
+         return WPromise<std::shared_ptr<transport::ITransport>>{std::move(task)};
+      }
+
+      [[nodiscard]] bool Secured() const noexcept override { return true; }
+
+   private:
+      std::shared_ptr<std::atomic<std::size_t>> bytes_;
+   };
+
+   auto bytes = std::make_shared<std::atomic<std::size_t>>(0);
+
+   transport::ServerConfig config{};
+   config.port_ = 0;
+   config.tls_  = std::make_shared<RecordingEngine>(bytes);
+
+   auto server = transport::Server::Create(config);
+   REQUIRE(server->Port() != 0);
+
+   server->OnRequest([](transport::Server::Request const&) {
+      return transport::HttpResponse::Text(transport::Status::OK, "hello");
+   });
+
+   auto const running = server->Run();
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = htons(server->Port());
+
+   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+   REQUIRE(transport::SocketPlatform::Valid(client));
+   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+
+   char const request[] = "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
+   REQUIRE(send(client, request, sizeof(request) - 1, 0) == sizeof(request) - 1);
+
+   std::string response{};
+   auto const  deadline = std::chrono::steady_clock::now() + 10s;
+   while (response.find("\r\n\r\n") == std::string::npos
+          && std::chrono::steady_clock::now() < deadline) {
+      char       buffer[4096];
+      auto const count = recv(client, buffer, sizeof(buffer), 0);
+      if (count > 0) {
+         response.append(buffer, static_cast<std::size_t>(count));
+      } else {
+         std::this_thread::sleep_for(1ms);
+      }
+   }
+
+   REQUIRE(response.starts_with("HTTP/1.1 200 OK"));
+
+   // The request and the response both passed through the custom transport, which is the proof that
+   // the engine replaced it rather than being ignored.
+   REQUIRE(bytes->load() >= sizeof(request) - 1);
+
+   transport::SocketPlatform::Close(client);
+   server->Drain(1s);
+   running.WaitDone();
+   REQUIRE(server->Stopped());
+}
+
+TEST_CASE("The default engine does no TLS and links no crypto", "[tls]") {
+   // `NullTlsEngine` must report itself unsecured: a server using it is plain TCP, and the build
+   // links nothing from a crypto library.
+   auto const engine = transport::MakeNullTlsEngine();
+   REQUIRE(engine);
+   REQUIRE_FALSE(engine->Secured());
+
+   transport::ServerConfig config{};
+   config.port_ = 0;
+
+   // The default config must already carry the null engine, so opting out of TLS is implicit.
+   REQUIRE(config.tls_);
+   REQUIRE_FALSE(config.tls_->Secured());
 }

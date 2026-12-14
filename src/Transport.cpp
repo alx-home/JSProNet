@@ -39,6 +39,18 @@ PlainTransport::Adopt(SocketReadiness& readiness, NativeSocket socket) noexcept(
    return std::make_shared<PlainTransport>(readiness, socket);
 }
 
+std::shared_ptr<PlainTransport>
+PlainTransport::Adopt(
+  SocketReadiness& readiness,
+  NativeSocket     socket,
+  Limits           limits,
+  Timeouts         timeouts
+) noexcept(false) {
+   return std::make_shared<PlainTransport>(
+     readiness, socket, std::move(limits), std::move(timeouts)
+   );
+}
+
 PlainTransport::PlainTransport(
   SocketReadiness& readiness,
   NativeSocket     socket,

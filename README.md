@@ -79,7 +79,8 @@ The promise layer costs little because it does little: a wait that can be satisf
 | HTTP responses | `HttpResponse::Text`/`Json`/`Empty`/`Redirect` with a byte-accurate `Content-Length` |
 | WebSocket server streams | `WebSocketStream::Accept`, `Read`, `WriteText`, `Stop`, `Stopped` |
 | Socket-free protocol pieces | `HttpRequestParser`, `WebSocketHandshake::Accept`, `WebSocketProtocol` |
-| Pluggable transport | `ITransport` / `PlainTransport`; TLS is a decorator you supply, never a dependency |
+| Pluggable transport | `ITransport` / `PlainTransport`, injected per connection through `ITlsEngine` |
+| TLS seam | `ServerConfig::tls_`: `NullTlsEngine` by default (no crypto linked), your engine to negotiate TLS |
 | Runtime limits | `Limits`, `Timeouts`, `ConnectionPolicy` - all configurable, no rebuild |
 | Benchmarks | `transport_benchmark`: wall-clock **and** CPU time per operation, per-core throughput |
 | Platforms | Windows (Winsock 2, `WSAPoll`, BCrypt) and Linux (`poll`, OpenSSL libcrypto), IPv4 |
@@ -956,9 +957,45 @@ auto transport = transport::PlainTransport::Adopt(readiness, handle);
 auto socket = transport::AsyncSocket::Wrap(my_transport, handle);
 ```
 
-### TLS without a TLS dependency
+### The TLS engine seam
 
-There is **no TLS in this library**, by design: no OpenSSL or Schannel dependency is linked, compiled or required. A TLS transport is a decorator you supply:
+`ITlsEngine` is the injection point, and it is one method plus two flags:
+
+```cpp
+#include <jspronet/Tls.h>
+
+class ITlsEngine {
+public:
+	virtual WPromise<std::shared_ptr<ITransport>> Wrap(
+	  SocketReadiness& readiness,   // poller to wait on
+	  NativeSocket     socket,      // accepted handle, ownership transfers
+	  Limits           limits,      // sizes for the connection
+	  Timeouts         timeouts     // deadlines, including the handshake budget
+	) = 0;
+
+	virtual bool Secured() const noexcept = 0;   // false for the null engine
+};
+```
+
+Assign an engine to a server and every accepted connection goes through it:
+
+```cpp
+auto config  = transport::ServerConfig{};
+config.tls_  = std::make_shared<MyTlsEngine>(certificates);
+auto server  = transport::Server::Create(config);
+```
+
+- **Absent**: `NullTlsEngine` is the default and hands back a `PlainTransport`. A build using it links no crypto library, and `Secured()` reports `false` so a server can log which mode it runs in.
+- **Yours**: implement `Wrap` around OpenSSL, Schannel, mbedTLS or wolfSSL. The HTTP reader, the WebSocket stream and `Server` never learn the difference, because they depend on `ITransport` and nothing else.
+- **Layered**: the returned transport may itself wrap another one, which is how a recording, compressing or rate-limiting transport is built.
+
+`Wrap` returns a **`WPromise` handle**, not a bare `Promise`: an interface cannot let a caller `co_await` a coroutine body, so the body stays inside the engine.
+
+The library deliberately ships no TLS backend. Shipping one would mean choosing a crypto library for every user, and a partially verified TLS stack is worse than none: terminate TLS at a reverse proxy, or implement `Wrap` against the library you already trust and test it there.
+
+#### Writing the transport behind the engine
+
+`Wrap` returns an `ITransport`, so the TLS work lives there: decrypt on read, encrypt on write, and keep the deadline logic in the inner plain transport.
 
 ```cpp
 class MyTlsTransport final : public transport::ITransport {

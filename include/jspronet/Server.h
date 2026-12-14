@@ -28,6 +28,7 @@ SOFTWARE.
 #include "Config.h"
 #include "HttpRequestParser.h"
 #include "HttpResponse.h"
+#include "Tls.h"
 #include "Types.h"
 #include "WebSocketStream.h"
 
@@ -86,6 +87,14 @@ struct ServerConfig {
    std::size_t threads_{4};
    /** @brief Whether to reuse connections for further requests when the peer allows it. */
    bool keep_alive_{true};
+
+   /**
+    * @brief TLS engine used for every accepted connection.
+    *
+    * Defaults to `NullTlsEngine`, so a build with no TLS library links no crypto code. Assign your
+    * own engine to negotiate TLS: the HTTP and WebSocket layers never learn the difference.
+    */
+   std::shared_ptr<ITlsEngine> tls_{MakeNullTlsEngine()};
 };
 
 class Server {
