@@ -78,6 +78,23 @@ public:
    /** @brief Return whether the request is complete. */
    bool Complete() const { return complete_; }
 
+   /** @brief Return whether the headers are parsed while the body is still pending. */
+   bool HeaderBlockComplete() const { return headers_complete_ && !complete_; }
+
+   /**
+    * @brief Return parsed request metadata, valid as soon as the headers are complete.
+    *
+    * Unlike `Request()`, this does not require the body: an `Expect: 100-continue` decision needs
+    * the method, target and headers before the body exists.
+    */
+   HttpRequest const& Headers() const {
+      if (!headers_complete_) {
+         throw std::logic_error("HTTP request headers are incomplete");
+      }
+
+      return request_;
+   }
+
    /** @brief Return parsed request metadata after completion. */
    HttpRequest const& Request() const {
       if (!complete_) {
@@ -377,6 +394,16 @@ HttpRequestParser::Feed(std::span<char const> input) {
 bool
 HttpRequestParser::Complete() const {
    return impl_->Complete();
+}
+
+bool
+HttpRequestParser::HeaderBlockComplete() const {
+   return impl_->HeaderBlockComplete();
+}
+
+HttpRequest const&
+HttpRequestParser::Headers() const {
+   return impl_->Headers();
 }
 
 HttpRequest const&

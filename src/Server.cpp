@@ -64,6 +64,7 @@ struct Server::State {
    /** @brief Handlers, likewise owned by the state rather than by the `Server` handle. */
    Server::RequestHandler on_request_{};
    Server::UpgradeHandler on_upgrade_{};
+   Server::ExpectHandler  on_expect_{};
 
    /** @brief Run handlers on a bounded pool, so one slow handler cannot starve accepts. */
    Pool<true, 4>   pool_{"jspronet server"};
@@ -144,6 +145,12 @@ Server::OnRequest(RequestHandler handler) {
 Server&
 Server::OnUpgrade(UpgradeHandler handler) {
    state_->on_upgrade_ = std::move(handler);
+   return *this;
+}
+
+Server&
+Server::OnExpect(ExpectHandler handler) {
+   state_->on_expect_ = std::move(handler);
    return *this;
 }
 
@@ -311,7 +318,7 @@ Server::ExchangeBody(
    HttpRequest                 request{};
    std::optional<HttpResponse> failure{};
    try {
-      request = co_await HttpRequestReader::Read(socket);
+      request = co_await HttpRequestReader::Read(socket, state->on_expect_);
    } catch (TransportError const& error) {
       // Build the answer here and send it below: `co_await` is illegal inside a catch handler.
       if (auto const status = StatusFor(error.Code())) {

@@ -27,6 +27,7 @@ SOFTWARE.
 #include "AsyncSocket.h"
 #include "HttpRequestParser.h"
 
+#include <functional>
 #include <memory>
 
 namespace transport {
@@ -36,13 +37,34 @@ namespace transport {
  */
 class HttpRequestReader {
 public:
-   /** @brief Read one request, preserving bytes after its headers. Rejects on EOF or parse error.
+   /**
+    * @brief Called once the header block of a request with `Expect: 100-continue` has arrived.
+    *
+    * Returning `true` sends the interim `100 Continue` so the peer transmits its body; returning
+    * `false` sends `417 Expectation Failed` and closes. The callback runs before the body is read,
+    * which is the whole point: a server can reject an upload it does not want without receiving it.
     */
-   static WPromise<HttpRequest> Read(std::shared_ptr<AsyncSocket> socket);
+   using ContinueHandler = std::function<bool(HttpRequest const& headers)>;
+
+   /**
+    * @brief Read one request, preserving bytes after its headers.
+    *
+    * @param socket Connection to read from.
+    * @param on_continue Optional `Expect: 100-continue` decision, see `ContinueHandler`. When
+    * empty, the interim response is sent automatically, which matches what every HTTP/1.1 server
+    *        does by default.
+    *
+    * @return The complete request, body included.
+    *
+    * @note Rejects with `std::system_error`/`TransportError` on EOF or a parse error.
+    */
+   static WPromise<HttpRequest>
+   Read(std::shared_ptr<AsyncSocket> socket, ContinueHandler on_continue = {});
 
 private:
    /** @brief Keep the socket and incremental parser alive across read suspensions. */
-   static Promise<HttpRequest> ReadImpl(std::shared_ptr<AsyncSocket> socket);
+   static Promise<HttpRequest>
+   ReadImpl(std::shared_ptr<AsyncSocket> socket, ContinueHandler on_continue);
 };
 
 }  // namespace transport

@@ -24,30 +24,63 @@ SOFTWARE.
 
 #include <jspronet/HttpRequestReader.h>
 
-#include <stdexcept>
+#include <jspronet/Error.h>
+#include <jspronet/HttpResponse.h>
+
 #include <span>
 #include <utility>
 
 namespace transport {
 
 WPromise<HttpRequest>
-HttpRequestReader::Read(std::shared_ptr<AsyncSocket> socket) {
-   auto task = [socket = std::move(socket)] { return ReadImpl(socket); };
+HttpRequestReader::Read(std::shared_ptr<AsyncSocket> socket, ContinueHandler on_continue) {
+   auto task = [socket = std::move(socket), on_continue = std::move(on_continue)]() {
+      return ReadImpl(socket, on_continue);
+   };
+
    return WPromise<HttpRequest>{std::move(task)};
 }
 
 Promise<HttpRequest>
-HttpRequestReader::ReadImpl(std::shared_ptr<AsyncSocket> socket) {
+HttpRequestReader::ReadImpl(std::shared_ptr<AsyncSocket> socket, ContinueHandler on_continue) {
    HttpRequestParser parser;
+   bool              continued = false;
+
    for (;;) {
       auto input = co_await socket->Read();
       if (input.empty()) {
-         throw std::runtime_error("EOF before HTTP request was complete");
+         throw TransportError{ErrorCode::END_OF_STREAM, "EOF before HTTP request was complete"};
       }
 
       auto const consumed = parser.Feed(std::span<char const>{input});
       if (!consumed) {
-         throw std::runtime_error("HTTP parser made no progress");
+         throw TransportError{ErrorCode::INVALID_HTTP, "HTTP parser made no progress"};
+      }
+
+      // RFC 9110 10.1.1: a peer that sent `Expect: 100-continue` is waiting for the interim
+      // response before transmitting its body. The header block is complete here and the body is
+      // not, which is the only moment the answer is both meaningful and early enough to save the
+      // upload.
+      if (!continued && parser.HeaderBlockComplete()) {
+         continued = true;
+
+         auto const& headers = parser.Headers();
+         auto const  expect  = headers.Get(Header::EXPECT);
+         if (expect && EqualsAsciiNoCase(*expect, "100-continue")) {
+            bool accept = true;
+            if (on_continue) {
+               accept = on_continue(headers);
+            }
+
+            if (!accept) {
+               co_await socket->Write(
+                 HttpResponse::Text(Status::EXPECTATION_FAILED, "Expectation Failed").Serialize()
+               );
+               throw TransportError{ErrorCode::INVALID_HTTP, "Expect: 100-continue was refused"};
+            }
+
+            co_await socket->Write(std::string{"HTTP/1.1 100 Continue\r\n\r\n"});
+         }
       }
 
       if (parser.Complete()) {

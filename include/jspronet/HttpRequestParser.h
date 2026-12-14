@@ -144,8 +144,32 @@ public:
     */
    [[nodiscard]] std::size_t Feed(std::span<char const> input);
 
-   /** @brief Return whether a complete request has been parsed. */
+   /**
+    * @brief Return whether a complete request has been parsed.
+    *
+    * @return True once the message is complete.
+    */
    [[nodiscard]] bool Complete() const;
+
+   /**
+    * @brief Return parsed metadata as soon as the headers are complete.
+    *
+    * @return The request, with `body_` and `remaining_` still empty.
+    *
+    * @throws std::logic_error when the headers are not complete yet.
+    */
+   [[nodiscard]] HttpRequest const& Headers() const;
+
+   /**
+    * @brief Return whether the header block is parsed while the body is still pending.
+    *
+    * This is the window in which an `Expect: 100-continue` peer waits for its interim response: the
+    * request metadata (`method_`, `target_`, headers) is already valid and the body has not arrived
+    * yet.
+    *
+    * @return True between header completion and message completion.
+    */
+   [[nodiscard]] bool HeaderBlockComplete() const;
 
    /**
     * @brief Return the parsed request.

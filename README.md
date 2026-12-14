@@ -245,6 +245,12 @@ server->OnRequest([](transport::Server::Request const& request) {
 });
 
 // WebSocket upgrade; returning null rejects it with 400.
+server->OnExpect([](transport::HttpRequest const& headers) {
+	// Refuse an upload we do not want before it is transmitted.
+	auto const length = headers.Get(transport::Header::CONTENT_LENGTH);
+	return !length || std::stoull(std::string{*length}) <= 1'000'000;
+});
+
 server->OnUpgrade([](transport::Server::Request const& request,
                      std::shared_ptr<transport::AsyncSocket> socket)
                     -> transport::WPromise<std::shared_ptr<transport::WebSocketStream>> {
@@ -737,6 +743,25 @@ Promise<void> ServeRoutes(std::shared_ptr<transport::AsyncSocket> socket) {
 }
 ```
 
+### `Expect: 100-continue`
+
+A peer that sends `Expect: 100-continue` waits for an interim `100 Continue` before transmitting its body, so a server can reject an upload without receiving it. `HttpRequestReader::Read` handles this in the only correct place: once the header block has arrived and before the body is read.
+
+```cpp
+auto read = transport::HttpRequestReader::Read(
+  socket,
+  // Optional: decide for yourself, using the headers that already arrived. `body_` is still empty
+  // here; `Content-Length` is what the peer is asking permission to send.
+  [](transport::HttpRequest const& headers) {
+	  auto const length = headers.Get(transport::Header::CONTENT_LENGTH);
+	  return !length || std::stoull(std::string{*length}) <= 1'000'000;
+  }
+);
+```
+
+- With no callback the interim response is sent automatically, which matches what every HTTP/1.1 server does by default.
+- Returning `false` sends `417 Expectation Failed` before any body byte is read, and the read rejects with `ErrorCode::INVALID_HTTP`.
+- `HttpRequestParser::HeaderBlockComplete()` and `Headers()` expose the same window if you drive the parser yourself: the metadata is valid while `body_` and `remaining_` are still empty.
 ## Writing HTTP responses
 
 `HttpResponse` carries a `Status` enum (default `Status::OK`), `headers_`, `body_` and `include_content_length_` (default `true`). The named builders - `HttpResponse::Text`, `Json`, `Empty`, `Redirect` - fill the status, the content type and the length consistently; `status_text_` overrides the reason phrase and `status_code_` carries a vendor code.

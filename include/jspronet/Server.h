@@ -144,6 +144,16 @@ public:
    /** @brief Handler for a plain HTTP exchange. */
    using RequestHandler = std::function<HttpResponse(Request const&)>;
 
+   /**
+    * @brief Handler deciding whether an `Expect: 100-continue` upload is wanted.
+    *
+    * @param headers Request metadata; the body has not been read yet.
+    *
+    * @return `true` to send `100 Continue`; `false` to answer `417` and close without reading the
+    * body.
+    */
+   using ExpectHandler = std::function<bool(HttpRequest const& headers)>;
+
    /** @brief Handler for an upgrade; returning null rejects with `400` and closes. */
    using UpgradeHandler = std::function<
      WPromise<std::shared_ptr<WebSocketStream>>(Request const&, std::shared_ptr<AsyncSocket>)>;
@@ -183,6 +193,16 @@ public:
     * @return This server, for chaining.
     */
    Server& OnUpgrade(UpgradeHandler handler);
+
+   /**
+    * @brief Install an `Expect: 100-continue` decision handler.
+    *
+    * @param handler Called once the headers arrived and before the body is read. Without one, the
+    *        interim `100 Continue` is sent automatically.
+    *
+    * @return This server, for chaining.
+    */
+   Server& OnExpect(ExpectHandler handler);
 
    /**
     * @brief Accept and serve connections until `Drain()` or `Stop()`.

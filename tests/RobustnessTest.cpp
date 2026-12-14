@@ -37,6 +37,7 @@ SOFTWARE.
 #include <jspronet/AsyncSocket.h>
 #include <jspronet/Error.h>
 #include <jspronet/HttpRequestParser.h>
+#include <jspronet/HttpRequestReader.h>
 #include <jspronet/SocketPlatform.h>
 #include <jspronet/Server.h>
 #include <jspronet/SocketReadiness.h>
@@ -49,6 +50,8 @@ SOFTWARE.
 
 #include <array>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <span>
@@ -578,4 +581,130 @@ TEST_CASE("Request bodies are retained, de-chunked and bounded", "[robustness]")
       REQUIRE(parser.Complete());
       REQUIRE(parser.Request().body_ == "hello worl");
    }
+}
+TEST_CASE("Expect: 100-continue is answered before the body arrives", "[robustness]") {
+   // RFC 9110 10.1.1. The point of the interim response is that the client does not transmit its
+   // body until it sees it, so this test holds the connection open, waits for `100 Continue`, and
+   // only then sends the body. A server that answers after reading would deadlock here.
+   Pool<true, 2>              pool{"continue pool"};
+   transport::SocketReadiness readiness{pool};
+   Pair                       pair{};
+
+   auto const server = transport::AsyncSocket::Adopt(readiness, pair.server_);
+   pair.server_      = transport::SocketPlatform::INVALID;
+
+   std::atomic<bool> asked{false};
+   auto              read =
+     transport::HttpRequestReader::Read(server, [&asked](transport::HttpRequest const& headers) {
+        asked = headers.target_ == "/upload";
+        return asked.load();
+     });
+
+   // Header block only: no body yet.
+   std::string const head{
+     "POST /upload HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n"
+   };
+   REQUIRE(
+     transport::SocketPlatform::Send(pair.client_, std::span<char const>{head.data(), head.size()})
+     == static_cast<int>(head.size())
+   );
+
+   // Wait for the interim response, bounded so a missing one fails instead of hanging.
+   std::string interim{};
+   auto const  deadline = std::chrono::steady_clock::now() + 10s;
+   while (interim.find("\r\n\r\n") == std::string::npos
+          && std::chrono::steady_clock::now() < deadline) {
+      char       buffer[256];
+      auto const count = recv(pair.client_, buffer, sizeof(buffer), 0);
+      if (count > 0) {
+         interim.append(buffer, static_cast<std::size_t>(count));
+      } else {
+         std::this_thread::sleep_for(1ms);
+      }
+   }
+
+   REQUIRE(interim == "HTTP/1.1 100 Continue\r\n\r\n");
+   REQUIRE(asked.load());
+
+   // Now, and only now, the body.
+   REQUIRE(transport::SocketPlatform::Send(pair.client_, std::span<char const>{"hello", 5}) == 5);
+
+   read.WaitDone();
+   REQUIRE(read.Resolved());
+   REQUIRE(read.Value().body_ == "hello");
+
+   server->Stop();
+}
+
+TEST_CASE("A refused Expect: 100-continue gets 417 and the body is never read", "[robustness]") {
+   Pool<true, 2>              pool{"refuse pool"};
+   transport::SocketReadiness readiness{pool};
+   Pair                       pair{};
+
+   auto const server = transport::AsyncSocket::Adopt(readiness, pair.server_);
+   pair.server_      = transport::SocketPlatform::INVALID;
+
+   auto read = transport::HttpRequestReader::Read(server, [](transport::HttpRequest const&) {
+      return false;
+   });
+
+   std::string const head{
+     "POST /upload HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n"
+   };
+   REQUIRE(
+     transport::SocketPlatform::Send(pair.client_, std::span<char const>{head.data(), head.size()})
+     == static_cast<int>(head.size())
+   );
+
+   std::string interim{};
+   auto const  deadline = std::chrono::steady_clock::now() + 10s;
+   while (interim.find("\r\n\r\n") == std::string::npos
+          && std::chrono::steady_clock::now() < deadline) {
+      char       buffer[256];
+      auto const count = recv(pair.client_, buffer, sizeof(buffer), 0);
+      if (count > 0) {
+         interim.append(buffer, static_cast<std::size_t>(count));
+      } else {
+         std::this_thread::sleep_for(1ms);
+      }
+   }
+
+   REQUIRE(interim.starts_with("HTTP/1.1 417 Expectation Failed\r\n"));
+
+   read.WaitDone();
+   REQUIRE(read.Rejected());
+
+   server->Stop();
+}
+
+TEST_CASE("A request without Expect gets no interim response", "[robustness]") {
+   Pool<true, 2>              pool{"no-expect pool"};
+   transport::SocketReadiness readiness{pool};
+   Pair                       pair{};
+
+   auto const server = transport::AsyncSocket::Adopt(readiness, pair.server_);
+   pair.server_      = transport::SocketPlatform::INVALID;
+
+   auto read = transport::HttpRequestReader::Read(server);
+
+   std::string const whole{"POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nhi"};
+   REQUIRE(
+     transport::SocketPlatform::Send(
+       pair.client_, std::span<char const>{whole.data(), whole.size()}
+     )
+     == static_cast<int>(whole.size())
+   );
+
+   read.WaitDone();
+   REQUIRE(read.Resolved());
+   REQUIRE(read.Value().body_ == "hi");
+
+   // The client socket is made non-blocking first, so "no interim response was sent" is provable
+   // instead of blocking forever waiting for one.
+   transport::SocketPlatform::Nonblocking(pair.client_);
+   char       buffer[64];
+   auto const count = recv(pair.client_, buffer, sizeof(buffer), 0);
+   REQUIRE(count < 0);
+
+   server->Stop();
 }
