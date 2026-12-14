@@ -310,7 +310,9 @@ public:
          return;
       }
 
-      cv_.wait(lock, [this, revision] { return observed_revision_ >= revision || finished_; });
+      cv_.wait(lock, [this, revision] {
+         return observed_revision_ >= revision || finished_;
+      });
    }
 
    /**
@@ -489,7 +491,9 @@ public:
    /** @brief Wait until the poller thread has exited. */
    void WaitExited() noexcept {
       std::unique_lock lock{mutex_};
-      cv_.wait(lock, [this] { return exited_; });
+      cv_.wait(lock, [this] {
+         return exited_;
+      });
    }
 
 private:

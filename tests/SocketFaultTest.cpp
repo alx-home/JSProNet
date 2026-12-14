@@ -259,7 +259,9 @@ TEST_CASE("Readiness reports poller and wake failures", "[transport]") {
    SECTION("poll failure rejects pending or subsequent waits") {
       Failure                    failure{Call::POLL};
       transport::SocketReadiness readiness{
-        [&pool](std::function<void()> completion) { pool.Dispatch(std::move(completion)); },
+        [&pool](std::function<void()> completion) {
+           pool.Dispatch(std::move(completion));
+        },
         nullptr,
         poll
       };
@@ -274,7 +276,9 @@ TEST_CASE("Readiness reports poller and wake failures", "[transport]") {
    SECTION("wake receive failure rejects pending or subsequent waits") {
       Failure                    failure{Call::RECV};
       transport::SocketReadiness readiness{
-        [&pool](std::function<void()> completion) { pool.Dispatch(std::move(completion)); },
+        [&pool](std::function<void()> completion) {
+           pool.Dispatch(std::move(completion));
+        },
         nullptr,
         poll
       };
@@ -294,7 +298,9 @@ TEST_CASE("Readiness reports poller and wake failures", "[transport]") {
    SECTION("interrupted poll is retried") {
       Failure                    failure{Call::POLL, EINTR};
       transport::SocketReadiness readiness{
-        [&pool](std::function<void()> completion) { pool.Dispatch(std::move(completion)); },
+        [&pool](std::function<void()> completion) {
+           pool.Dispatch(std::move(completion));
+        },
         nullptr,
         poll
       };

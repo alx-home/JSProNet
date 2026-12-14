@@ -463,7 +463,9 @@ PromiseWait() {
    auto [promise, resolve, reject] = Promise<void>::Create();
    static_cast<void>(reject);
 
-   WPromise<void> waiter{[inner = std::move(promise)]() { return AwaitInner(std::move(inner)); }};
+   WPromise<void> waiter{[inner = std::move(promise)]() {
+      return AwaitInner(std::move(inner));
+   }};
    static_cast<void>((*resolve)());
    waiter.WaitDone();
 }
@@ -507,7 +509,9 @@ PromiseResolveValue() {
 /** @brief Await an already-resolved value promise and read the value back. */
 std::size_t
 PromiseAwaitResolved() {
-   WPromise<int> waiter{[inner = ResolvedPromise()]() { return AwaitValue(inner); }};
+   WPromise<int> waiter{[inner = ResolvedPromise()]() {
+      return AwaitValue(inner);
+   }};
    waiter.WaitDone();
    return static_cast<std::size_t>(waiter.Value());
 }
@@ -515,7 +519,9 @@ PromiseAwaitResolved() {
 /** @brief One `Then` hop on an already-resolved promise. */
 std::size_t
 PromiseThenOnce() {
-   auto chained = ResolvedPromise().Then([](int const& value) { return value + 1; });
+   auto chained = ResolvedPromise().Then([](int const& value) {
+      return value + 1;
+   });
    chained.WaitDone();
    return static_cast<std::size_t>(chained.Value());
 }
@@ -827,8 +833,12 @@ TEST_CASE("CPU usage per operation", "[cpu][benchmark]") {
       static_cast<void>(SettleValue(client->Read()));
    };
 
-   ReportCpuRow("AsyncSocket round trip, 64 B echo", MeasureCpu([&] { echo(64); }));
-   ReportCpuRow("AsyncSocket round trip, 16 KiB echo", MeasureCpu([&] { echo(16 * 1024); }));
+   ReportCpuRow("AsyncSocket round trip, 64 B echo", MeasureCpu([&] {
+                   echo(64);
+                }));
+   ReportCpuRow("AsyncSocket round trip, 16 KiB echo", MeasureCpu([&] {
+                   echo(16 * 1024);
+                }));
 
    // Two threads (the pool worker running the coroutine and the poller) are busy per round trip, so
    // a cpu/wall above 1 is expected here and is the number that says how much CPU one echo costs.
@@ -1023,33 +1033,57 @@ TEST_CASE("JSProCpp promise layer", "[promise][benchmark]") {
 
    ReportPromiseRow(
      "Create + resolve, no waiter",
-     MeasureCpu([] { PromiseCreateResolve(); }),
-     CountAllocations([] { PromiseCreateResolve(); })
+     MeasureCpu([] {
+        PromiseCreateResolve();
+     }),
+     CountAllocations([] {
+        PromiseCreateResolve();
+     })
    );
    ReportPromiseRow(
      "Promise<int>::Resolve(41)",
-     MeasureCpu([] { static_cast<void>(PromiseResolveValue()); }),
-     CountAllocations([] { static_cast<void>(PromiseResolveValue()); })
+     MeasureCpu([] {
+        static_cast<void>(PromiseResolveValue());
+     }),
+     CountAllocations([] {
+        static_cast<void>(PromiseResolveValue());
+     })
    );
    ReportPromiseRow(
      "Create + co_await + resolve (one wait)",
-     MeasureCpu([] { PromiseWait(); }),
-     CountAllocations([] { PromiseWait(); })
+     MeasureCpu([] {
+        PromiseWait();
+     }),
+     CountAllocations([] {
+        PromiseWait();
+     })
    );
    ReportPromiseRow(
      "co_await a pre-resolved promise",
-     MeasureCpu([] { static_cast<void>(PromiseAwaitResolved()); }),
-     CountAllocations([] { static_cast<void>(PromiseAwaitResolved()); })
+     MeasureCpu([] {
+        static_cast<void>(PromiseAwaitResolved());
+     }),
+     CountAllocations([] {
+        static_cast<void>(PromiseAwaitResolved());
+     })
    );
    ReportPromiseRow(
      "Then hop on a pre-resolved promise",
-     MeasureCpu([] { static_cast<void>(PromiseThenOnce()); }),
-     CountAllocations([] { static_cast<void>(PromiseThenOnce()); })
+     MeasureCpu([] {
+        static_cast<void>(PromiseThenOnce());
+     }),
+     CountAllocations([] {
+        static_cast<void>(PromiseThenOnce());
+     })
    );
    ReportPromiseRow(
      "WPromise copy of a pre-resolved promise",
-     MeasureCpu([] { static_cast<void>(PromiseCopyOnce()); }),
-     CountAllocations([] { static_cast<void>(PromiseCopyOnce()); })
+     MeasureCpu([] {
+        static_cast<void>(PromiseCopyOnce());
+     }),
+     CountAllocations([] {
+        static_cast<void>(PromiseCopyOnce());
+     })
    );
 
    BENCHMARK("Promise wait: create, await, resolve") { PromiseWait(); };

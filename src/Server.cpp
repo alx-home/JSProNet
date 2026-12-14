@@ -137,7 +137,9 @@ struct Server::State {
          // backend owns the wake pair, so sharing one would make the shards contend by design.
          pollers.push_back(
            std::make_shared<SocketReadiness>(
-             [this](std::function<void()> completion) { pool_.Dispatch(std::move(completion)); },
+             [this](std::function<void()> completion) {
+                pool_.Dispatch(std::move(completion));
+             },
              settings.metrics_,
              MakeDefaultIoBackend()
            )
@@ -359,7 +361,9 @@ Server::ExchangeImpl(
 ) noexcept(false) {
    // A coroutine cannot return `WPromise`, and `co_await` on a bare `Promise` is unsupported by the
    // promise library, so the body stays a `Promise` coroutine and this wraps it in a handle.
-   auto task = [state, socket, over_limit]() { return ExchangeBody(state, socket, over_limit); };
+   auto task = [state, socket, over_limit]() {
+      return ExchangeBody(state, socket, over_limit);
+   };
 
    return WPromise<bool>{std::move(task)};
 }
@@ -403,7 +407,9 @@ Server::Respond(
    // `co_await` on a bare `Promise` is unsupported, so the body is a `Promise` coroutine and this
    // hands back a handle. The request is referenced, not copied: the caller awaits this before the
    // request it read can go out of scope.
-   auto task = [state, socket, &request]() { return RespondBody(state, socket, request); };
+   auto task = [state, socket, &request]() {
+      return RespondBody(state, socket, request);
+   };
 
    return WPromise<bool>{std::move(task)};
 }
@@ -438,7 +444,9 @@ Server::ReadOrRefuse(std::shared_ptr<State> state, std::shared_ptr<AsyncSocket> 
   false
 ) {
    // Same split as `Exchange`: the body must be a `Promise` coroutine, the caller needs a handle.
-   auto task = [state, socket]() { return ReadOrRefuseBody(state, socket); };
+   auto task = [state, socket]() {
+      return ReadOrRefuseBody(state, socket);
+   };
 
    return WPromise<std::optional<HttpRequest>>{std::move(task)};
 }
@@ -464,7 +472,9 @@ Server::ReadOrRefuseBody(
 
 WPromise<std::optional<HttpRequest>>
 Server::Refuse(std::shared_ptr<AsyncSocket> socket, TransportError const& error) noexcept(false) {
-   auto task = [socket, &error]() { return RefuseBody(socket, error); };
+   auto task = [socket, &error]() {
+      return RefuseBody(socket, error);
+   };
 
    return WPromise<std::optional<HttpRequest>>{std::move(task)};
 }

@@ -84,7 +84,9 @@ public:
    template <std::size_t SIZE>
    SocketReadiness(Pool<true, SIZE>& pool, std::shared_ptr<Metrics> metrics) noexcept(false)
       : SocketReadiness(
-          [&pool](std::function<void()> completion) { pool.Dispatch(std::move(completion)); },
+          [&pool](std::function<void()> completion) {
+             pool.Dispatch(std::move(completion));
+          },
           std::move(metrics)
         ) {}
    /** @brief Stop and join the poller. Pending continuations must also finish before pool teardown.

@@ -342,7 +342,9 @@ TEST_CASE(
    }};
 
    pool.Stop();
-   std::jthread stopper{[&] { readiness.Stop(); }};
+   std::jthread stopper{[&] {
+      readiness.Stop();
+   }};
    REQUIRE(PromiseCheck::DoneWithin(observer));
    REQUIRE(observer.Resolved());
    REQUIRE(continued);

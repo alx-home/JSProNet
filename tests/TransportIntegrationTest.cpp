@@ -217,8 +217,12 @@ TEST_CASE("HTTP upgrade and WebSocket frames use asynchronous loopback sockets",
    StreamPair                 pair;
    auto       server     = transport::AsyncSocket::Adopt(readiness, pair.server_.Release());
    auto       client     = transport::AsyncSocket::Adopt(readiness, pair.client_.Release());
-   auto       server_job = WPromise<void>{[server] { return IntegrationFlow::Server(server); }};
-   auto       client_job = WPromise<void>{[client] { return IntegrationFlow::Client(client); }};
+   auto       server_job = WPromise<void>{[server] {
+      return IntegrationFlow::Server(server);
+   }};
+   auto       client_job = WPromise<void>{[client] {
+      return IntegrationFlow::Client(client);
+   }};
    auto const deadline   = std::chrono::steady_clock::now() + std::chrono::seconds(5);
    while ((!server_job.Done() || !client_job.Done())
           && std::chrono::steady_clock::now() < deadline) {
@@ -276,7 +280,9 @@ TEST_CASE(
    transport::SocketReadiness readiness{pool};
    StreamPair                 pair;
    auto socket = transport::AsyncSocket::Adopt(readiness, pair.server_.Release());
-   auto job    = WPromise<void>{[socket] { return QueueLimitFlow::Server(socket); }};
+   auto job    = WPromise<void>{[socket] {
+      return QueueLimitFlow::Server(socket);
+   }};
 
    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
    while (!job.Done() && std::chrono::steady_clock::now() < deadline) {

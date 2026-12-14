@@ -360,7 +360,9 @@ TEST_CASE(
 
    auto const started = std::chrono::steady_clock::now();
    auto const allDone = [&] {
-      return std::ranges::all_of(waits, [](WPromise<void> const& wait) { return wait.Done(); });
+      return std::ranges::all_of(waits, [](WPromise<void> const& wait) {
+         return wait.Done();
+      });
    };
    while (!allDone() && (std::chrono::steady_clock::now() - started) < 10s) {
       std::this_thread::sleep_for(1ms);
@@ -1140,7 +1142,9 @@ TEST_CASE("The I/O backend is selectable and the poller survives the swap", "[ba
    SECTION("a poller built on an explicit backend serves a wait") {
       Pool<true, 1>              pool{"backend pool"};
       transport::SocketReadiness readiness{
-        [&pool](std::function<void()> completion) { pool.Dispatch(std::move(completion)); },
+        [&pool](std::function<void()> completion) {
+           pool.Dispatch(std::move(completion));
+        },
         nullptr,
         poll
       };
@@ -1166,7 +1170,9 @@ TEST_CASE("The I/O backend is selectable and the poller survives the swap", "[ba
       // through `MakeDefaultIoBackend()`.
       Pool<true, 1>              pool{"backend deadline pool"};
       transport::SocketReadiness readiness{
-        [&pool](std::function<void()> completion) { pool.Dispatch(std::move(completion)); },
+        [&pool](std::function<void()> completion) {
+           pool.Dispatch(std::move(completion));
+        },
         nullptr,
         transport::MakeDefaultIoBackend()
       };

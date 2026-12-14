@@ -111,7 +111,9 @@ PlainTransport::Read(std::span<char> buffer) noexcept(false) {
 
 WPromise<std::string>
 PlainTransport::ReadString() noexcept(false) {
-   auto task = [self = shared_from_this()] { return ReadStringImpl(self); };
+   auto task = [self = shared_from_this()] {
+      return ReadStringImpl(self);
+   };
    return WPromise<std::string>{std::move(task)};
 }
 
