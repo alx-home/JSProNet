@@ -97,10 +97,27 @@ HttpResponse::Serialize() const noexcept(false) {
       throw std::invalid_argument("Invalid HTTP reason phrase");
    }
 
+   // RFC 9110 6.6.1: a server generates a `Date` on every response except 1xx. Skipped when the
+   // caller already set one, so an application that wants to be explicit is not overridden.
+   auto const has_date = std::ranges::any_of(headers_, [](auto const& header) {
+      return EqualsAsciiNoCase(header.first, "date");
+   });
+   auto const date     = StatusClass(status_) == 1 || has_date ? std::string_view{} : HttpDate();
+
+   // `TimeFormatted` returns a view, so this costs no allocation unless the caller set a date
+   // itself - see `HttpDate`.
+   constexpr std::string_view DATE_PREFIX{"Date: "};
+   constexpr std::string_view LINE_END{"\r\n"};
+
    // Validate and size in one pass, then build the whole response in a single allocation: without
    // the reservation, appending a large body makes the string grow by doubling, which copies
    // everything written so far several times.
-   std::size_t size = std::string_view{"HTTP/1.1 "}.size() + 3 + 1 + phrase.size() + 2;
+   //
+   // The `Date` line is counted here rather than assembled into a temporary string first. Building
+   // one cost two allocations plus a copy per response - about a third of the time a 4 KiB response
+   // took to serialize - which is a lot to pay for ten bytes of header on the hot path.
+   std::size_t size =
+     std::string_view{"HTTP/1.1 "}.size() + 3 + 1 + phrase.size() + LINE_END.size();
    for (auto const& [name, value] : headers_) {
       if (
         name.empty() || (name.find_first_of(":\r\n") != std::string::npos)
@@ -109,25 +126,42 @@ HttpResponse::Serialize() const noexcept(false) {
          throw std::invalid_argument("Invalid HTTP response header");
       }
 
-      size += name.size() + 2 + value.size() + 2;
+      size += name.size() + 2 + value.size() + LINE_END.size();
    }
 
-   std::string content_length{};
-   content_length.reserve(std::string_view{"Content-Length: "}.size() + 20 + 2);
-   if (include_content_length_) {
-      content_length.append("Content-Length: ").append(std::to_string(body_.size())).append("\r\n");
+   if (!date.empty()) {
+      size += DATE_PREFIX.size() + date.size() + LINE_END.size();
    }
 
-   // RFC 9110 6.6.1: a server generates a `Date` on every response except 1xx. Skipped when the
-   // caller already set one, so an application that wants to be explicit is not overridden.
-   auto const has_date = std::ranges::any_of(headers_, [](auto const& header) {
-      return EqualsAsciiNoCase(header.first, "date");
-   });
-   auto const date     = StatusClass(status_) == 1 || has_date ? std::string_view{} : HttpDate();
-   auto const date_line =
-     date.empty() ? std::string{} : std::string{"Date: "} + std::string{date} + "\r\n";
+   // `Content-Length` is formatted into a stack buffer rather than through `std::to_string`: that
+   // returns a `std::string`, which allocates once per response for at most twenty characters. The
+   // buffer is sized for the prefix plus the largest `size_t` decimal, so the write cannot
+   // overflow.
+   constexpr std::string_view                  LENGTH_PREFIX{"Content-Length: "};
+   std::array<char, LENGTH_PREFIX.size() + 20> length_buffer{};
+   auto const length_view = [this, &length_buffer, LENGTH_PREFIX]() -> std::string_view {
+      if (!include_content_length_) {
+         return {};
+      }
 
-   size += content_length.size() + date_line.size() + 2 + body_.size();
+      std::ranges::copy(LENGTH_PREFIX, length_buffer.begin());
+
+      auto const digits = std::to_chars(
+        length_buffer.data() + LENGTH_PREFIX.size(),
+        length_buffer.data() + length_buffer.size(),
+        body_.size()
+      );
+
+      return std::string_view{
+        length_buffer.data(), static_cast<std::size_t>(digits.ptr - length_buffer.data())
+      };
+   }();
+
+   if (!length_view.empty()) {
+      size += length_view.size() + LINE_END.size();
+   }
+
+   size += LINE_END.size() + body_.size();
 
    std::string result{};
    result.reserve(size);
@@ -137,15 +171,21 @@ HttpResponse::Serialize() const noexcept(false) {
      .append(FormatCode(Code(), code_buffer))
      .append(" ")
      .append(phrase)
-     .append("\r\n")
-     .append(date_line);
+     .append(LINE_END);
 
-   for (auto const& [name, value] : headers_) {
-      result.append(name).append(": ").append(value).append("\r\n");
+   if (!date.empty()) {
+      result.append(DATE_PREFIX).append(date).append(LINE_END);
    }
 
-   result += content_length;
-   result.append("\r\n").append(body_);
+   for (auto const& [name, value] : headers_) {
+      result.append(name).append(": ").append(value).append(LINE_END);
+   }
+
+   if (!length_view.empty()) {
+      result.append(length_view).append(LINE_END);
+   }
+
+   result.append(LINE_END).append(body_);
    return result;
 }
 

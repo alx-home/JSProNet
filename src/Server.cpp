@@ -600,11 +600,24 @@ Server::ServeImpl(
   bool                         over_limit,
   std::uint32_t                peer
 ) noexcept(false) {
-
    {
+      // Tracked before anything can block. This is what makes forced shutdown possible:
+      // `StopAllConnections()` iterates this set, so a connection that is not in it cannot be
+      // closed by `Stop()` at all. It pairs with the erase in the cleanup below - one without the
+      // other leaves either a leak or a set of sockets nothing can reach.
+      std::scoped_lock lock{state->connections_mutex_};
+      state->connections_.insert(socket);
    }
 
    try {
+      // A session can be dispatched after `Stop()` ran - the accept loop had already handed it to
+      // the pool when the stop landed. Checking here, before the protocol sniff reads, is what
+      // keeps such a session from parking on a socket until its header deadline expires: with no
+      // request to serve and the server shutting down, there is nothing to wait for.
+      if (state->stopping_.load()) {
+         socket->Stop();
+      }
+
       // Bytes left over from the previous request, handed to the next read. A pipelined peer sends
       // several requests per segment; dropping the remainder would leave it waiting for answers it
       // already asked for.

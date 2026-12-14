@@ -76,6 +76,31 @@ TEST_CASE("HTTP responses serialize headers and binary body lengths", "[transpor
    );
 }
 
+TEST_CASE("Content-Length is formatted for every body size", "[transport]") {
+   // The length is now written into a stack buffer with `std::to_chars` rather than through
+   // `std::to_string`, which is one less allocation per response but also one hand-rolled format.
+   // The boundaries that format has to get right: zero digits, a single digit, and a value long
+   // enough to cross a digit-count boundary.
+   for (auto const size :
+        {std::size_t{0},
+         std::size_t{1},
+         std::size_t{9},
+         std::size_t{10},
+         std::size_t{99},
+         std::size_t{100},
+         std::size_t{123456}}) {
+      INFO("body size " << size);
+
+      transport::HttpResponse response =
+        transport::HttpResponse::Text(transport::Status::OK, std::string(size, 'x'));
+
+      auto const serialized = WithoutDate(response.Serialize());
+      auto const expected   = "Content-Length: " + std::to_string(size) + "\r\n";
+
+      REQUIRE(serialized.find(expected) != std::string::npos);
+   }
+}
+
 TEST_CASE("Every response carries a well-formed Date", "[transport]") {
    // RFC 9110 6.6.1: a server generates a Date on every response except 1xx. Caches and clients use
    // it to age an object, so a missing header is a conformance failure, not a nicety.

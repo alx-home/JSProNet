@@ -217,7 +217,18 @@ Acceptor::WaitNext() noexcept(false) {
          co_return AcceptResult{.outcome_ = AcceptOutcome::STOPPED};
       }
 
-      co_await readiness_.Wait(listener_, SocketReadiness::Event::READ);
+      // `SocketReadiness::Wait` registers its waiter eagerly, which leaves a window: a `Stop()`
+      // that lands between the check above and this call delivers its cancellation to an empty
+      // registry, and the waiter created here then waits for a connection that is never coming - so
+      // `Run()` never returns and shutdown hangs. Re-checking after registration closes it, and
+      // cancelling is safe at this point because the waiter exists. The rejection that follows is
+      // the same one the already-parked case produces, so both routes end the loop identically.
+      auto wait = readiness_.Wait(listener_, SocketReadiness::Event::READ);
+      if (stopped_.load()) {
+         readiness_.Cancel(listener_);
+      }
+
+      co_await wait;
       co_return Next();
    };
 

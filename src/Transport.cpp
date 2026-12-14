@@ -101,6 +101,13 @@ PlainTransport::Stop() noexcept {
       return;
    }
 
+   // Cancelled under the same lock `ReadImpl`/`WriteImpl` hold around their stop check *and* their
+   // poll registration. Without it there is a window between the two: the reader observes
+   // `stopped_` false, this cancel runs before its waiter exists, and the read then registers and
+   // waits out its whole deadline on a socket that was supposed to close at once. Holding the lock
+   // makes the pair atomic - either the reader sees the stop and rejects, or its waiter is already
+   // registered when the cancel lands.
+   std::scoped_lock lock{mutex_};
    readiness_.Cancel(socket_);
 }
 

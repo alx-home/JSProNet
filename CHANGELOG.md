@@ -100,6 +100,10 @@ pieces a production server needs. See *Migrating from 1.x* below.
 
 ### Fixed
 
+- **The benchmark's CPU-counter self-check could fail on a healthy machine.** It asserted that a
+  50 ms sleep charges under 15 ms of CPU, but Windows accounts CPU in 15.625 ms ticks, so a run that
+  straddled one tick was charged exactly 15.625 ms and the whole `[cpu]`/compression pass aborted.
+  The bound is now 25 ms, above one tick and still far below the 50 ms a spinning thread is charged.
 - `SocketReadiness` expired deadlines were defined but never collected, so an expired wait never
   settled. The reactor loop now expires waiters before completing readiness.
 - `co_await` on a bare `Promise` is not supported by the promise library and crashed at run time.

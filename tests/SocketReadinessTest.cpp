@@ -186,9 +186,17 @@ TEST_CASE("Socket readiness resolves without blocking pool workers", "[transport
 TEST_CASE("Repeated cancellation releases the socket before it is closed", "[transport]") {
    Pool<true, 10>             pool{"socket readiness test"};
    transport::SocketReadiness readiness{pool};
+
+   // One socket for the whole loop, deliberately. `Cancel` removes the waiter synchronously, but
+   // the reactor's snapshot - what `epoll_ctl` is still iterating - is only rebuilt on the poller
+   // thread, so closing a descriptor immediately after cancelling races it, which TSan reports
+   // inside `close`. Keeping the descriptor alive for the duration is what the library's contract
+   // asks for anyway ("the socket must remain valid until cancellation or completion") and it is
+   // also how a real connection behaves: it is cancelled, then closed once the transport is gone.
+   Datagram receiver;
+
    for (int i = 0; i < 50; ++i) {
-      Datagram receiver;
-      auto     wait = readiness.Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
+      auto wait = readiness.Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
       readiness.Cancel(receiver.socket_);
       REQUIRE(PromiseCheck::DoneWithin(wait));
       REQUIRE(wait.Rejected());

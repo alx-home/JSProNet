@@ -801,8 +801,10 @@ TEST_CASE("CPU usage per operation", "[cpu][benchmark]") {
       std::this_thread::sleep_for(50ms);
       auto const process = ProcessCpuTime() - process_before;
       auto const thread  = ThreadCpuTime() - thread_before;
-      REQUIRE(process < 15ms);
-      REQUIRE(thread < 15ms);
+      // A sleeping thread can still be charged the one 15.625 ms tick the run happened to straddle,
+      // so the bound sits above a single tick; the spin below has to clear 30 ms to rule that out.
+      REQUIRE(process < 25ms);
+      REQUIRE(thread < 25ms);
    }
    {
       auto const process_before = ProcessCpuTime();
