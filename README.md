@@ -944,10 +944,14 @@ public:
 	virtual WPromise<std::size_t> Read(std::span<char> buffer) = 0;
 	virtual WPromise<std::string> ReadString() = 0;   // sized by Limits::read_buffer_bytes_
 	virtual WPromise<void>        Write(std::span<char const> data) = 0;
+	// Optional: defaults to awaiting Write() per part, PlainTransport gathers them into one send.
+	virtual WPromise<void>        WriteMany(std::span<std::span<char const> const> parts);
 	virtual void                  Stop() noexcept = 0;
 	virtual bool                  Stopped() const noexcept = 0;
 };
 ```
+
+`WriteMany` is the reason a transport can be more than a byte-at-a-time pipe: give it the parts as you already have them and the default implementation keeps existing transports correct, while `PlainTransport` skips the concatenation and the extra syscalls. `AsyncSocket::WriteMany(std::vector<std::string>)` is the same thing one level up, and it is what `WebSocketStream` uses to retire a run of queued frames with a single send.
 
 `PlainTransport` is the default and the only implementation this library ships. It owns the descriptor, turns nonblocking `recv`/`send` plus readiness waits into those promises, and applies the configured deadlines. Adopt a connection with it, or wrap your own:
 
@@ -1134,7 +1138,8 @@ The remaining messages report internal failures: `HTTP parser made no progress` 
 - Keep-alive is managed by `Server` (idle timeout, `Connection: close` in both directions). When using `HttpRequestReader` directly, the application decides when to close a connection and whether to read another request.
 - WebSocket output is text only: no binary messages, no application pings, no extensions such as permessage-deflate, no subprotocol negotiation, and no close frame on `Stop()`.
 - IPv4 only, always bound to all interfaces.
-- One poller thread. `epoll` is available on Linux ([I/O backends](#io-backends)) and costs O(ready) per cycle; Windows still uses `WSAPoll`, which is O(n), and there is no IOCP backend yet. A single poller fits thousands of connections, not hundreds of thousands. See the measured ceiling in [Performance](#performance).
+- One poller thread per `SocketReadiness`, and `ServerConfig::pollers_` defaults to `1`. `epoll` is available on Linux ([I/O backends](#io-backends)) and costs O(ready) per cycle; Windows still uses `WSAPoll`, which is O(n), and there is no IOCP backend yet. One poller fits thousands of connections; sharding multiplies that by the poller count, but there is no completion-based backend for the hundreds-of-thousands range. See the measured ceiling in [Performance](#performance).
+- Writes are coalesced per call, not buffered across calls: `WriteMany` and `WebSocketStream` gather what is already queued, but there is no output buffer a caller can append to and flush later, and no write behind an `AsyncSocket` operation that is already in flight.
 
 ## I/O backends
 
@@ -1166,11 +1171,25 @@ NativeSocket WakeSocket() const;
 
 - **`PollBackend`** forwards to `poll`/`WSAPoll`. It is the pre-2.0 behaviour behind the seam, so nothing changes for existing users.
 - **`EpollBackend`** keeps a registration set, diffs it against the descriptors it is handed each cycle (`EPOLL_CTL_ADD`/`MOD`/`DEL`), and calls `epoll_wait`. The userspace diff is O(n), but the **syscall** is O(ready): unlike `poll`, `epoll_wait` does not copy the descriptor array in either direction, and `WSAPoll` on Windows is considerably slower than either.
-- `MakeEpollBackend()` throws `std::logic_error` off Linux rather than silently falling back, so a platform mistake is loud.
+- `MakeEpollBackend()` only exists where epoll does. `JSPRONET_HAS_EPOLL` is `1` on Linux and `0` everywhere else, and off Linux the factory is **not declared at all**, so a platform mistake is a compile error rather than a runtime exception nobody catches in time.
 
 **What is not here:** there is no IOCP backend. IOCP is completion-based, not readiness-based, so it does not fit this seam - it would need the transport itself to submit `WSARecv`/`WSASend` and report completions, which is a different architecture rather than another `IIoBackend`. On Windows the honest position is: `WSAPoll` serves thousands of connections, IOCP is needed past that, and it is future work rather than something to pretend is present.
 
-**Sharding** (N pollers, connections assigned at accept) is also not implemented. The seam makes it possible - construct several pollers and assign sockets - but `Server` still runs one.
+### Sharding
+
+`ServerConfig::pollers_` starts N poller threads, each with its own `SocketReadiness` and its own backend instance, and hands each accepted connection to the next one round-robin:
+
+```cpp
+auto config      = transport::ServerConfig{};
+config.pollers_  = 4;                     // one per core you want doing I/O
+auto server      = transport::Server::Create(config);
+server->Pollers();                        // 4 - clamped to at least 1
+```
+
+- **What it buys**: readiness work and the dispatch it causes spread over cores. One poller is one thread, and a busy server reaches 100 % of that thread long before it reaches the machine's capacity.
+- **What it does not do**: the listener stays on the first poller. Accepting is one syscall per connection, so spreading accepts would need `SO_REUSEPORT` and one listener per poller for no measurable gain - and it would make the connection ceiling and backlog behaviour harder to reason about, since each listener would have its own backlog.
+- **What stays global**: the connection ceiling (`ConnectionPolicy::max_connections_`), the metrics counters (relaxed atomics, so every shard increments the same numbers) and shutdown. `Drain()` closes connections whichever poller owns them.
+- **What it costs**: one thread per poller and one wake pair per poller. `pollers_ = 1` is exactly the previous single-poller behaviour, which is the default.
 ## Observability
 
 A server you cannot see into is not operable. The counters are **always maintained** (cheap atomics); a sink only decides where they go.
@@ -1227,21 +1246,24 @@ Measured on both platforms, **Release**, 100 samples per benchmark. In-memory nu
 | `AsyncSocket` round trip, 16 KiB echo | 21.7 us | **14.3 us** |
 | `AsyncSocket` read, data already buffered | 5.9 us | **4.5 us** |
 | `AsyncSocket` read, socket **not** ready | 25.4 us | 48.4 us |
-| `SocketReadiness`, 64 sockets ready at once, per socket | **9.2 us** | 14.8 us |
+| `SocketReadiness`, 64 sockets ready at once, per socket | 9.8 us | **6.3 us** |
+| `Send`, 16 small parts one call each, 1 KiB total | 78.0 us | **8.0 us** |
+| `SendVectored`, the same 16 parts in one call | **5.2 us** | **2.8 us** |
 
-The same test suite runs on both (`62` cases on Linux, `56` on Windows - the epoll and fault-injection cases only exist there), and the CPU column from `transport_benchmark "[cpu]"` shows `cpu/wall` of 1.00 for every in-memory row on both platforms.
+The same test suite runs on both (`65` cases on Linux, `59` on Windows - the epoll and fault-injection cases only exist there), and the CPU column from `transport_benchmark "[cpu]"` shows `cpu/wall` of 1.00 for every in-memory row on both platforms.
 
-Two things the cross-platform numbers say, which a single-machine table could not:
+Three things the cross-platform numbers say, which a single-machine table could not:
 
 - **GCC 14 wins the in-memory paths**, by 20-30 % on serialization and the handshake. Nothing in the code is platform-specific there, so this is the compiler, not the design.
-- **Polling differs for real.** `epoll` halves the round-trip latency (10.7 us against 19.5 us) because `WSAPoll` is a linear scan every call, and that gap is exactly what the [I/O backends](#io-backends) seam exists to close on Linux. The 64-socket batch row is faster on Windows only because it is dominated by thread wake-ups rather than by the scan at that size.
+- **A send syscall is 10x cheaper on Linux than on Windows**, and that is the whole reason coalescing matters: 16 parts one call each cost 78 us on Windows and 8 us on Linux, while one gathered call costs 5.2 us and 2.8 us. Gathering is **15x faster on Windows and 2.9x on Linux** for the same 1 KiB, purely because `WSASend` with a vector costs one trip into the kernel instead of sixteen.
+- **Polling differs for real.** `epoll` halves the round-trip latency (10.7 us against 19.5 us) because `WSAPoll` is a linear scan every call, and that gap is exactly what the [I/O backends](#io-backends) seam exists to close on Linux. The 64-socket batch row used to be the one place Windows won, on the argument that it was dominated by thread wake-ups rather than by the scan; batching those completions (below) removed that argument along with the gap.
 
 **CPU is measured, not assumed.** The benchmark reports the CPU time the operating system charges the process (`GetProcessTimes` / `CLOCK_PROCESS_CPUTIME_ID`) alongside wall-clock, so each row states how much CPU one operation actually consumes, and "per core" is the throughput a single fully busy core sustains (`1 / cpu`). Two things follow from the numbers:
 
 - **For the in-memory operations, CPU per operation equals wall time per operation** (`cpu/wall` between 0.98 and 1.03). Parsing, serializing and framing cost exactly what they measure - no hidden second thread, no allocator storm.
 - **For the asynchronous path the ratio exceeds 1, and that is the honest cost of the design.** A wait that can be satisfied immediately never leaves the calling thread: `cpu/wall` stays at 1.00 and the operation costs 5.9 us. A wait that actually blocks costs ~25 us of CPU instead, because the poller thread wakes, returns from `poll`, and dispatches the completion to a pool worker, which wakes a second thread. That hand-off, not the protocol code, is what an event costs.
 
-The "64 sockets at once" row is the throughput figure that matters for a server: **about 9 us of wall and 13-19 us of CPU per readiness event when 64 sockets become readable in the same poll cycle**, so roughly **52 000-79 000 events per second per core** in this configuration. That is the library's weakest dimension, and it is worth being explicit about why: the promise design deliberately runs every continuation on the pool rather than inline on the poller, which keeps application code free of locking and makes shutdown deterministic, but it pays a cross-thread wake for every completion. A loop that invokes callbacks inline on its own thread avoids that wake and will beat this on pure event throughput; it will not give you `co_await` without a strand.
+The "64 sockets at once" row is the throughput figure that matters for a server: **6.3 us of wall and ~10 us of CPU per readiness event on Linux, 9.8 us of wall and ~19 us on Windows**, so roughly **100 000 events per second per fully busy core on either platform, and 160 000 per core of wall time on Linux**. That is still the library's weakest dimension, and it is worth being explicit about why: the promise design deliberately runs every continuation on the pool rather than inline on the poller, which keeps application code free of locking and makes shutdown deterministic, but it pays a cross-thread hand-off for every completion. A loop that invokes callbacks inline on its own thread avoids that hand-off and will beat this on pure event throughput; it will not give you `co_await` without a strand.
 
 The CPU column is validated by the benchmark itself: before reporting, it asserts that a 50 ms sleep charges no CPU and a 50 ms spin charges CPU, so a change that breaks the accounting fails instead of quietly printing zeros. The async rows are also the noisiest in the table (`cpu/wall` between 1.0 and 2.1 across runs), because a completion burst that lasts tens of microseconds is close to the operating system's CPU-accounting granularity - treat those as orders of magnitude, not precise figures.
 
@@ -1258,6 +1280,8 @@ Two of these figures come from optimisations that are easy to overlook, and both
 - `HttpResponse::Serialize` used to append without reserving, so a large body made the result string grow by doubling, copying everything already written; it now sizes the response first. **452 ns -> 294 ns** for a 4 KiB body.
 - `WebSocketHandshake::Digest` used to open and close a BCrypt algorithm provider on every handshake - several times the cost of hashing 24 bytes; it now hashes with the predefined SHA-1 handle and without copying the key into a temporary vector. **1.21 us -> 0.78 us**.
 - The poller now wakes itself only when it is actually parked in `poll`. A registration that happens while it is running is picked up by the next snapshot anyway, so waiting on N sockets costs one wake instead of N. Measured on 64 sockets becoming ready together: **716 us -> 624 us per batch**.
+- Completions found in the same poll cycle are dispatched as one task instead of one task each, so a busy cycle costs one queue push and one worker wake rather than one of each per socket. Measured on 64 sockets becoming ready together: **14.8 us -> 6.3 us per socket on Linux (2.4x)**, and on Windows wall time is unchanged at 9.8 us while the batch spends less CPU on its own dispatch; the platform difference is that a futex wake per dispatch is expensive and a Windows completion-queue push is not. The batching is not opportunistically applied either - a batch completes a whole `epoll_wait` or `WSAPoll` return, and the test suite asserts that every waiter in one batch gets its own socket's result and its own error.
+- Writes are gathered rather than concatenated. `ITransport::WriteMany` takes the parts as they already are and `PlainTransport` sends them with `writev`/`WSASend`, so a header and a body cost one syscall and no copy, and a `WebSocketStream` retires up to 16 queued frames per send instead of one. Measured for 16 parts totalling 1 KiB: **78 us -> 5.2 us on Windows and 8.0 us -> 2.8 us on Linux**. The progress bookkeeping is the delicate part: a gathered send can stall anywhere, so the resume point is a (part, offset) pair, and the test suite drives 512 KiB through it with an empty part in the middle to prove the resume lands mid-part.
 
 How to reproduce: `transport_benchmark` is built with the tests but deliberately not registered with CTest, so it never lengthens a normal run.
 

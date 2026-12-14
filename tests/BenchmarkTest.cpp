@@ -88,8 +88,8 @@ std::atomic<bool>        tracking{false};
 /**
  * @brief Size of the header the replaced operators keep in front of each block.
  *
- * `malloc` returns storage aligned for any fundamental type on Windows x64 and glibc, so reserving a
- * 16 byte header preserves that alignment for the pointer handed back to the caller.
+ * `malloc` returns storage aligned for any fundamental type on Windows x64 and glibc, so reserving
+ * a 16 byte header preserves that alignment for the pointer handed back to the caller.
  */
 constexpr std::size_t HEADER_SIZE = 16;
 
@@ -115,8 +115,8 @@ Release(std::size_t size) noexcept {
 
 }  // namespace allocation_probe
 
-// The standard offers these as replaceable functions; replacing them here is what lets the benchmark
-// state how many heap allocations a promise costs, instead of guessing from timings.
+// The standard offers these as replaceable functions; replacing them here is what lets the
+// benchmark state how many heap allocations a promise costs, instead of guessing from timings.
 void*
 operator new(std::size_t size) {
    auto* block = static_cast<std::byte*>(std::malloc(size + allocation_probe::HEADER_SIZE));
@@ -657,10 +657,8 @@ MeasureCpu(std::function<void()> const& body) {
          body();
          ++timing.iterations_;
       }
-   } while (
-     (ProcessCpuTime() - process_before) < MINIMUM_CPU
-     && (std::chrono::steady_clock::now() - wall_before) < MAXIMUM_WALL
-   );
+   } while ((ProcessCpuTime() - process_before) < MINIMUM_CPU
+            && (std::chrono::steady_clock::now() - wall_before) < MAXIMUM_WALL);
 
    timing.wall_    = std::chrono::steady_clock::now() - wall_before;
    timing.process_ = ProcessCpuTime() - process_before;
@@ -839,6 +837,78 @@ TEST_CASE("CPU usage per operation", "[cpu][benchmark]") {
    client->Stop();
    server->Stop();
 }
+TEST_CASE("Gathered sends against one send per part", "[benchmark]") {
+   // A readiness service owns the socket runtime (WSAStartup / no-op on POSIX); the raw sockets
+   // below need it up even though they never wait on it.
+   Pool<true, 2>              pool{"gathered send pool"};
+   transport::SocketReadiness readiness{pool};
+   static_cast<void>(readiness);
+
+   std::unique_ptr<StreamPair> pair;
+   try {
+      pair = std::make_unique<StreamPair>();
+   } catch (LoopbackUnavailable const& error) {
+      SKIP("loopback connections are not permitted here: " << error.what());
+   }
+
+   auto const server_fd = pair->ReleaseServer();
+   auto const client_fd = pair->Client();
+
+   // The shape a WebSocket fan-out actually produces: a run of small frames queued together, each
+   // already built in its own buffer. Concatenating them costs a copy of everything but the last
+   // part; sending them separately costs one syscall each. Gathering costs neither.
+   constexpr std::size_t                    PARTS      = 16;
+   constexpr std::size_t                    PART_BYTES = 64;
+   std::array<std::string, PARTS>           payloads{};
+   std::array<std::span<char const>, PARTS> views{};
+   for (std::size_t i = 0; i < PARTS; ++i) {
+      payloads[i] = std::string(PART_BYTES, static_cast<char>('a' + (i % 26)));
+      views[i]    = payloads[i];
+   }
+
+   std::size_t const total = PARTS * PART_BYTES;
+   auto const        drain = [&] {
+      std::size_t            got = 0;
+      std::array<char, 1024> buffer{};
+      while (got < total) {
+         auto const count = transport::SocketPlatform::Receive(
+           client_fd, std::span<char>{buffer.data(), buffer.size()}
+         );
+         if (count <= 0) {
+            throw std::runtime_error("client drained a closed socket");
+         }
+         got += static_cast<std::size_t>(count);
+      }
+   };
+
+   auto const per_part = [&] {
+      for (auto const& view : views) {
+         if (transport::SocketPlatform::Send(server_fd, view) <= 0) {
+            throw std::runtime_error("send failed");
+         }
+      }
+      drain();
+   };
+
+   auto const gathered = [&] {
+      auto const sent = transport::SocketPlatform::SendVectored(
+        server_fd, std::span<std::span<char const> const>{views.data(), views.size()}
+      );
+      if (sent <= 0) {
+         throw std::runtime_error("gathered send failed");
+      }
+      drain();
+   };
+
+   per_part();
+   gathered();
+
+   ReportCpuRow("Send, 16 parts one call each", MeasureCpu(per_part));
+   ReportCpuRow("SendVectored, 16 parts one call", MeasureCpu(gathered));
+   Catch::cout() << "(same 1 KiB on the wire; the difference is 16 send syscalls against 1)\n\n";
+
+   transport::SocketPlatform::Close(server_fd);
+}
 
 TEST_CASE("Cold readiness wait and poller throughput", "[benchmark]") {
    constexpr std::size_t SOCKETS = 64;
@@ -880,21 +950,20 @@ TEST_CASE("Cold readiness wait and poller throughput", "[benchmark]") {
       return read.Value().size();
    };
 
-   auto connections = std::make_unique<ConcurrentConnections>(SOCKETS);
-   auto const batch = [&] {
+   auto       connections = std::make_unique<ConcurrentConnections>(SOCKETS);
+   auto const batch       = [&] {
       std::vector<WPromise<void>> waits{};
       waits.reserve(connections->Size());
       for (std::size_t i = 0; i < connections->Size(); ++i) {
-         waits.push_back(readiness.Wait(
-           connections->Server(i), transport::SocketReadiness::Event::READ
-         ));
+         waits.push_back(
+           readiness.Wait(connections->Server(i), transport::SocketReadiness::Event::READ)
+         );
       }
 
       for (std::size_t i = 0; i < connections->Size(); ++i) {
-         char const      byte = 'z';
-         auto const      sent = transport::SocketPlatform::Send(
-           connections->Client(i), std::span<char const>{&byte, 1}
-         );
+         char const byte = 'z';
+         auto const sent =
+           transport::SocketPlatform::Send(connections->Client(i), std::span<char const>{&byte, 1});
          static_cast<void>(sent);
       }
 
@@ -937,7 +1006,7 @@ TEST_CASE("JSProCpp promise layer", "[promise][benchmark]") {
    // The allocation counter uses the replaced global operators, so prove it sees exactly one
    // allocation before reporting anything derived from it.
    {
-      auto const before = allocation_probe::total_allocations.load();
+      auto const before          = allocation_probe::total_allocations.load();
       allocation_probe::tracking = true;
       {
          auto probe = std::make_unique<int>(7);

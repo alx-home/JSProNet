@@ -56,8 +56,8 @@ struct Server::State {
     */
    explicit State(ServerConfig settings)
       : config_{std::move(settings)}
-      , readiness_{pool_, config_.metrics_}
-      , acceptor_{readiness_, SocketPlatform::Listen(config_.port_), config_.policy_} {}
+      , readiness_{BuildPollers(config_)}
+      , acceptor_{*readiness_.front(), SocketPlatform::Listen(config_.port_), config_.policy_} {}
    /** @brief Configuration, kept here so a detached session never reads a dead `Server`. */
    ServerConfig config_;
 
@@ -67,9 +67,56 @@ struct Server::State {
    Server::ExpectHandler  on_expect_{};
 
    /** @brief Run handlers on a bounded pool, so one slow handler cannot starve accepts. */
-   Pool<true, 4>   pool_{"jspronet server"};
-   SocketReadiness readiness_;
-   Acceptor        acceptor_;
+   Pool<true, 4> pool_{"jspronet server"};
+
+   /**
+    * @brief One poller per configured shard, index 0 also driving the listener.
+    *
+    * Every shard shares the server's `Metrics`, whose counters are relaxed atomics, so the numbers
+    * stay global while the readiness work does not.
+    */
+   std::vector<std::shared_ptr<SocketReadiness>> readiness_;
+   Acceptor                                      acceptor_;
+
+   /** @brief Round-robin cursor used to spread accepted connections over the pollers. */
+   std::atomic<std::size_t> next_poller_{0};
+
+   /**
+    * @brief Hand out the next poller to an accepted connection.
+    *
+    * @return The poller that will own the connection's readiness.
+    */
+   SocketReadiness& NextPoller() noexcept {
+      auto const index = next_poller_.fetch_add(1, std::memory_order_relaxed) % readiness_.size();
+      return *readiness_[index];
+   }
+
+   /**
+    * @brief Create as many pollers as the configuration asks for.
+    *
+    * @param settings Configuration supplying the count and the shared metrics.
+    *
+    * @return At least one poller, so `front()` is always valid.
+    */
+   std::vector<std::shared_ptr<SocketReadiness>> BuildPollers(ServerConfig const& settings) {
+      auto const count = std::max<std::size_t>(settings.pollers_, 1);
+      std::vector<std::shared_ptr<SocketReadiness>> pollers{};
+      pollers.reserve(count);
+
+      for (std::size_t i = 0; i < count; ++i) {
+         // Each poller gets its own backend instance: an epoll backend owns its set, and a poll
+         // backend owns the wake pair, so sharing one would make the shards contend by design.
+         pollers.push_back(
+           std::make_shared<SocketReadiness>(
+             [this](std::function<void()> completion) { pool_.Dispatch(std::move(completion)); },
+             settings.metrics_,
+             MakeDefaultIoBackend()
+           )
+         );
+      }
+
+      return pollers;
+   }
 
    /** @brief Live connections, so `Drain()` can close whatever is left. */
    std::mutex                                       connections_mutex_{};
@@ -131,8 +178,10 @@ Server::Create(ServerConfig config) noexcept(false) {
 Server::~Server() {
    Stop();
 
-   // Join the pool before the readiness service dies: handlers may still be running.
-   state_->readiness_.Stop();
+   // Join the pollers before the pool they dispatch into dies: a completion must never outlive it.
+   for (auto const& poller : state_->readiness_) {
+      poller->Stop();
+   }
    state_->pool_.Stop();
 }
 
@@ -169,6 +218,11 @@ Server::Untrack(std::shared_ptr<AsyncSocket> const& socket) {
 std::size_t
 Server::Connections() const noexcept {
    return state_->acceptor_.Connections();
+}
+
+std::size_t
+Server::Pollers() const noexcept {
+   return state_->readiness_.size();
 }
 
 bool
@@ -400,7 +454,10 @@ Server::Run() noexcept(false) {
                // The TLS engine decides what the connection actually is. `NullTlsEngine` hands back
                // a plain transport, so a build with no crypto library behaves exactly as before.
                auto transport = co_await state->config_.tls_->Wrap(
-                 state->readiness_, result.socket_, state->config_.limits_, state->config_.timeouts_
+                 state->NextPoller(),
+                 result.socket_,
+                 state->config_.limits_,
+                 state->config_.timeouts_
                );
                auto socket = AsyncSocket::Wrap(transport, result.socket_);
 

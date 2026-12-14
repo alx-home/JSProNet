@@ -669,7 +669,62 @@ private:
    }
 
    /**
-    * @brief Dispatch a waiter's resolution or rejection.
+    * @brief Complete a whole batch of waiters with one dispatch.
+    *
+    * This is the hot path when several sockets become ready in the same poll cycle. Dispatching
+    * each waiter separately would wake a pool worker per completion; one task per cycle turns N
+    * cross-thread wake-ups into one, which is exactly what the 64-socket benchmark measures.
+    *
+    * @param batch Waiters to complete, each with the error to report (empty for success).
+    *
+    * @throws std::bad_alloc if the completion work cannot be allocated.
+    * @throws std::exception Whatever the dispatcher throws other than `QueueStopped`, which is
+    *         reported through each promise instead.
+    */
+   void CompleteBatch(std::vector<std::pair<Waiter, std::exception_ptr>> batch) noexcept(false) {
+      if (batch.empty()) {
+         return;
+      }
+
+      // Keep the rejects reachable: the batch itself is moved into the dispatched task.
+      std::vector<std::shared_ptr<promise::Reject>> rejects{};
+      rejects.reserve(batch.size());
+      for (auto const& [waiter, error] : batch) {
+         rejects.push_back(waiter.reject_);
+      }
+
+      std::exception_ptr dispatch_error{};
+      {
+         std::scoped_lock lock{dispatch_mutex_};
+         if (!dispatch_error_) {
+            try {
+               dispatcher_([batch = std::move(batch)]() {
+                  for (auto const& [waiter, error] : batch) {
+                     if (error) {
+                        (*waiter.reject_)(error);
+                     } else {
+                        (*waiter.resolve_)();
+                     }
+                  }
+               });
+            } catch (QueueStopped const& exception) {
+               std::cerr << "Socket readiness completion failed: " << exception.what() << std::endl;
+               dispatch_error_ = std::make_exception_ptr(exception);
+            }
+         }
+
+         dispatch_error = dispatch_error_;
+      }
+
+      if (dispatch_error) {
+         for (auto const& reject : rejects) {
+            (*reject)(dispatch_error);
+         }
+      }
+   }
+
+   /**
+    * @brief Dispatch one waiter resolution or rejection.
     *
     * @param waiter Waiter to complete.
     * @param error Error to report, or an empty exception pointer for success.
@@ -740,9 +795,7 @@ private:
          metrics_->Add(Metric::WAITS_EXPIRED, expired.size());
       }
 
-      for (auto& [waiter, error] : expired) {
-         Complete(std::move(waiter), std::move(error));
-      }
+      CompleteBatch(std::move(expired));
    }
 
    /**
@@ -758,9 +811,7 @@ private:
          metrics_->Add(Metric::WAITS_COMPLETED, ready.size());
       }
 
-      for (auto& [waiter, error] : ready) {
-         Complete(std::move(waiter), std::move(error));
-      }
+      CompleteBatch(std::move(ready));
    }
 
    /**
@@ -792,6 +843,13 @@ private:
    }
 
    /**
+    * @brief Poll registered sockets until stopped or a fatal polling error occurs.
+    *
+    * @note Runs on the poller thread. A `noexcept(false)` signature is required because poll
+    *       bookkeeping allocates, but an exception escaping a `std::thread` entry point terminates
+    *       the process, so every failure is funnelled into `Shutdown()` instead.
+    *
+    * @throws std::bad_alloc if poll bookkeeping cannot be allocated.
     * @brief Poll registered sockets until stopped or a fatal polling error occurs.
     *
     * @note Runs on the poller thread. A `noexcept(false)` signature is required because poll

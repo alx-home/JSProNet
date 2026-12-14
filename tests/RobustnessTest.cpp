@@ -48,9 +48,11 @@ SOFTWARE.
 #include <jspronet/Types.h>
 #include <jspronet/WebSocketHandshake.h>
 
+#include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_tostring.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -60,6 +62,7 @@ SOFTWARE.
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #ifdef _WIN32
 #   include <ws2tcpip.h>
@@ -315,6 +318,80 @@ TEST_CASE("A silent peer cannot hold a socket wait open forever", "[robustness]"
 
    readiness.Cancel(pair.server_);
 }
+TEST_CASE(
+  "A poll cycle completes every waiter it found, each with its own result",
+  "[robustness]"
+) {
+   // One poll cycle can satisfy many waiters at once, and they are completed as a batch. The batch
+   // shares one dispatch, so the risk is a result reaching the wrong waiter or an error leaking
+   // into a successful one: every socket therefore sends a distinct byte, and one waiter in the
+   // same batch is given a deadline in the past so a rejection travels alongside successes.
+   constexpr std::size_t COUNT = 8;
+
+   Pool<true, 4>              pool{"batch completion pool"};
+   transport::SocketReadiness readiness{pool};
+
+   std::array<std::unique_ptr<Pair>, COUNT + 1> pairs{};
+   for (auto& pair : pairs) {
+      pair = std::make_unique<Pair>();
+   }
+
+   std::vector<WPromise<void>> waits{};
+   waits.reserve(COUNT + 1);
+   for (std::size_t i = 0; i < COUNT; ++i) {
+      waits.push_back(readiness.Wait(
+        pairs[i]->server_,
+        transport::SocketReadiness::Event::READ,
+        std::chrono::steady_clock::now() + 10s
+      ));
+   }
+   waits.push_back(readiness.Wait(
+     pairs[COUNT]->server_,
+     transport::SocketReadiness::Event::READ,
+     std::chrono::steady_clock::now()
+   ));
+
+   for (std::size_t i = 0; i < COUNT; ++i) {
+      char const byte = static_cast<char>('a' + i);
+      auto const sent =
+        transport::SocketPlatform::Send(pairs[i]->client_, std::span<char const>{&byte, 1});
+      REQUIRE(sent == 1);
+   }
+
+   auto const started = std::chrono::steady_clock::now();
+   auto const allDone = [&] {
+      return std::ranges::all_of(waits, [](WPromise<void> const& wait) { return wait.Done(); });
+   };
+   while (!allDone() && (std::chrono::steady_clock::now() - started) < 10s) {
+      std::this_thread::sleep_for(1ms);
+   }
+
+   REQUIRE(allDone());
+   for (std::size_t i = 0; i < COUNT; ++i) {
+      REQUIRE(waits[i].Resolved());
+   }
+   REQUIRE(waits[COUNT].Rejected());
+
+   auto const error = waits[COUNT].Exception();
+   REQUIRE(error);
+   try {
+      std::rethrow_exception(error);
+   } catch (transport::TransportError const& failure) {
+      REQUIRE(failure.Code() == transport::ErrorCode::TIMEOUT);
+   }
+
+   // Each completion must belong to its own socket: a batch that resolved the right promises but
+   // swizzled which socket was reported ready would show up as a byte from the wrong peer.
+   for (std::size_t i = 0; i < COUNT; ++i) {
+      char       buffer{};
+      auto const received =
+        transport::SocketPlatform::Receive(pairs[i]->server_, std::span<char>{&buffer, 1});
+      REQUIRE(received == 1);
+      REQUIRE(buffer == static_cast<char>('a' + i));
+      readiness.Cancel(pairs[i]->server_);
+   }
+   readiness.Cancel(pairs[COUNT]->server_);
+}
 TEST_CASE("Acceptor drains its backlog and refuses past the ceiling", "[robustness]") {
    Pool<true, 1>              pool{"acceptor pool"};
    transport::SocketReadiness readiness{pool};
@@ -508,6 +585,70 @@ TEST_CASE("Server answers a request, honours Connection: close and drains", "[se
 
    transport::SocketPlatform::Close(client);
    REQUIRE(server->Drain(2s) <= 1);
+   REQUIRE(server->Stopped());
+
+   running.WaitDone();
+}
+TEST_CASE("Several pollers share the listener and each serves its own connections", "[server]") {
+   // Round-robin sharding means consecutive connections land on different pollers, so serving a
+   // run of separate connections is what proves that a connection handed to shard N can actually
+   // read, answer and close there.
+   transport::ServerConfig config{};
+   config.port_    = 0;
+   config.pollers_ = 4;
+
+   auto server = transport::Server::Create(config);
+   REQUIRE(server->Port() != 0);
+   REQUIRE(server->Pollers() == 4);
+
+   server->OnRequest([](transport::Server::Request const& request) {
+      return transport::HttpResponse::Text(transport::Status::OK, std::string{request.Target()});
+   });
+
+   auto const running = server->Run();
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = htons(server->Port());
+
+   constexpr std::size_t CONNECTIONS = 8;
+   for (std::size_t i = 0; i < CONNECTIONS; ++i) {
+      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      REQUIRE(transport::SocketPlatform::Valid(client));
+      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+
+      auto const target  = "/shard-" + std::to_string(i);
+      auto const request = "GET " + target + " HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
+
+      std::size_t sent = 0;
+      while (sent < request.size()) {
+         auto const count =
+           send(client, request.data() + sent, static_cast<int>(request.size() - sent), 0);
+         REQUIRE(count > 0);
+         sent += static_cast<std::size_t>(count);
+      }
+
+      std::string response{};
+      auto const  deadline = std::chrono::steady_clock::now() + 10s;
+      while (response.find(target) == std::string::npos
+             && std::chrono::steady_clock::now() < deadline) {
+         std::array<char, 4096> buffer;
+         auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
+         if (count > 0) {
+            response.append(buffer.data(), static_cast<std::size_t>(count));
+         } else {
+            std::this_thread::sleep_for(1ms);
+         }
+      }
+
+      REQUIRE(response.starts_with("HTTP/1.1 200 OK\r\n"));
+      REQUIRE(response.find(target) != std::string::npos);
+
+      transport::SocketPlatform::Close(client);
+   }
+
+   REQUIRE(server->Drain(2s) == 0);
    REQUIRE(server->Stopped());
 
    running.WaitDone();

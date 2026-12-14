@@ -39,7 +39,9 @@ SOFTWARE.
 #include <chrono>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -153,9 +155,9 @@ class QueueLimitFlow {
 public:
    static Promise<void> Server(std::shared_ptr<transport::AsyncSocket> socket) {
       transport::HttpRequest request;
-      request.method_ = transport::Method::GET;
-      request.major_  = 1;
-      request.minor_  = 1;
+      request.method_  = transport::Method::GET;
+      request.major_   = 1;
+      request.minor_   = 1;
       request.headers_ = {
         {"Host", "localhost"},
         {"Upgrade", "websocket"},
@@ -164,7 +166,7 @@ public:
         {"Sec-WebSocket-Version", "13"}
       };
 
-      auto stream = co_await transport::WebSocketStream::Accept(socket, std::move(request));
+      auto stream         = co_await transport::WebSocketStream::Accept(socket, std::move(request));
       bool rejected_limit = false;
       try {
          co_await stream->WriteText(std::string(2 * 1024 * 1024, 'x'));
@@ -198,7 +200,8 @@ public:
 };
 
 template <typename T>
-bool DoneWithin(WPromise<T> const& promise) {
+bool
+DoneWithin(WPromise<T> const& promise) {
    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
    while (!promise.Done() && std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -265,12 +268,15 @@ TEST_CASE("A restarted listener can bind while its old connections linger", "[tr
    REQUIRE(transport::SocketPlatform::Valid(listener.value_));
 }
 
-TEST_CASE("WebSocket output limit rejects large messages without closing the stream", "[transport]") {
+TEST_CASE(
+  "WebSocket output limit rejects large messages without closing the stream",
+  "[transport]"
+) {
    Pool<true, 2>              pool{"WebSocket output limit"};
    transport::SocketReadiness readiness{pool};
    StreamPair                 pair;
    auto socket = transport::AsyncSocket::Adopt(readiness, pair.server_.Release());
-   auto job = WPromise<void>{[socket] { return QueueLimitFlow::Server(socket); }};
+   auto job    = WPromise<void>{[socket] { return QueueLimitFlow::Server(socket); }};
 
    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
    while (!job.Done() && std::chrono::steady_clock::now() < deadline) {
@@ -284,15 +290,17 @@ TEST_CASE("WebSocket output limit rejects large messages without closing the str
 
 TEST_CASE("TCP listeners reject duplicate binds and report empty accepts", "[transport]") {
    transport::SocketPlatform platform;
-   SocketHandle listener{.value_ = transport::SocketPlatform::Listen(0)};
-   sockaddr_in address{};
+   SocketHandle              listener{.value_ = transport::SocketPlatform::Listen(0)};
+   sockaddr_in               address{};
 #ifdef _WIN32
    int length = sizeof(address);
 #else
    socklen_t length = sizeof(address);
 #endif
    REQUIRE(getsockname(listener.value_, reinterpret_cast<sockaddr*>(&address), &length) == 0);
-   REQUIRE(transport::SocketPlatform::Accept(listener.value_) == transport::SocketPlatform::INVALID);
+   REQUIRE(
+     transport::SocketPlatform::Accept(listener.value_) == transport::SocketPlatform::INVALID
+   );
    REQUIRE_THROWS_AS(
      transport::SocketPlatform::Socket{transport::SocketPlatform::Listen(ntohs(address.sin_port))},
      std::system_error
@@ -305,15 +313,15 @@ TEST_CASE("TCP listeners reject duplicate binds and report empty accepts", "[tra
 TEST_CASE("Native socket owners transfer ownership and close on scope exit", "[transport]") {
    using Socket = transport::SocketPlatform::Socket;
    transport::SocketPlatform platform;
-   Socket original{transport::SocketPlatform::Listen(0)};
-   auto const original_native = original.Get();
-   Socket moved{std::move(original)};
+   Socket                    original{transport::SocketPlatform::Listen(0)};
+   auto const                original_native = original.Get();
+   Socket                    moved{std::move(original)};
    REQUIRE_FALSE(transport::SocketPlatform::Valid(original.Get()));
    REQUIRE(moved.Get() == original_native);
 
-   Socket replacement{transport::SocketPlatform::Listen(0)};
+   Socket     replacement{transport::SocketPlatform::Listen(0)};
    auto const replaced_native = replacement.Get();
-   replacement = std::move(moved);
+   replacement                = std::move(moved);
    REQUIRE_FALSE(transport::SocketPlatform::Valid(moved.Get()));
    REQUIRE(replacement.Get() == original_native);
 
@@ -338,11 +346,11 @@ TEST_CASE("WebSocket streams handle EOF and stopped socket operations", "[transp
    Pool<true, 2>              pool{"WebSocket shutdown"};
    transport::SocketReadiness readiness{pool};
    StreamPair                 pair;
-   auto socket = transport::AsyncSocket::Adopt(readiness, pair.server_.Release());
+   auto                   socket = transport::AsyncSocket::Adopt(readiness, pair.server_.Release());
    transport::HttpRequest request;
-   request.method_ = transport::Method::GET;
-   request.major_ = 1;
-   request.minor_ = 1;
+   request.method_  = transport::Method::GET;
+   request.major_   = 1;
+   request.minor_   = 1;
    request.headers_ = {
      {"Host", "localhost"},
      {"Upgrade", "websocket"},
@@ -360,7 +368,7 @@ TEST_CASE("WebSocket streams handle EOF and stopped socket operations", "[transp
 
    SECTION("EOF ends a read") {
       std::array<char, 256> response{};
-      std::string received;
+      std::string           received;
       while (received.find("\r\n\r\n") == std::string::npos) {
          auto const count = transport::SocketPlatform::Receive(pair.client_.value_, response);
          REQUIRE(count > 0);
@@ -397,10 +405,13 @@ TEST_CASE("HTTP reader rejects incomplete requests at EOF", "[transport]") {
    Pool<true, 2>              pool{"HTTP EOF"};
    transport::SocketReadiness readiness{pool};
    StreamPair                 pair;
-   auto socket = transport::AsyncSocket::Adopt(readiness, pair.server_.Release());
-   auto read = transport::HttpRequestReader::Read(socket);
+   auto              socket  = transport::AsyncSocket::Adopt(readiness, pair.server_.Release());
+   auto              read    = transport::HttpRequestReader::Read(socket);
    std::string const partial = "GET / HTTP/1.1\r\nHost:";
-   REQUIRE(transport::SocketPlatform::Send(pair.client_.value_, partial) == static_cast<int>(partial.size()));
+   REQUIRE(
+     transport::SocketPlatform::Send(pair.client_.value_, partial)
+     == static_cast<int>(partial.size())
+   );
    {
       SocketHandle client{.value_ = pair.client_.Release()};
    }
@@ -409,4 +420,45 @@ TEST_CASE("HTTP reader rejects incomplete requests at EOF", "[transport]") {
       FAIL("HTTP reader did not finish after EOF");
    }
    REQUIRE(read.Rejected());
+}
+
+TEST_CASE("A gathered write keeps part order and resumes mid-part after a stall", "[transport]") {
+   Pool<true, 2>              pool{"gathered write"};
+   transport::SocketReadiness readiness{pool};
+   StreamPair                 pair;
+   auto socket = transport::AsyncSocket::Adopt(readiness, pair.server_.Release());
+
+   // Four 128 KiB parts with an empty one in the middle. The total is far past any socket buffer,
+   // so the send stalls and the resume has to continue in the middle of a part rather than at a
+   // part boundary - which is the whole difficulty of a gathered write.
+   std::vector<std::string> parts{};
+   std::string              expected{};
+   for (std::size_t i = 0; i < 4; ++i) {
+      parts.emplace_back(128 * 1024, static_cast<char>('a' + i));
+      expected += parts.back();
+      if (i == 1) {
+         parts.emplace_back();
+      }
+   }
+
+   std::string received{};
+   auto        reader = std::thread([&] {
+      std::array<char, 16 * 1024> buffer{};
+      while (received.size() < expected.size()) {
+         auto const count = transport::SocketPlatform::Receive(pair.client_.value_, buffer);
+         if (count <= 0) {
+            return;
+         }
+         received.append(buffer.data(), static_cast<std::size_t>(count));
+      }
+   });
+
+   auto write = socket->WriteMany(std::move(parts));
+   auto done  = DoneWithin(write);
+   reader.join();
+
+   REQUIRE(done);
+   REQUIRE(write.Resolved());
+   REQUIRE(received.size() == expected.size());
+   REQUIRE(received == expected);
 }

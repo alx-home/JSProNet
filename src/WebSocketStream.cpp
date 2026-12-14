@@ -165,7 +165,7 @@ WebSocketStream::FinishFrame(std::size_t size) {
 
 void
 WebSocketStream::SendNext() {
-   OutputFrame frame{};
+   auto pending = std::make_shared<std::vector<OutputFrame>>();
    {
       std::scoped_lock lock{output_mutex_};
       if (stopped_ || output_.empty()) {
@@ -173,36 +173,57 @@ WebSocketStream::SendNext() {
          return;
       }
 
-      frame = std::move(output_.front());
-      output_.pop_front();
+      // Coalesce a run of queued frames into one gathered send. A producer that fans out to many
+      // peers queues faster than one write retires, so this is the common case, and it turns N
+      // syscalls into ceil(N / MAX_COALESCED_FRAMES) while keeping per-frame ordering.
+      while (!output_.empty() && (pending->size() < MAX_COALESCED_FRAMES)) {
+         pending->push_back(std::move(output_.front()));
+         output_.pop_front();
+      }
    }
 
-   auto const size = frame.data_.size();
+   std::vector<std::string> parts{};
+   parts.reserve(pending->size());
+   std::size_t size = 0;
+   for (auto& frame : *pending) {
+      size += frame.data_.size();
+      parts.push_back(std::move(frame.data_));
+   }
+
    try {
-      auto write = socket_->Write(std::move(frame.data_));
-      auto completion{std::move(write)
-                        .Then([self = shared_from_this(), size, resolve = frame.resolve_] {
-                           self->FinishFrame(size);
-                           (*resolve)();
-                           self->SendNext();
-                        })
-                        .Catch([self = shared_from_this(),
-                                size,
-                                reject = frame.reject_](std::exception_ptr const& error) {
-                           self->FinishFrame(size);
-                           self->Stop();
-                           (*reject)(error);
-                        })};
+      auto write = socket_->WriteMany(std::move(parts));
+      auto completion{
+        std::move(write)
+          .Then([self = shared_from_this(), pending, size] {
+             self->FinishFrame(size);
+
+             for (auto& frame : *pending) {
+                (*frame.resolve_)();
+             }
+
+             self->SendNext();
+          })
+          .Catch([self = shared_from_this(), pending, size](std::exception_ptr const& error) {
+             self->FinishFrame(size);
+             self->Stop();
+
+             for (auto& frame : *pending) {
+                (*frame.reject_)(error);
+             }
+          })
+      };
 
       std::move(completion).Detach();
    } catch (...) {
       auto const error = std::current_exception();
       FinishFrame(size);
       Stop();
-      (*frame.reject_)(error);
+
+      for (auto& frame : *pending) {
+         (*frame.reject_)(error);
+      }
    }
 }
-
 void
 WebSocketStream::Stop() {
    std::deque<OutputFrame> pending;

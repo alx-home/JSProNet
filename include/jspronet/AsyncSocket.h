@@ -30,6 +30,7 @@ SOFTWARE.
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace transport {
 
@@ -100,6 +101,19 @@ public:
     */
    [[nodiscard]] WPromise<void> Write(std::string data);
    /**
+    * @brief Write several buffers as one stream, coalescing them into one send where possible.
+    *
+    * This is the write path for a caller that already has its output split into pieces - HTTP
+    * headers plus body, or a run of queued WebSocket frames - and would otherwise concatenate them.
+    *
+    * @param parts Buffers to send, moved in and retained until the operation completes.
+    *
+    * @return A promise resolved when every byte is written or rejected on failure.
+    *
+    * @note Only one write may be outstanding at a time, and only one of `Write`/`WriteMany`.
+    */
+   [[nodiscard]] WPromise<void> WriteMany(std::vector<std::string> parts);
+   /**
     * @brief Prevent further I/O and cancel pending readiness waits.
     *
     * @note Await outstanding operations before destroying the readiness service.
@@ -133,6 +147,17 @@ private:
     * @return A promise resolved after the bytes are sent.
     */
    static Promise<void> WriteImpl(std::shared_ptr<AsyncSocket> self, std::string data);
+
+   /**
+    * @brief Execute a complete gathered write while retaining socket ownership across suspension.
+    *
+    * @param self Socket owner.
+    * @param parts Buffers to send, moved in and retained until written.
+    *
+    * @return A promise resolved after every byte is sent.
+    */
+   static Promise<void>
+   WriteManyImpl(std::shared_ptr<AsyncSocket> self, std::vector<std::string> parts);
 
    std::shared_ptr<ITransport> transport_;
    std::mutex                  mutex_;

@@ -65,8 +65,11 @@ private:
    WPromise<void> QueueFrame(std::string frame);
    /** @brief Release the capacity reserved by the active write. */
    void FinishFrame(std::size_t size);
-   /** @brief Write the next queued frame and settle its producer's promise. */
+   /** @brief Write the next queued frames and settle their producers' promises. */
    void SendNext();
+
+   /** @brief Frames one gathered write may retire, bounded so a stalled peer cannot pin a batch. */
+   static constexpr std::size_t MAX_COALESCED_FRAMES = 16;
 
    struct OutputFrame {
       std::string                             data_{};

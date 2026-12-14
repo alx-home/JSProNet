@@ -26,6 +26,7 @@ SOFTWARE.
 #include <jspronet/SocketPlatform.h>
 #include <jspronet/Transport.h>
 
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -144,10 +145,109 @@ PlainTransport::ReadImpl(std::shared_ptr<PlainTransport> self, std::span<char> b
 }
 
 WPromise<void>
+ITransport::WriteMany(std::span<std::span<char const> const> parts) noexcept(false) {
+   return WPromise<void>{[this, parts]() -> Promise<void> {
+      for (auto const& part : parts) {
+         co_await Write(part);
+      }
+   }};
+}
+
+WPromise<void>
 PlainTransport::Write(std::span<char const> data) noexcept(false) {
    return WPromise<void>{[self = shared_from_this(), data]() {
       return WriteImpl(std::move(self), data);
    }};
+}
+
+WPromise<void>
+PlainTransport::WriteMany(std::span<std::span<char const> const> parts) noexcept(false) {
+   return WPromise<void>{[self = shared_from_this(), parts]() {
+      return WriteManyImpl(std::move(self), parts);
+   }};
+}
+
+Promise<void>
+PlainTransport::WriteManyImpl(
+  std::shared_ptr<PlainTransport>        self,
+  std::span<std::span<char const> const> parts
+) {
+   // Track progress as (part index, offset into that part) rather than as a byte total: a gathered
+   // send may stop anywhere, and the next call has to resume exactly there.
+   std::size_t index  = 0;
+   std::size_t offset = 0;
+   while (index < parts.size()) {
+      std::optional<WPromise<void>> ready;
+      {
+         std::scoped_lock lock{self->mutex_};
+         if (self->stopped_.load()) {
+            throw TransportError{ErrorCode::STOPPED, "Socket is stopped"};
+         }
+
+         // Re-derive the pending span every attempt: `offset` moves as bytes go out.
+         using PendingSpan = std::array<std::span<char const>, SocketPlatform::MAX_VECTORED_PARTS>;
+         PendingSpan pending{};
+         std::size_t count  = 0;
+         std::size_t cursor = index;
+         std::size_t skip   = offset;
+         while (cursor < parts.size() && count < pending.size()) {
+            auto const part = parts[cursor].subspan(std::min(skip, parts[cursor].size()));
+            skip            = 0;
+
+            if (!part.empty()) {
+               pending[count++] = part;
+            }
+
+            ++cursor;
+         }
+
+         if (count == 0) {
+            break;
+         }
+
+         auto const sent = SocketPlatform::SendVectored(
+           self->socket_, std::span<std::span<char const> const>{pending.data(), count}
+         );
+
+         if (sent > 0) {
+            auto remaining = static_cast<std::size_t>(sent);
+            while (remaining > 0 && index < parts.size()) {
+               auto const left = parts[index].size() - offset;
+
+               if (remaining < left) {
+                  offset += remaining;
+                  remaining = 0;
+               } else {
+                  remaining -= left;
+                  offset = 0;
+                  ++index;
+               }
+            }
+
+            continue;
+         }
+
+         if (sent == 0) {
+            throw TransportError{ErrorCode::WRITE_STALLED, "Socket send made no progress"};
+         }
+
+         int const error = SocketPlatform::LastError();
+         if (SocketPlatform::Interrupted(error)) {
+            continue;
+         }
+
+         if (!SocketPlatform::WouldBlock(error)) {
+            throw std::system_error(error, std::system_category(), "socket send");
+         }
+
+         ready.emplace(self->readiness_.Wait(
+           self->socket_,
+           SocketReadiness::Event::WRITE,
+           self->Deadline(self->timeouts_.write_stall_)
+         ));
+      }
+      co_await *ready;
+   }
 }
 
 Promise<void>

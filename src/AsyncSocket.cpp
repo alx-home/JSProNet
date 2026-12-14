@@ -100,6 +100,13 @@ AsyncSocket::Write(std::string data) {
    }};
 }
 
+WPromise<void>
+AsyncSocket::WriteMany(std::vector<std::string> parts) {
+   return WPromise<void>{[self = shared_from_this(), parts = std::move(parts)]() mutable {
+      return WriteManyImpl(self, std::move(parts));
+   }};
+}
+
 void
 AsyncSocket::Stop() {
    {
@@ -141,6 +148,23 @@ AsyncSocket::WriteImpl(std::shared_ptr<AsyncSocket> self, std::string data) {
    }
 
    co_await transport->Write(std::span<char const>{data});
+}
+
+Promise<void>
+AsyncSocket::WriteManyImpl(std::shared_ptr<AsyncSocket> self, std::vector<std::string> parts) {
+   Operation operation{*self, self->writing_};
+   auto      transport = self->transport_;
+   if (!transport) {
+      throw TransportError{ErrorCode::STOPPED, "Socket is stopped"};
+   }
+
+   std::vector<std::span<char const>> views{};
+   views.reserve(parts.size());
+   for (auto const& part : parts) {
+      views.emplace_back(part);
+   }
+
+   co_await transport->WriteMany(views);
 }
 
 }  // namespace transport

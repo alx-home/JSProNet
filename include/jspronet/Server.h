@@ -86,6 +86,18 @@ struct ServerConfig {
    ConnectionPolicy policy_{ConnectionPolicy::Default()};
    /** @brief Number of threads used to run handlers. */
    std::size_t threads_{4};
+
+   /**
+    * @brief Number of poller threads, each owning its own `SocketReadiness`.
+    *
+    * Connections are handed to the pollers round-robin at accept, so readiness work and the
+    * dispatch it causes spread over cores instead of queueing behind one thread. `1` keeps the
+    * single-poller behaviour; values above the machine's core count gain nothing. The listener
+    * itself stays on the first poller: accepting is one syscall per connection, and spreading it
+    * would need `SO_REUSEPORT` and one listener per poller for no measured benefit.
+    */
+   std::size_t pollers_{1};
+
    /** @brief Whether to reuse connections for further requests when the peer allows it. */
    bool keep_alive_{true};
 
@@ -265,6 +277,13 @@ public:
     * @return The live count.
     */
    [[nodiscard]] std::size_t Connections() const noexcept;
+
+   /**
+    * @brief Number of poller threads actually running.
+    *
+    * @return The poller count, clamped to at least one.
+    */
+   [[nodiscard]] std::size_t Pollers() const noexcept;
 
    /**
     * @brief Whether the server has stopped accepting.

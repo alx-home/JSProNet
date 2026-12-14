@@ -29,11 +29,16 @@ SOFTWARE.
 
 #ifdef _WIN32
 #   include <ws2tcpip.h>
+/** @brief Buffer descriptor for a gathered send and a scatter receive. */
+using socket_iovec = WSABUF;
 #else
 #   include <arpa/inet.h>
 #   include <fcntl.h>
 #   include <sys/socket.h>
+#   include <sys/uio.h>
 #   include <unistd.h>
+/** @brief Buffer descriptor for a gathered send and a scatter receive. */
+using socket_iovec = iovec;
 #endif
 
 #include <iostream>
@@ -100,6 +105,51 @@ SocketPlatform::Send(NativeSocket socket, std::span<char const> data) {
    return send(socket, data.data(), length, 0);
 #else
    return static_cast<int>(send(socket, data.data(), length, MSG_NOSIGNAL));
+#endif
+}
+
+int
+SocketPlatform::SendVectored(NativeSocket socket, std::span<std::span<char const> const> parts) {
+   std::array<socket_iovec, MAX_VECTORED_PARTS> vectors{};
+   int                                          count = 0;
+   std::size_t                                  total = 0;
+   for (auto const& part : parts) {
+      if (part.empty()) {
+         continue;
+      }
+
+      auto const length = static_cast<int>(std::min(part.size(), std::size_t{INT_MAX}));
+#ifdef _WIN32
+      // `WSABUF::len` is unsigned, and the send below takes an int count of buffers.
+      vectors[static_cast<std::size_t>(count)].buf = const_cast<char*>(part.data());
+      vectors[static_cast<std::size_t>(count)].len = static_cast<unsigned long>(length);
+#else
+      vectors[static_cast<std::size_t>(count)].iov_base = const_cast<char*>(part.data());
+      vectors[static_cast<std::size_t>(count)].iov_len  = static_cast<std::size_t>(length);
+#endif
+
+      total += static_cast<std::size_t>(length);
+      if (++count == static_cast<int>(MAX_VECTORED_PARTS)) {
+         break;
+      }
+   }
+
+   if (count == 0 || total == 0) {
+      return 0;
+   }
+
+#ifdef _WIN32
+   DWORD sent{};
+   if (
+     WSASend(socket, vectors.data(), static_cast<DWORD>(count), &sent, 0, nullptr, nullptr)
+     == SOCKET_ERROR
+   ) {
+      return -1;
+   }
+   return static_cast<int>(sent);
+#else
+   auto const sent = writev(socket, vectors.data(), count);
+   return static_cast<int>(sent);
 #endif
 }
 

@@ -220,6 +220,26 @@ public:
     */
    [[nodiscard]] static int Send(NativeSocket socket, std::span<char const> data);
 
+   /**
+    * @brief Send from several buffers with one syscall, without raising SIGPIPE.
+    *
+    * This is what makes coalescing a win rather than a copy: the kernel gathers the parts itself,
+    * so a log record built from a header and a body costs one send instead of two plus the copy
+    * that concatenating them would need.
+    *
+    * @param socket Native socket.
+    * @param parts Buffers to send, in order. Empty parts are skipped.
+    *
+    * @return Number of bytes sent - possibly fewer than requested - or a negative value on error.
+    * @note At most `MAX_VECTORED_PARTS` parts are sent per call; larger spans are truncated by the
+    *       caller's own bookkeeping, which tracks how much of each part has already gone out.
+    */
+   [[nodiscard]] static int
+   SendVectored(NativeSocket socket, std::span<std::span<char const> const> parts);
+
+   /** @brief Maximum number of buffers one `SendVectored` call can carry. */
+   static constexpr std::size_t MAX_VECTORED_PARTS = 64;
+
 private:
    class Runtime {
    public:

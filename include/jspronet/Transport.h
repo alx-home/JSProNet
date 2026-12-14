@@ -85,6 +85,22 @@ public:
     */
    virtual WPromise<void> Write(std::span<char const> data) noexcept(false) = 0;
 
+   /**
+    * @brief Write several buffers as one stream, coalescing them into one send where possible.
+    *
+    * The default implementation writes the parts in order and is always correct; `PlainTransport`
+    * overrides it with a gathered send so a header and a body cost one syscall instead of two and
+    * no concatenation.
+    *
+    * @param parts Buffers to send, retained by the caller until the promise settles.
+    *
+    * @return A promise resolved once every byte of every part is written, or rejected.
+    *
+    * @note The transport must outlive the write, exactly as for `Write()`: the default fallback
+    *       awaits the parts in order from the calling transport, so it holds a reference to it.
+    */
+   virtual WPromise<void> WriteMany(std::span<std::span<char const> const> parts) noexcept(false);
+
    /** @brief Reject outstanding and future operations. Safe to call repeatedly. */
    virtual void Stop() noexcept = 0;
 
@@ -196,6 +212,18 @@ public:
     */
    WPromise<void> Write(std::span<char const> data) noexcept(false) override;
 
+   /**
+    * @brief Write every part with gathered sends.
+    *
+    * @param parts Bytes to send, retained until the promise settles.
+    *
+    * @return A promise resolved when the last byte of the last part is written.
+    *
+    * @throws TransportError with `ErrorCode::STOPPED` when the transport is stopped.
+    * @throws std::system_error when the socket reports an error.
+    */
+   WPromise<void> WriteMany(std::span<std::span<char const> const> parts) noexcept(false) override;
+
    /** @brief Cancel pending waits and refuse further I/O. */
    void Stop() noexcept override;
 
@@ -257,6 +285,19 @@ private:
     * @return Resolved when the last byte is written.
     */
    static Promise<void> WriteImpl(std::shared_ptr<PlainTransport> self, std::span<char const> data);
+
+   /**
+    * @brief Write body: sends every part, gathering them into as few syscalls as possible.
+    *
+    * @param self Owner, kept alive across suspension.
+    * @param parts Bytes to send, retained until the promise settles.
+    *
+    * @return Resolved when the last byte of the last part is written.
+    */
+   static Promise<void> WriteManyImpl(
+     std::shared_ptr<PlainTransport>        self,
+     std::span<std::span<char const> const> parts
+   );
 
    /**
     * @brief Read body used by `ReadString`, returning owned text.
