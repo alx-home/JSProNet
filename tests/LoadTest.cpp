@@ -391,6 +391,19 @@ main(int argc, char** argv) {
    config.limits_.body_bytes_   = 64 * 1024;
    config.policy_.max_connections_ =
      static_cast<std::size_t>(options.connections_) + 64;  // headroom for keep-alive churn
+   // Every client in the fleet shares one address - loopback - so the per-peer share has to cover
+   // the whole fleet. With the default of 100 the acceptor would shed all but the first hundred
+   // connections (as designed), and a fleet that is answered 503 and closed can never be
+   // established or soaked.
+   config.policy_.max_per_peer_ =
+     static_cast<std::size_t>(options.connections_) + 64;  // headroom for reconnect churn
+   if (options.websocket_) {
+      // The harness is a non-browser client and sends no `Origin`. The same-origin gate exists to
+      // stop a web page from driving a local control socket and rightly answers an origin-less
+      // upgrade with 403, which would fail every connection of the soak before a frame is sent.
+      config.require_same_origin_ = false;
+   }
+
 #if JSPRONET_HAS_IOCP
    if (options.proactor_) {
       config.proactor_threads_ = options.proactor_threads_;
@@ -720,6 +733,12 @@ main(int argc, char** argv) {
    //    warm sample waits for the fleet to be complete.
    if (warm_mem == 0) {
       std::cerr << "FAIL: the fleet never reached steady state; nothing was measured\n";
+      if (shed != 0) {
+         std::cerr
+           << "      " << shed
+           << " connections were shed (answered 503 and closed), so the fleet never reached "
+           << opened << " live: raise policy_.max_per_peer_ or max_connections_\n";
+      }
       ok = false;
    } else if (during > warm_mem + (16u << 20)) {
       std::cerr << "FAIL: resident memory grew " << mib(during - warm_mem)

@@ -3050,3 +3050,110 @@ TEST_CASE(
    pipe->Stop();
    REQUIRE(pipe->Stopped());
 }
+
+TEST_CASE("A shed connection does not release the slot it never held", "[server]") {
+   // The acceptor gives an over-limit connection's slot back before handing it to the server to
+   // answer 503. If the session also released it at cleanup, every shed connection would decrement
+   // the live counters twice: `Connections()` would collapse below the truth (to zero under any
+   // real shedding) and the peer would be credited with a slot it does not hold, letting the next
+   // connection in past `max_per_peer_`. Found by the nightly soak harness, which reported
+   // `live=0` with hundreds of connections still open.
+   transport::ServerConfig config{};
+   config.port_                    = 0;
+   config.policy_.max_connections_ = 10;
+   config.policy_.max_per_peer_    = 1;
+   config.policy_.shed_with_503_   = true;
+
+   auto server = transport::Server::Create(config);
+   server->OnRequest([](transport::Server::Request const&) {
+      return transport::HttpResponse::Text(transport::Status::OK, "ok");
+   });
+   auto const running = server->Run();
+
+   // If an assertion below fails, Catch2 unwinds the test case while the server still runs and the
+   // run handle's destructor would wait for a loop that never ends. Stop it on scope exit instead.
+   struct Shutdown {
+      transport::Server&    server_;
+      WPromise<void> const& running_;
+      ~Shutdown() {
+         server_.Stop();
+         running_.WaitDone();
+      }
+   };
+
+   Shutdown const shutdown{*server, running};
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = htons(server->Port());
+
+   auto const connect_one = [&] {
+      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      REQUIRE(transport::SocketPlatform::Valid(client));
+      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      transport::SocketPlatform::Nonblocking(client);
+      return client;
+   };
+
+   auto const read_until_eof = [](transport::NativeSocket client) {
+      std::string response{};
+      bool        closed   = false;
+      auto const  started  = std::chrono::steady_clock::now();
+      auto const  deadline = started + 5s;
+      while (!closed && std::chrono::steady_clock::now() < deadline) {
+         std::array<char, 1024> buffer{};
+         auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
+         if (count > 0) {
+            response.append(buffer.data(), static_cast<std::size_t>(count));
+         } else if (count == 0) {
+            closed = true;
+         } else if (!transport::SocketPlatform::WouldBlock(
+                      transport::SocketPlatform::LastError()
+                    )) {
+            closed = true;
+         } else {
+            std::this_thread::sleep_for(1ms);
+         }
+      }
+      return response;
+   };
+
+   std::string const keep_alive = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+   std::string const closing    = "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
+
+   // First connection: admitted and kept open, so the peer's only slot is held.
+   auto const first = connect_one();
+   REQUIRE(send(first, keep_alive.data(), static_cast<int>(keep_alive.size()), 0) > 0);
+   auto const first_deadline = std::chrono::steady_clock::now() + 5s;
+   while (server->Connections() != 1 && std::chrono::steady_clock::now() < first_deadline) {
+      std::this_thread::sleep_for(1ms);
+   }
+   REQUIRE(server->Connections() == 1);
+
+   // Second connection from the same peer: over its share, answered 503 and closed.
+   auto const second = connect_one();
+   REQUIRE(send(second, closing.data(), static_cast<int>(closing.size()), 0) > 0);
+   auto const shed_response = read_until_eof(second);
+   REQUIRE(shed_response.starts_with("HTTP/1.1 503"));
+   transport::SocketPlatform::Close(second);
+
+   // Let the shed session finish its cleanup before looking at the counters.
+   auto const closed_deadline = std::chrono::steady_clock::now() + 5s;
+   while (config.metrics_->Get(transport::Metric::CONNECTIONS_CLOSED) < 1
+          && std::chrono::steady_clock::now() < closed_deadline) {
+      std::this_thread::sleep_for(1ms);
+   }
+   REQUIRE(config.metrics_->Get(transport::Metric::CONNECTIONS_CLOSED) == 1);
+   // The shed connection never held a slot, so the admitted one must still be counted.
+   REQUIRE(server->Connections() == 1);
+
+   // And the peer's slot is still taken: a third connection must be shed too.
+   auto const third = connect_one();
+   REQUIRE(send(third, closing.data(), static_cast<int>(closing.size()), 0) > 0);
+   REQUIRE(read_until_eof(third).starts_with("HTTP/1.1 503"));
+   transport::SocketPlatform::Close(third);
+
+   transport::SocketPlatform::Close(first);
+   REQUIRE(server->Drain(2s) == 0);
+}

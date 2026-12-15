@@ -665,6 +665,14 @@ Server::ServeImpl(
   bool                         over_limit,
   std::uint32_t                peer
 ) noexcept(false) {
+   // A connection the acceptor shed never held a slot: `Acceptor::Next()` gave it back before
+   // handing the socket over to be answered with 503. Releasing it again when this session ends
+   // would decrement the live counts twice per shed connection, driving `Connections()` below the
+   // truth (to zero under any real shedding) and crediting the peer for a slot it does not hold -
+   // so `max_per_peer_` would let in connections it is supposed to refuse. `over_limit` is cleared
+   // after the first exchange below, so it cannot be used for this decision at cleanup time.
+   bool const holds_slot = !over_limit;
+
    {
       // Tracked before anything can block. This is what makes forced shutdown possible:
       // `StopAllConnections()` iterates this set, so a connection that is not in it cannot be
@@ -776,7 +784,9 @@ Server::ServeImpl(
       state->connections_.erase(socket);
    }
 
-   state->acceptor_.Released(peer);
+   if (holds_slot) {
+      state->acceptor_.Released(peer);
+   }
 
    state->config_.metrics_->Add(Metric::CONNECTIONS_CLOSED);
    state->config_.metrics_->Set(Metric::CONNECTIONS_OPEN, state->acceptor_.Connections());
