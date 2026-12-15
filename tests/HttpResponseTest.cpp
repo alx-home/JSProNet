@@ -178,3 +178,29 @@ TEST_CASE("HTTP responses reject status and header injection", "[transport]") {
       REQUIRE_THROWS_WITH(response.Serialize(), "Invalid HTTP response header");
    }
 }
+
+TEST_CASE("The named builders fill in only what they were given", "[transport]") {
+   SECTION("With without a content type omits the header") {
+      auto const response = transport::HttpResponse::With(transport::Status::OK, "body", "");
+
+      REQUIRE(response.body_ == "body");
+      for (auto const& [name, value] : response.headers_) {
+         REQUIRE_FALSE(transport::EqualsAsciiNoCase(name, "Content-Type"));
+      }
+   }
+
+   SECTION("Redirect keeps a 3xx status and replaces anything else") {
+      REQUIRE(
+        transport::HttpResponse::Redirect(transport::Status::MOVED_PERMANENTLY, "/new").status_
+        == transport::Status::MOVED_PERMANENTLY
+      );
+      REQUIRE(
+        transport::HttpResponse::Redirect(transport::Status::OK, "/new").status_
+        == transport::Status::FOUND
+      );
+      REQUIRE(
+        transport::HttpResponse::Redirect(transport::Status::NOT_FOUND, "/new").status_
+        == transport::Status::FOUND
+      );
+   }
+}

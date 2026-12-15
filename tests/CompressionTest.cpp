@@ -37,6 +37,7 @@ SOFTWARE.
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -434,5 +435,120 @@ TEST_CASE("A media type is never compressed whatever the client asks for", "[com
 
    REQUIRE(applied == transport::Encoding::NONE);
    REQUIRE(HeaderOf(response, "Content-Encoding").empty());
+}
+
+TEST_CASE("An identity or empty Content-Encoding does not block compression", "[compression]") {
+   if (!transport::CompressionSupport::Gzip()) {
+      SUCCEED("no gzip coder compiled in");
+      return;
+   }
+
+   for (auto const* coding : {"identity", ""}) {
+      INFO("Content-Encoding '" << coding << "'");
+      transport::HttpResponse response =
+        transport::HttpResponse::Text(transport::Status::OK, RepetitiveBody());
+      response.SetHeader("Content-Encoding", coding);
+
+      // `identity` means "no transformation", and no value at all is not a coding either; only a
+      // real coding (`gzip`, `br`, ...) is authoritative.
+      auto const applied =
+        transport::ApplyCompression(response, "gzip", transport::CompressionPolicy::Default());
+
+      REQUIRE(applied == transport::Encoding::GZIP);
+      REQUIRE(HeaderOf(response, "Content-Encoding") == "gzip");
+   }
+}
+
+TEST_CASE("A response without a Content-Type is still compressed", "[compression]") {
+   if (!transport::CompressionSupport::Gzip()) {
+      SUCCEED("no gzip coder compiled in");
+      return;
+   }
+
+   transport::HttpResponse response{};
+   response.status_ = transport::Status::OK;
+   response.body_   = RepetitiveBody();
+
+   auto const applied =
+     transport::ApplyCompression(response, "gzip", transport::CompressionPolicy::Default());
+
+   REQUIRE(applied == transport::Encoding::GZIP);
+}
+
+TEST_CASE("A not-modified response never gains a content coding", "[compression]") {
+   // 304 carries no body and must not gain an entity header; even a body attached by mistake is
+   // left alone.
+   transport::HttpResponse response =
+     transport::HttpResponse::Empty(transport::Status::NOT_MODIFIED);
+   response.body_ = RepetitiveBody();
+
+   auto const applied =
+     transport::ApplyCompression(response, "gzip, br", transport::CompressionPolicy::Default());
+
+   REQUIRE(applied == transport::Encoding::NONE);
+   REQUIRE(HeaderOf(response, "Content-Encoding").empty());
+}
+
+TEST_CASE("A body that would not shrink is sent unchanged", "[compression]") {
+   if (!transport::CompressionSupport::Gzip() && !transport::CompressionSupport::Brotli()) {
+      SUCCEED("no coder compiled in");
+      return;
+   }
+
+   // Pseudo-random bytes do not compress: the encoder produces more bytes than it was given, and
+   // applying that result would make the response larger, so the identity must win.
+   std::string   noise(8192, '\0');
+   std::uint32_t state = 0x12345678u;
+   for (auto& character : noise) {
+      state     = (state * 1664525u) + 1013904223u;
+      character = static_cast<char>(state >> 24);
+   }
+
+   transport::HttpResponse response = transport::HttpResponse::Text(transport::Status::OK, noise);
+
+   auto const applied =
+     transport::ApplyCompression(response, "gzip, br", transport::CompressionPolicy::Default());
+
+   REQUIRE(applied == transport::Encoding::NONE);
+   REQUIRE(response.body_ == noise);
+   REQUIRE(HeaderOf(response, "Content-Encoding").empty());
+   // `Vary` is still set: the representation depends on `Accept-Encoding` even when this particular
+   // body came out as identity.
+   REQUIRE(HeaderOf(response, "Vary") == "Accept-Encoding");
+}
+#endif
+
+TEST_CASE("Encoding names fall back to identity for an unknown coding", "[compression]") {
+   REQUIRE(transport::EncodingName(static_cast<transport::Encoding>(99)) == "identity");
+}
+
+TEST_CASE("The x-gzip alias is accepted for gzip", "[compression]") {
+   if (!transport::CompressionSupport::Gzip()) {
+      SUCCEED("no gzip coder compiled in");
+      return;
+   }
+
+   REQUIRE(transport::NegotiateEncoding("x-gzip") == transport::Encoding::GZIP);
+}
+
+TEST_CASE("Short media types are still classified", "[compression]") {
+   REQUIRE(transport::IsCompressible("text/x"));
+   REQUIRE_FALSE(transport::IsCompressible("video/x"));
+   REQUIRE_FALSE(transport::IsCompressible("audio/x"));
+}
+
+#if JSPRONET_HAS_COMPRESSION
+TEST_CASE("Compressing an empty buffer is the identity", "[compression]") {
+   for (auto const encoding : {transport::Encoding::GZIP, transport::Encoding::BROTLI}) {
+      auto const supported = (encoding == transport::Encoding::GZIP)
+                               ? transport::CompressionSupport::Gzip()
+                               : transport::CompressionSupport::Brotli();
+      if (!supported) {
+         continue;
+      }
+
+      INFO("encoding " << transport::EncodingName(encoding));
+      REQUIRE(transport::Compress(encoding, "", transport::CompressionPolicy::Default()).empty());
+   }
 }
 #endif

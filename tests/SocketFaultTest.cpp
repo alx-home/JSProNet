@@ -360,6 +360,22 @@ TEST_CASE("Acceptor classifies accept failures", "[transport]") {
       REQUIRE_THROWS_AS(acceptor.Next(), std::system_error);
    }
 
+   SECTION("other resource exhaustion errors mean the same back-off") {
+      for (int error : {ENOBUFS, ENOMEM}) {
+         INFO("errno " << error);
+         Failure failure{Call::ACCEPT, error};
+         REQUIRE(acceptor.Next().outcome_ == transport::AcceptOutcome::EXHAUSTED);
+      }
+   }
+
+   SECTION("transient errors report an empty listener rather than a failure") {
+      for (int error : {EAGAIN, ECONNABORTED, ECONNRESET}) {
+         INFO("errno " << error);
+         Failure failure{Call::ACCEPT, error};
+         REQUIRE(acceptor.Next().outcome_ == transport::AcceptOutcome::EMPTY);
+      }
+   }
+
    acceptor.Stop();
 }
 

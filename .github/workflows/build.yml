@@ -36,8 +36,12 @@ jobs:
       - name: Install build tools
         run: |
           set -euo pipefail
+          # zlib comes from the distro (`find_package` first); brotli is fetched and built from
+          # source. Compression is enabled so the coverage run measures `Compression.cpp` for real:
+          # with no coder compiled in, negotiation and application code is unreachable and the
+          # SonarQube new-code coverage drops by about six points on those lines alone.
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build gcc-14 g++-14 libssl-dev
+          sudo apt-get install -y cmake ninja-build gcc-14 g++-14 libssl-dev zlib1g-dev
 
       - name: Configure Debug with coverage
         run: >-
@@ -49,6 +53,8 @@ jobs:
           -DCMAKE_CXX_COMPILER=g++-14
           -DCMAKE_BUILD_TYPE=Debug
           -DJSPRONET_BUILD_TESTS=ON
+          -DJSPRONET_COMPRESSION=zlib
+          -DJSPRONET_BROTLI=ON
           -DCMAKE_CXX_FLAGS="-O0 --coverage -fprofile-arcs -ftest-coverage"
           -DCMAKE_EXE_LINKER_FLAGS="--coverage"
           -DCMAKE_SHARED_LINKER_FLAGS="--coverage"

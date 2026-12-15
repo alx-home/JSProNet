@@ -278,3 +278,54 @@ TEST_CASE("A HEAD request is answered like a GET", "[static]") {
    REQUIRE(head.body_ == get.body_);
    REQUIRE(head.include_content_length_ == get.include_content_length_);
 }
+
+TEST_CASE("A mount point is normalised whatever its spelling", "[static]") {
+   // Slashes on either end are a spelling detail: `/ui`, `/ui/`, `ui` and `ui/` all name the same
+   // prefix, and none of them should turn a working configuration into a 404.
+   for (auto const* mount : {"/ui", "/ui/", "ui", "ui/"}) {
+      INFO("mount '" << mount << "'");
+      auto const handler = transport::StaticFiles(Bundle(), {.mount_ = mount});
+
+      REQUIRE(Get(handler, "/ui").status_ == transport::Status::OK);
+      REQUIRE(Get(handler, "/ui/").status_ == transport::Status::OK);
+      REQUIRE(Get(handler, "/ui/assets/app.css").body_ == "body{margin:0}");
+      REQUIRE(Get(handler, "/assets/app.css").status_ == transport::Status::NOT_FOUND);
+      // Shorter than the mount point, and not equal to it: outside the mount.
+      REQUIRE(Get(handler, "/u").status_ == transport::Status::NOT_FOUND);
+   }
+}
+
+TEST_CASE("A root mount is the same as no mount", "[static]") {
+   auto const handler = transport::StaticFiles(Bundle(), {.mount_ = "/"});
+
+   REQUIRE(Get(handler, "/").status_ == transport::Status::OK);
+   REQUIRE(Get(handler, "/assets/app.js").body_ == "console.log('app')");
+}
+
+TEST_CASE("The index name may be spelled with a leading slash", "[static]") {
+   auto const handler = transport::StaticFiles(Bundle(), {.index_ = "/index.html"});
+
+   auto const response = Get(handler, "/");
+   REQUIRE(response.status_ == transport::Status::OK);
+   REQUIRE(response.body_ == "<!doctype html><div id=root></div>");
+}
+
+TEST_CASE("A target without a leading slash is looked up as written", "[static]") {
+   auto const handler = transport::StaticFiles(Bundle());
+
+   REQUIRE(Get(handler, "assets/app.js").body_ == "console.log('app')");
+   // An empty target names the index, exactly like `/`.
+   REQUIRE(Get(handler, "").status_ == transport::Status::OK);
+}
+
+TEST_CASE("The fallback is a 404 when the index itself is missing", "[static]") {
+   // The SPA fallback can only answer what the resource set contains: a bundle without an index
+   // must report the miss rather than serve an empty page with a 200.
+   static std::map<std::string, std::string, std::less<>> const RESOURCES{{"app.js", "x"}};
+
+   auto const handler =
+     transport::StaticFiles(RESOURCES, {.fallback_ = transport::SpaFallback::INDEX});
+
+   REQUIRE(Get(handler, "/app.js").status_ == transport::Status::OK);
+   REQUIRE(Get(handler, "/settings/network").status_ == transport::Status::NOT_FOUND);
+}

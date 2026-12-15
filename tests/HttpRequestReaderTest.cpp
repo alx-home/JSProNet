@@ -184,3 +184,101 @@ TEST_CASE("A request with a body but no Expect gets no interim response", "[tran
    REQUIRE_FALSE(decided);
    REQUIRE(read.Value().body_ == "body");
 }
+
+TEST_CASE("HTTP reader answers Expect according to the header and the callback", "[transport]") {
+   using namespace std::chrono_literals;
+
+   SECTION("an Expect value other than 100-continue is ignored") {
+      Pool<true, 2>              pool{"HTTP reader expect value"};
+      transport::SocketReadiness readiness{pool};
+      SocketOwner                listener{.value_ = transport::SocketPlatform::Listen(0)};
+      sockaddr_in                address{};
+#ifdef _WIN32
+      int length = sizeof(address);
+#else
+      socklen_t length = sizeof(address);
+#endif
+      REQUIRE(getsockname(listener.value_, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+      address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+      SocketOwner client{.value_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+      REQUIRE(transport::SocketPlatform::Valid(client.value_));
+      REQUIRE(connect(client.value_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      SocketOwner server{.value_ = transport::SocketPlatform::Accept(listener.value_)};
+      REQUIRE(transport::SocketPlatform::Valid(server.value_));
+
+      auto socket = transport::AsyncSocket::Adopt(readiness, server.Release());
+
+      bool decided = false;
+      auto read =
+        transport::HttpRequestReader::Read(socket, [&decided](transport::HttpRequest const&) {
+           decided = true;
+           return true;
+        });
+
+      SendAll(
+        client.value_,
+        "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n"
+        "Expect: 100-continuex\r\n\r\n"
+      );
+      std::this_thread::sleep_for(100ms);
+      SendAll(client.value_, "body");
+
+      auto const deadline = std::chrono::steady_clock::now() + 5s;
+      while (!read.Done() && std::chrono::steady_clock::now() < deadline) {
+         std::this_thread::sleep_for(1ms);
+      }
+
+      REQUIRE(read.Done());
+      REQUIRE_FALSE(decided);
+      REQUIRE(read.Value().body_ == "body");
+   }
+
+   SECTION("Expect: 100-continue with no callback is answered automatically") {
+      Pool<true, 2>              pool{"HTTP reader default expect"};
+      transport::SocketReadiness readiness{pool};
+      SocketOwner                listener{.value_ = transport::SocketPlatform::Listen(0)};
+      sockaddr_in                address{};
+#ifdef _WIN32
+      int length = sizeof(address);
+#else
+      socklen_t length = sizeof(address);
+#endif
+      REQUIRE(getsockname(listener.value_, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+      address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+      SocketOwner client{.value_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+      REQUIRE(transport::SocketPlatform::Valid(client.value_));
+      REQUIRE(connect(client.value_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      SocketOwner server{.value_ = transport::SocketPlatform::Accept(listener.value_)};
+      REQUIRE(transport::SocketPlatform::Valid(server.value_));
+
+      auto socket = transport::AsyncSocket::Adopt(readiness, server.Release());
+
+      auto read = transport::HttpRequestReader::Read(socket);
+
+      SendAll(
+        client.value_,
+        "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n"
+        "Expect: 100-continue\r\n\r\n"
+      );
+
+      // The reader writes the interim response before the body has been sent.
+      std::array<char, 64> interim{};
+      auto const got = recv(client.value_, interim.data(), static_cast<int>(interim.size()), 0);
+      REQUIRE(got > 0);
+      std::string const text(interim.data(), static_cast<std::size_t>(got));
+      REQUIRE(text.starts_with("HTTP/1.1 100 Continue\r\n\r\n"));
+
+      SendAll(client.value_, "body");
+
+      auto const deadline = std::chrono::steady_clock::now() + 5s;
+      while (!read.Done() && std::chrono::steady_clock::now() < deadline) {
+         std::this_thread::sleep_for(1ms);
+      }
+
+      REQUIRE(read.Done());
+      REQUIRE(read.Resolved());
+      REQUIRE(read.Value().body_ == "body");
+   }
+}

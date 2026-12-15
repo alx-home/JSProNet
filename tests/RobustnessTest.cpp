@@ -385,6 +385,105 @@ TEST_CASE("An armed read deadline holds across a trickle of readable bytes", "[r
    // completes and carries the new byte.
    REQUIRE(fresh.Value().ends_with('y'));
 }
+TEST_CASE(
+  "HttpRequestReader bounds the body phase and the whole request by its timeouts",
+  "[robustness]"
+) {
+   // The server-level test below proves the budgets are wired through; this one drives the reader
+   // directly with each budget in turn, because the phase machine has branches only a specific
+   // configuration reaches: a body that trickles, an overall cap shorter than the header budget,
+   // a disabled phase budget and a disabled overall budget.
+   Pool<true, 2>              pool{"reader budget pool"};
+   transport::SocketReadiness readiness{pool};
+
+   // Headers complete at once and declare a 64-byte body that never arrives in full: one byte is
+   // sent every `interval` until the reader gives up.
+   std::string const head = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 64\r\n\r\n";
+
+   auto trickle = [&](transport::Timeouts const& timeouts, std::chrono::milliseconds interval) {
+      Pair pair{};
+      auto socket  = transport::AsyncSocket::Adopt(readiness, pair.server_);
+      pair.server_ = transport::SocketPlatform::INVALID;
+
+      auto const started = std::chrono::steady_clock::now();
+      auto       read =
+        transport::HttpRequestReader::Read(socket, {}, {}, transport::Limits::Default(), timeouts);
+
+      REQUIRE(transport::SocketPlatform::Send(pair.client_, head) == static_cast<int>(head.size()));
+
+      while (!read.Done() && (std::chrono::steady_clock::now() - started) < 10s) {
+         std::this_thread::sleep_for(interval);
+         char const byte = 'x';
+         static_cast<void>(
+           transport::SocketPlatform::Send(pair.client_, std::span<char const>{&byte, 1})
+         );
+      }
+
+      auto const elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started
+      );
+      REQUIRE(read.Done());
+      REQUIRE(read.Rejected());
+
+      auto const error = read.Exception();
+      REQUIRE(error);
+      try {
+         std::rethrow_exception(error);
+      } catch (transport::TransportError const& failure) {
+         REQUIRE(failure.Code() == transport::ErrorCode::TIMEOUT);
+      }
+
+      return elapsed;
+   };
+
+   SECTION("the body budget bounds a trickled body long before the overall cap") {
+      auto timeouts     = transport::Timeouts::Default();
+      timeouts.idle_    = 2s;
+      timeouts.header_  = 2s;
+      timeouts.body_    = 250ms;
+      timeouts.request_ = 5s;
+
+      auto const elapsed = trickle(timeouts, 40ms);
+      REQUIRE(elapsed >= 150ms);
+      REQUIRE(elapsed < 1500ms);
+   }
+
+   SECTION("the overall request budget caps the body even when the body budget is larger") {
+      auto timeouts     = transport::Timeouts::Default();
+      timeouts.idle_    = 0ms;  // no idle bound: the header budget starts with the wait
+      timeouts.header_  = 5s;
+      timeouts.body_    = 5s;
+      timeouts.request_ = 350ms;
+
+      auto const elapsed = trickle(timeouts, 40ms);
+      REQUIRE(elapsed >= 250ms);
+      REQUIRE(elapsed < 1800ms);
+   }
+
+   SECTION("an unbounded body phase leaves the overall request budget in charge") {
+      auto timeouts     = transport::Timeouts::Default();
+      timeouts.idle_    = 2s;
+      timeouts.header_  = 2s;
+      timeouts.body_    = 0ms;
+      timeouts.request_ = 350ms;
+
+      auto const elapsed = trickle(timeouts, 40ms);
+      REQUIRE(elapsed >= 250ms);
+      REQUIRE(elapsed < 1800ms);
+   }
+
+   SECTION("a disabled overall budget leaves the phase budget in charge") {
+      auto timeouts     = transport::Timeouts::Default();
+      timeouts.idle_    = 2s;
+      timeouts.header_  = 2s;
+      timeouts.body_    = 250ms;
+      timeouts.request_ = 0ms;
+
+      auto const elapsed = trickle(timeouts, 40ms);
+      REQUIRE(elapsed >= 150ms);
+      REQUIRE(elapsed < 1500ms);
+   }
+}
 TEST_CASE("Server enforces its timeouts and body limit against slow HTTP/1.1 peers", "[server]") {
    transport::ServerConfig config{};
    config.port_                = 0;
@@ -417,15 +516,16 @@ TEST_CASE("Server enforces its timeouts and body limit against slow HTTP/1.1 pee
    auto const drain = [](transport::NativeSocket client, std::string& out, bool& closed) {
       for (;;) {
          std::array<char, 2048> buffer;
-         auto const             count =
-           recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
+         auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
          if (count > 0) {
             out.append(buffer.data(), static_cast<std::size_t>(count));
             continue;
          }
 
-         if (count == 0
-             || !transport::SocketPlatform::WouldBlock(transport::SocketPlatform::LastError())) {
+         if (
+           count == 0
+           || !transport::SocketPlatform::WouldBlock(transport::SocketPlatform::LastError())
+         ) {
             closed = true;
          }
 
@@ -2572,4 +2672,381 @@ TEST_CASE("The handler pool is sized from ServerConfig::threads_", "[server]") {
       REQUIRE(response.starts_with("HTTP/1.1 200 OK\r\n"));
       REQUIRE(response.find(std::to_string(threads)) != std::string::npos);
    }
+}
+
+TEST_CASE("Acceptor enforces the per-peer ceiling and treats zero as unlimited", "[robustness]") {
+   Pool<true, 1>              pool{"per-peer pool"};
+   transport::SocketReadiness readiness{pool};
+
+   auto const listener = transport::SocketPlatform::Listen(0);
+   REQUIRE(transport::SocketPlatform::Valid(listener));
+
+   sockaddr_in address{};
+#ifdef _WIN32
+   int length = sizeof(address);
+#else
+   socklen_t length = sizeof(address);
+#endif
+   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+   auto const connect_one = [&] {
+      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      REQUIRE(transport::SocketPlatform::Valid(client));
+      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      return client;
+   };
+
+   SECTION("a peer over its share is shed while the total ceiling still has room") {
+      transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
+      policy.max_connections_ = 10;
+      policy.max_per_peer_    = 1;
+      policy.shed_with_503_   = true;
+
+      transport::Acceptor acceptor{readiness, listener, policy};
+
+      auto const first  = connect_one();
+      auto const second = connect_one();
+
+      auto const admitted = acceptor.Next();
+      REQUIRE(admitted.outcome_ == transport::AcceptOutcome::CONNECTED);
+      REQUIRE_FALSE(admitted.over_limit_);
+
+      auto const shed = acceptor.Next();
+      REQUIRE(shed.outcome_ == transport::AcceptOutcome::CONNECTED);
+      REQUIRE(shed.over_limit_);
+      // The shed connection gave its slot back before being handed over for a 503.
+      REQUIRE(acceptor.Connections() == 1);
+
+      transport::SocketPlatform::Close(shed.socket_);
+      transport::SocketPlatform::Close(admitted.socket_);
+      transport::SocketPlatform::Close(first);
+      transport::SocketPlatform::Close(second);
+      acceptor.Stop();
+   }
+
+   SECTION("zero means unlimited rather than refusing every connection") {
+      transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
+      policy.max_connections_ = 10;
+      policy.max_per_peer_    = 0;
+
+      transport::Acceptor acceptor{readiness, listener, policy};
+
+      std::array<transport::NativeSocket, 2> clients{connect_one(), connect_one()};
+      for (std::size_t i = 0; i < clients.size(); ++i) {
+         auto const admitted = acceptor.Next();
+         REQUIRE(admitted.outcome_ == transport::AcceptOutcome::CONNECTED);
+         REQUIRE_FALSE(admitted.over_limit_);
+         transport::SocketPlatform::Close(admitted.socket_);
+      }
+      for (auto client : clients) {
+         transport::SocketPlatform::Close(client);
+      }
+      acceptor.Stop();
+   }
+}
+
+TEST_CASE("WebSocket origin checks accept only what they are configured to", "[server]") {
+   // The positive side of the origin gate: an explicitly listed origin, the `*` wildcard, and the
+   // implicit same-origin list borrowed from `allowed_hosts_`.
+   auto attempt = [](transport::ServerConfig config, std::string_view origin) {
+      config.port_  = 0;
+      auto server   = transport::Server::Create(config);
+      bool upgraded = false;
+      server->OnRequest([](transport::Server::Request const&) {
+         return transport::HttpResponse::Text(transport::Status::OK, "ok");
+      });
+      server->OnUpgrade([&upgraded](
+                          transport::Server::Request const&       request,
+                          std::shared_ptr<transport::AsyncSocket> socket
+                        ) {
+         upgraded = true;
+         return WPromise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
+            static_cast<void>(co_await transport::WebSocketStream::Accept(socket, raw));
+         }};
+      });
+
+      auto const running = server->Run();
+
+      sockaddr_in address{};
+      address.sin_family      = AF_INET;
+      address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      address.sin_port        = htons(server->Port());
+
+      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      REQUIRE(transport::SocketPlatform::Valid(client));
+      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+
+      std::string request = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+                            "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+      if (!origin.empty()) {
+         request += "Origin: ";
+         request += origin;
+         request += "\r\n";
+      }
+      request += "\r\n";
+      REQUIRE(
+        send(client, request.data(), static_cast<int>(request.size()), 0)
+        == static_cast<int>(request.size())
+      );
+
+      std::string response{};
+      auto const  deadline = std::chrono::steady_clock::now() + 10s;
+      while (response.find("\r\n") == std::string::npos
+             && std::chrono::steady_clock::now() < deadline) {
+         std::array<char, 1024> buffer{};
+         auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
+         if (count > 0) {
+            response.append(buffer.data(), static_cast<std::size_t>(count));
+         } else {
+            std::this_thread::sleep_for(1ms);
+         }
+      }
+
+      transport::SocketPlatform::Close(client);
+      REQUIRE(server->Drain(2s) == 0);
+      running.WaitDone();
+      return std::pair<bool, std::string>{upgraded, response.substr(0, response.find("\r\n"))};
+   };
+
+   SECTION("an explicitly listed origin is accepted") {
+      transport::ServerConfig config{};
+      config.allowed_origins_ = {"http://localhost:5173"};
+
+      auto const [upgraded, status] = attempt(config, "http://localhost:5173");
+      REQUIRE(upgraded);
+      REQUIRE(status == "HTTP/1.1 101 Switching Protocols");
+   }
+
+   SECTION("the wildcard accepts any origin, even an absent one") {
+      transport::ServerConfig config{};
+      config.allowed_origins_ = {"*"};
+
+      REQUIRE(
+        attempt(config, "http://anything.example").second == "HTTP/1.1 101 Switching Protocols"
+      );
+      REQUIRE(attempt(config, "").second == "HTTP/1.1 101 Switching Protocols");
+   }
+
+   SECTION("with no origin list the allowed hosts are the implicit same-origin set") {
+      transport::ServerConfig config{};
+      config.allowed_hosts_ = {"localhost"};
+
+      REQUIRE(
+        attempt(config, "http://localhost:8080").second == "HTTP/1.1 101 Switching Protocols"
+      );
+      // Without a scheme the whole value is treated as the host.
+      REQUIRE(attempt(config, "localhost").second == "HTTP/1.1 101 Switching Protocols");
+      REQUIRE(attempt(config, "http://evil.example").second == "HTTP/1.1 403 Forbidden");
+   }
+}
+
+TEST_CASE("IPv6 bracket literals are compared as bracketed authorities", "[server]") {
+   transport::ServerConfig config{};
+   config.port_          = 0;
+   config.allowed_hosts_ = {"[::1]"};
+
+   auto server = transport::Server::Create(config);
+   server->OnRequest([](transport::Server::Request const&) {
+      return transport::HttpResponse::Text(transport::Status::OK, "ok");
+   });
+   auto const running = server->Run();
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = htons(server->Port());
+
+   auto const status_for = [&](std::string_view host) {
+      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      REQUIRE(transport::SocketPlatform::Valid(client));
+      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+
+      std::string const request =
+        "GET / HTTP/1.1\r\nHost: " + std::string{host} + "\r\nConnection: close\r\n\r\n";
+      REQUIRE(
+        send(client, request.data(), static_cast<int>(request.size()), 0)
+        == static_cast<int>(request.size())
+      );
+
+      std::string response{};
+      auto const  deadline = std::chrono::steady_clock::now() + 10s;
+      while (response.find("\r\n") == std::string::npos
+             && std::chrono::steady_clock::now() < deadline) {
+         std::array<char, 1024> buffer{};
+         auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
+         if (count > 0) {
+            response.append(buffer.data(), static_cast<std::size_t>(count));
+         } else {
+            std::this_thread::sleep_for(1ms);
+         }
+      }
+
+      transport::SocketPlatform::Close(client);
+      return response.substr(0, response.find("\r\n"));
+   };
+
+   // The port after `]:` is ignored, the brackets are kept for comparison.
+   REQUIRE(status_for("[::1]:8080") == "HTTP/1.1 200 OK");
+   // An unclosed bracket is not an authority this server answers for.
+   REQUIRE(status_for("[::1") == "HTTP/1.1 400 Bad Request");
+
+   REQUIRE(server->Drain(2s) == 0);
+   running.WaitDone();
+}
+
+TEST_CASE("A throwing access log never breaks the response", "[observability]") {
+   transport::ServerConfig config{};
+   config.port_       = 0;
+   config.access_log_ = [](transport::ExchangeResult const&, transport::HttpRequest const&) {
+      throw std::runtime_error("log sink failed");
+   };
+
+   auto server = transport::Server::Create(config);
+   server->OnRequest([](transport::Server::Request const&) {
+      return transport::HttpResponse::Text(transport::Status::OK, "still served");
+   });
+   auto const running = server->Run();
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = htons(server->Port());
+
+   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+   REQUIRE(transport::SocketPlatform::Valid(client));
+   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+
+   std::string const request = "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
+   REQUIRE(
+     send(client, request.data(), static_cast<int>(request.size()), 0)
+     == static_cast<int>(request.size())
+   );
+
+   std::string response{};
+   auto const  deadline = std::chrono::steady_clock::now() + 10s;
+   while (response.find("still served") == std::string::npos
+          && std::chrono::steady_clock::now() < deadline) {
+      std::array<char, 1024> buffer{};
+      auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
+      if (count > 0) {
+         response.append(buffer.data(), static_cast<std::size_t>(count));
+      } else {
+         std::this_thread::sleep_for(1ms);
+      }
+   }
+
+   transport::SocketPlatform::Close(client);
+   REQUIRE(server->Drain(2s) == 0);
+   running.WaitDone();
+
+   REQUIRE(response.starts_with("HTTP/1.1 200 OK\r\n"));
+   REQUIRE(response.find("still served") != std::string::npos);
+}
+
+TEST_CASE("Drain reports connections still open when its deadline expires", "[server]") {
+   transport::ServerConfig config{};
+   config.port_ = 0;
+
+   auto server = transport::Server::Create(config);
+
+   std::atomic<bool> entered{false};
+   std::atomic<bool> finished{false};
+   server->OnRequest([&entered, &finished](transport::Server::Request const&) {
+      entered = true;
+      std::this_thread::sleep_for(300ms);
+      finished = true;
+      return transport::HttpResponse::Text(transport::Status::OK, "slow");
+   });
+
+   auto const running = server->Run();
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = htons(server->Port());
+
+   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+   REQUIRE(transport::SocketPlatform::Valid(client));
+   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+
+   std::string const request = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+   REQUIRE(
+     send(client, request.data(), static_cast<int>(request.size()), 0)
+     == static_cast<int>(request.size())
+   );
+
+   auto const entered_by = std::chrono::steady_clock::now() + 10s;
+   while (!entered.load() && std::chrono::steady_clock::now() < entered_by) {
+      std::this_thread::sleep_for(1ms);
+   }
+   REQUIRE(entered.load());
+
+   // A deadline too short to let the handler finish: Drain must force the connection closed and
+   // report how many were still open rather than waiting for the slow handler.
+   auto const remaining = server->Drain(std::chrono::milliseconds{10});
+   REQUIRE(remaining >= 1);
+   REQUIRE(server->Stopped());
+
+   auto const finished_by = std::chrono::steady_clock::now() + 5s;
+   while (!finished.load() && std::chrono::steady_clock::now() < finished_by) {
+      std::this_thread::sleep_for(1ms);
+   }
+   transport::SocketPlatform::Close(client);
+   running.WaitDone();
+   REQUIRE(finished.load());
+}
+
+TEST_CASE("Server::Request exposes the method and headers of the parsed request", "[server]") {
+   transport::HttpRequest raw{};
+   raw.method_  = transport::Method::POST;
+   raw.target_  = "/data";
+   raw.headers_ = {{"Upgrade", "websocket"}, {"Host", "localhost"}};
+
+   transport::Server::Request const request{raw, nullptr, 0};
+
+   REQUIRE(request.Method() == transport::Method::POST);
+   REQUIRE(request.Target() == "/data");
+   REQUIRE(request.Header("upgrade") == std::optional<std::string_view>{"websocket"});
+   REQUIRE(request.Header(transport::Header::HOST) == std::optional<std::string_view>{"localhost"});
+   REQUIRE(request.BodySize() == 0);
+}
+
+TEST_CASE(
+  "PlainTransport stops idempotently and treats a zero timeout as unbounded",
+  "[robustness]"
+) {
+   Pool<true, 1>              pool{"unbounded pool"};
+   transport::SocketReadiness readiness{pool};
+   Pair                       pair{};
+
+   transport::Timeouts timeouts{transport::Timeouts::Default()};
+   timeouts.header_ = transport::Duration::zero();
+
+   auto pipe = std::make_shared<transport::PlainTransport>(
+     readiness, pair.server_, transport::Limits::Default(), timeouts
+   );
+   pair.server_ = transport::SocketPlatform::INVALID;
+
+   REQUIRE_FALSE(pipe->Stopped());
+   auto read = pipe->ReadString();
+   std::this_thread::sleep_for(20ms);
+   std::string const sent = "hi";
+   REQUIRE(transport::SocketPlatform::Send(pair.client_, sent) == static_cast<int>(sent.size()));
+
+   auto const deadline = std::chrono::steady_clock::now() + 5s;
+   while (!read.Done() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+   }
+   REQUIRE(read.Done());
+   REQUIRE(read.Resolved());
+   REQUIRE(read.Value() == sent);
+
+   pipe->Stop();
+   REQUIRE(pipe->Stopped());
+   // A second stop is a no-op rather than re-cancelling on a poller that no longer knows the
+   // socket.
+   pipe->Stop();
+   REQUIRE(pipe->Stopped());
 }

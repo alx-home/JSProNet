@@ -146,3 +146,44 @@ TEST_CASE("HTTP request parsing enforces trailer limits on names and values", "[
       );
    }
 }
+
+TEST_CASE("A chunked body over the limit is refused as it arrives", "[transport]") {
+   // A declared `Content-Length` is checked when the headers complete; a chunked body has no
+   // declared size, so the limit can only be enforced on the bytes that actually arrive.
+   transport::Limits limits{};
+   limits.body_bytes_ = 8;
+
+   transport::HttpRequestParser parser{limits};
+   std::string const            request = "POST / HTTP/1.1\r\nHost: localhost\r\n"
+                                          "Transfer-Encoding: chunked\r\n\r\n9\r\n123456789\r\n0\r\n\r\n";
+
+   REQUIRE_THROWS_WITH(
+     parser.Feed(std::span<char const>{request}), "HTTP request body exceeds the size limit"
+   );
+}
+
+TEST_CASE("Keep-alive defaults follow the HTTP version", "[transport]") {
+   transport::HttpRequest request{};
+   request.major_ = 1;
+   request.minor_ = 0;
+
+   // HTTP/1.0 closes by default; only an explicit keep-alive token keeps the connection open.
+   REQUIRE_FALSE(request.WantsKeepAlive());
+   request.headers_ = {{"Connection", "keep-alive"}};
+   REQUIRE(request.WantsKeepAlive());
+
+   // HTTP/1.1 (and anything newer) keeps the connection open unless it is told to close.
+   request.major_   = 1;
+   request.minor_   = 1;
+   request.headers_ = {};
+   REQUIRE(request.WantsKeepAlive());
+   request.headers_ = {{"Connection", "close"}};
+   REQUIRE_FALSE(request.WantsKeepAlive());
+
+   request.major_   = 2;
+   request.minor_   = 0;
+   request.headers_ = {};
+   REQUIRE(request.WantsKeepAlive());
+   request.headers_ = {{"Connection", "close"}};
+   REQUIRE_FALSE(request.WantsKeepAlive());
+}

@@ -405,6 +405,51 @@ TEST_CASE("WebSocket streams handle EOF and stopped socket operations", "[transp
       REQUIRE(write.Rejected());
       REQUIRE(stream->Stopped());
    }
+   SECTION("binary messages round-trip with their frame type") {
+      std::array<char, 256> response{};
+      std::string           received;
+      while (received.find("\r\n\r\n") == std::string::npos) {
+         auto const count = transport::SocketPlatform::Receive(pair.client_.value_, response);
+         REQUIRE(count > 0);
+         received.append(response.data(), static_cast<std::size_t>(count));
+      }
+
+      // A masked binary frame from the client: FIN + opcode 0x2, mask 01 02 03 04. The payload
+      // is not valid UTF-8 on purpose - that is what separates binary from text.
+      std::string const             payload{"\x00\x01\xff\xfe", 4};
+      static constexpr std::uint8_t MASK[4]{0x01, 0x02, 0x03, 0x04};
+      std::string                   frame{};
+      frame.push_back(static_cast<char>(0x82));
+      frame.push_back(static_cast<char>(0x80 | payload.size()));
+      for (auto const mask : MASK) {
+         frame.push_back(static_cast<char>(mask));
+      }
+      for (std::size_t i = 0; i < payload.size(); ++i) {
+         frame.push_back(static_cast<char>(static_cast<unsigned char>(payload[i]) ^ MASK[i % 4]));
+      }
+
+      auto read = stream->Read();
+      static_cast<void>(transport::SocketPlatform::Send(pair.client_.value_, frame));
+      REQUIRE(DoneWithin(read));
+      REQUIRE(read.Resolved());
+      REQUIRE(read.Value() == payload);
+      REQUIRE(stream->LastMessageWasBinary());
+
+      auto write = stream->WriteBinary(payload);
+      REQUIRE(DoneWithin(write));
+      REQUIRE(write.Resolved());
+
+      // Server frames are unmasked: FIN + binary opcode, the length, then the payload.
+      std::string echoed{};
+      while (echoed.size() < 2 + payload.size()) {
+         auto const count = transport::SocketPlatform::Receive(pair.client_.value_, response);
+         REQUIRE(count > 0);
+         echoed.append(response.data(), static_cast<std::size_t>(count));
+      }
+      REQUIRE(static_cast<unsigned char>(echoed[0]) == 0x82);
+      REQUIRE(static_cast<unsigned char>(echoed[1]) == payload.size());
+      REQUIRE(echoed.substr(2, payload.size()) == payload);
+   }
 }
 
 TEST_CASE("HTTP reader rejects incomplete requests at EOF", "[transport]") {

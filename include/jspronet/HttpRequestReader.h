@@ -84,59 +84,6 @@ public:
    );
 
 private:
-   /** @brief What the reader must do once it has the request headers of an `Expect` request. */
-   enum class ExpectDecision {
-      /** @brief No `Expect: 100-continue`, so nothing is written and the body is read normally. */
-      SKIP,
-      /** @brief Answer `100 Continue` and read the body. */
-      CONTINUE,
-      /** @brief Answer `417 Expectation Failed`, refuse the upload and close. */
-      REFUSE,
-   };
-
-   /**
-    * @brief Decide how to answer an `Expect` request, without performing any I/O.
-    *
-    * Kept separate from the coroutine so the decision reads as a decision: RFC 9110 10.1.1 makes
-    * the moment the header block completes the only one where the answer is both meaningful and
-    * early enough to save the upload.
-    *
-    * @param parser Parser holding the completed header block.
-    * @param on_continue Application decision; empty means "always continue".
-    * @param refusal Receives the response to write when the answer is `REFUSE`.
-    *
-    * @return What the reader must write before reading the body.
-    */
-   static ExpectDecision DecideExpect(
-     HttpRequestParser const& parser,
-     ContinueHandler const&   on_continue,
-     HttpResponse&            refusal
-   );
-
-   /**
-    * @brief Write the interim `100 Continue` or the `417` refusal an `Expect` request calls for.
-    *
-    * @param socket Connection to answer on.
-    * @param parser Parser holding the completed header block.
-    * @param on_continue Application decision; empty means "always continue".
-    *
-    * @return A handle resolved once the interim response is written.
-    *
-    * @throws TransportError when the upload was refused, after the `417` was written.
-    */
-   static WPromise<void> AnswerExpectation(
-     std::shared_ptr<AsyncSocket> socket,
-     HttpRequestParser const&     parser,
-     ContinueHandler const&       on_continue
-   ) noexcept(false);
-
-   /** @brief Coroutine body of `AnswerExpectation`, split for the usual `WPromise` reason. */
-   static Promise<void> AnswerExpectationBody(
-     std::shared_ptr<AsyncSocket> socket,
-     HttpRequestParser const&     parser,
-     ContinueHandler const&       on_continue
-   ) noexcept(false);
-
    /** @brief Keep the socket and incremental parser alive across read suspensions. */
    static Promise<HttpRequest> ReadImpl(
      std::shared_ptr<AsyncSocket> socket,

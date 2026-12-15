@@ -119,7 +119,10 @@ Acceptor::PerPeerExceeded(std::uint32_t peer) noexcept {
 
    std::scoped_lock lock{peers_mutex_};
    auto const       it = peers_.find(peer);
-   return it != peers_.end() && it->second >= policy_.max_per_peer_;
+   // `TryAccept` already counted the connection being admitted, so the peer holds its maximum
+   // exactly when that count has gone past it: `max_per_peer_` connections are allowed, not one
+   // fewer.
+   return it != peers_.end() && it->second > policy_.max_per_peer_;
 }
 
 AcceptOutcome

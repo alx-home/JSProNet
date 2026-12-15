@@ -27,31 +27,10 @@ SOFTWARE.
 #include <jspronet/Error.h>
 #include <jspronet/HttpResponse.h>
 
-#include <algorithm>
 #include <span>
 #include <utility>
 
 namespace transport {
-
-HttpRequestReader::ExpectDecision
-HttpRequestReader::DecideExpect(
-  HttpRequestParser const& parser,
-  ContinueHandler const&   on_continue,
-  HttpResponse&            refusal
-) {
-   auto const& headers = parser.Headers();
-   auto const  expect  = headers.Get(Header::EXPECT);
-   if (!expect || !EqualsAsciiNoCase(*expect, "100-continue")) {
-      return ExpectDecision::SKIP;
-   }
-
-   if (on_continue && !on_continue(headers)) {
-      refusal = HttpResponse::Text(Status::EXPECTATION_FAILED, "Expectation Failed");
-      return ExpectDecision::REFUSE;
-   }
-
-   return ExpectDecision::CONTINUE;
-}
 
 WPromise<HttpRequest>
 HttpRequestReader::Read(
@@ -75,6 +54,49 @@ HttpRequestReader::Read(
 namespace {
 
 using ReadClock = std::chrono::steady_clock;
+
+/** @brief What the reader must do once it has the request headers of an `Expect` request. */
+enum class ExpectDecision {
+   /** @brief No `Expect: 100-continue`, so nothing is written and the body is read normally. */
+   SKIP,
+   /** @brief Answer `100 Continue` and read the body. */
+   CONTINUE,
+   /** @brief Answer `417 Expectation Failed`, refuse the upload and close. */
+   REFUSE,
+};
+
+/**
+ * @brief Decide how to answer an `Expect` request, without performing any I/O.
+ *
+ * Kept separate from the coroutine so the decision reads as a decision: RFC 9110 10.1.1 makes
+ * the moment the header block completes the only one where the answer is both meaningful and
+ * early enough to save the upload.
+ *
+ * @param parser Parser holding the completed header block.
+ * @param on_continue Application decision; empty means "always continue".
+ * @param refusal Receives the response to write when the answer is `REFUSE`.
+ *
+ * @return What the reader must write before reading the body.
+ */
+ExpectDecision
+DecideExpect(
+  HttpRequestParser const&                  parser,
+  HttpRequestReader::ContinueHandler const& on_continue,
+  HttpResponse&                             refusal
+) {
+   auto const& headers = parser.Headers();
+   auto const  expect  = headers.Get(Header::EXPECT);
+   if (!expect || !EqualsAsciiNoCase(*expect, "100-continue")) {
+      return ExpectDecision::SKIP;
+   }
+
+   if (on_continue && !on_continue(headers)) {
+      refusal = HttpResponse::Text(Status::EXPECTATION_FAILED, "Expectation Failed");
+      return ExpectDecision::REFUSE;
+   }
+
+   return ExpectDecision::CONTINUE;
+}
 
 /** @brief Which deadline a request read is currently running against. */
 enum class ReadPhase : std::uint8_t {
@@ -219,7 +241,7 @@ private:
    }
 
    /**
-    * @brief Smallest remaining bound that applies to the current (headers or body) phase.
+    * @brief Smallest remaining bound that applies to the current phase.
     *
     * @param timeouts Configured deadlines.
     *
@@ -228,20 +250,28 @@ private:
     * @throws TransportError with `ErrorCode::TIMEOUT` when a bound has already elapsed.
     */
    Duration RemainingBudget(Timeouts const& timeouts) const {
-      auto const now        = ReadClock::now();
-      auto const phase_left = TimeLeft(
-        phase_started_, PhaseBudget(phase_, timeouts), now, "Request phase exceeded its deadline"
-      );
-      auto const overall_left =
-        TimeLeft(request_started_, timeouts.request_, now, "Request exceeded its overall deadline");
+      auto const now    = ReadClock::now();
+      auto const budget = PhaseBudget(phase_, timeouts);
+      // A zero idle timeout means "no idle bound"; the header budget then starts at once, so a
+      // silent peer is still bounded by it.
+      if (phase_ == ReadPhase::IDLE && budget <= Duration::zero()) {
+         return TimeLeft(
+           phase_started_, timeouts.header_, now, "Request phase exceeded its deadline"
+         );
+      }
 
-      if (overall_left <= Duration::zero()) {
-         return phase_left;
+      auto remaining = TimeLeft(phase_started_, budget, now, "Request phase exceeded its deadline");
+      if (phase_ == ReadPhase::IDLE) {
+         return remaining;
       }
-      if (phase_left <= Duration::zero()) {
-         return overall_left;
+
+      auto const overall =
+        TimeLeft(request_started_, timeouts.request_, now, "Request exceeded its overall deadline");
+      if (overall > Duration::zero() && (remaining <= Duration::zero() || overall < remaining)) {
+         remaining = overall;
       }
-      return std::min(phase_left, overall_left);
+
+      return remaining;
    }
 
    std::optional<Timeouts>              timeouts_{};
@@ -250,28 +280,11 @@ private:
    std::optional<ReadClock::time_point> request_started_{};
 };
 
-}  // namespace
-
-WPromise<void>
-HttpRequestReader::AnswerExpectation(
-  std::shared_ptr<AsyncSocket> socket,
-  HttpRequestParser const&     parser,
-  ContinueHandler const&       on_continue
-) noexcept(false) {
-   // The parser is referenced, not copied: the caller awaits this before the parser can go out of
-   // scope, and a coroutine cannot return `WPromise` itself - the body is a `Promise` coroutine.
-   auto task = [&socket, &parser, &on_continue]() {
-      return AnswerExpectationBody(socket, parser, on_continue);
-   };
-
-   return WPromise<void>{std::move(task)};
-}
-
 Promise<void>
-HttpRequestReader::AnswerExpectationBody(
-  std::shared_ptr<AsyncSocket> socket,
-  HttpRequestParser const&     parser,
-  ContinueHandler const&       on_continue
+AnswerExpectationBody(
+  std::shared_ptr<AsyncSocket>              socket,
+  HttpRequestParser const&                  parser,
+  HttpRequestReader::ContinueHandler const& on_continue
 ) noexcept(false) {
    HttpResponse refusal{};
    switch (DecideExpect(parser, on_continue, refusal)) {
@@ -287,6 +300,108 @@ HttpRequestReader::AnswerExpectationBody(
          break;
    }
 }
+
+/**
+ * @brief Write the interim `100 Continue` or the `417` refusal an `Expect` request calls for.
+ *
+ * @param socket Connection to answer on.
+ * @param parser Parser holding the completed header block.
+ * @param on_continue Application decision; empty means "always continue".
+ *
+ * @return A handle resolved once the interim response is written.
+ *
+ * @throws TransportError when the upload was refused, after the `417` was written.
+ */
+WPromise<void>
+AnswerExpectation(
+  std::shared_ptr<AsyncSocket>              socket,
+  HttpRequestParser const&                  parser,
+  HttpRequestReader::ContinueHandler const& on_continue
+) noexcept(false) {
+   // The parser is referenced, not copied: the caller awaits this before the parser can go out of
+   // scope, and a coroutine cannot return `WPromise` itself - the body is a `Promise` coroutine.
+   auto task = [&socket, &parser, &on_continue]() {
+      return AnswerExpectationBody(socket, parser, on_continue);
+   };
+
+   return WPromise<void>{std::move(task)};
+}
+
+/** @brief Coroutine body of `ConsumeChunk`, split for the usual `WPromise` reason. */
+Promise<std::optional<HttpRequest>>
+ConsumeChunkBody(
+  std::shared_ptr<AsyncSocket>              socket,
+  HttpRequestParser&                        parser,
+  HttpRequestReader::ContinueHandler const& on_continue,
+  RequestDeadlines&                         deadlines,
+  std::string const&                        input,
+  bool&                                     continued
+) noexcept(false) {
+   std::size_t offset = 0;
+   while (offset < input.size()) {
+      auto const consumed = parser.Feed(std::span<char const>{input}.subspan(offset));
+      if (!consumed) {
+         throw TransportError{ErrorCode::INVALID_HTTP, "HTTP parser made no progress"};
+      }
+
+      offset += consumed;
+
+      if (!continued && parser.HeaderBlockComplete()) {
+         continued = true;
+
+         co_await AnswerExpectation(socket, parser, on_continue);
+
+         deadlines.OnHeaders(parser.Complete());
+      }
+
+      if (parser.Complete()) {
+         // The exchange's read phases are over: nothing after this belongs to the request, and
+         // a WebSocket handler or the response write must not inherit its deadline.
+         deadlines.Finish(*socket);
+
+         auto request       = parser.Request();
+         request.remaining_ = input.substr(offset);
+         co_return request;
+      }
+   }
+
+   co_return std::nullopt;
+}
+
+/**
+ * @brief Feed one chunk of received bytes to the parser.
+ *
+ * @param socket      Connection, for the interim `Expect` response.
+ * @param parser      Incremental parser; retains the headers and body seen so far.
+ * @param on_continue Application decision for `Expect: 100-continue`; empty means "always
+ *                    continue".
+ * @param deadlines   Phase tracker, told when the header block completes.
+ * @param input       Bytes just received, or handed over by the previous request.
+ * @param continued   Whether the interim `Expect` response was already dealt with; updated here.
+ *
+ * @return A handle resolved with the request once `input` completes it, or `std::nullopt` when
+ *         more bytes are needed.
+ */
+WPromise<std::optional<HttpRequest>>
+ConsumeChunk(
+  std::shared_ptr<AsyncSocket>              socket,
+  HttpRequestParser&                        parser,
+  HttpRequestReader::ContinueHandler const& on_continue,
+  RequestDeadlines&                         deadlines,
+  std::string const&                        input,
+  bool&                                     continued
+) noexcept(false) {
+   // Everything but `socket` is referenced, not copied: the caller awaits this before any of it
+   // can go out of scope, and a coroutine cannot return `WPromise` itself - the body is a
+   // `Promise` coroutine.
+   auto task = [&socket, &parser, &on_continue, &deadlines, &input, &continued]() {
+      return ConsumeChunkBody(socket, parser, on_continue, deadlines, input, continued);
+   };
+
+   return WPromise<std::optional<HttpRequest>>{std::move(task)};
+}
+
+}  // namespace
 
 Promise<HttpRequest>
 HttpRequestReader::ReadImpl(
@@ -308,10 +423,7 @@ HttpRequestReader::ReadImpl(
 
    for (;;) {
       std::string input{};
-      if (!pending.empty()) {
-         input   = std::move(pending);
-         pending = {};
-      } else {
+      if (pending.empty()) {
          deadlines.BeforeRead(*socket);
 
          input = co_await socket->Read();
@@ -320,32 +432,16 @@ HttpRequestReader::ReadImpl(
          }
 
          deadlines.OnBytes();
+      } else {
+         input   = std::move(pending);
+         pending = {};
       }
 
-      std::size_t offset = 0;
-      while (offset < input.size()) {
-         auto const consumed = parser.Feed(std::span<char const>{input}.subspan(offset));
-         if (!consumed) {
-            throw TransportError{ErrorCode::INVALID_HTTP, "HTTP parser made no progress"};
-         }
+      auto request =
+        co_await ConsumeChunk(socket, parser, on_continue, deadlines, input, continued);
 
-         offset += consumed;
-
-         if (!continued && parser.HeaderBlockComplete()) {
-            continued = true;
-            co_await AnswerExpectation(socket, parser, on_continue);
-            deadlines.OnHeaders(parser.Complete());
-         }
-
-         if (parser.Complete()) {
-            // The exchange's read phases are over: nothing after this belongs to the request, and
-            // a WebSocket handler or the response write must not inherit its deadline.
-            deadlines.Finish(*socket);
-
-            auto request       = parser.Request();
-            request.remaining_ = input.substr(offset);
-            co_return request;
-         }
+      if (request) {
+         co_return std::move(*request);
       }
    }
 }
