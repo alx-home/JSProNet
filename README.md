@@ -2,6 +2,9 @@
     <a style="text-decoration: none; display: inline-block;" href="https://github.com/alx-home/JSProNet/actions/workflows/build.yml">
         <img alt="Build" src="https://github.com/alx-home/JSProNet/actions/workflows/build.yml/badge.svg">
     </a>
+    <a style="text-decoration: none; display: inline-block;" href="https://github.com/alx-home/JSProNet/actions/workflows/stress.yml">
+        <img alt="Build" src="https://github.com/alx-home/JSProNet/actions/workflows/stress.yml/badge.svg">
+    </a>
     <a style="text-decoration: none; display: inline-block;" href="https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d">
         <img alt="Quality Gate Status" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=alert_status">
     </a>
