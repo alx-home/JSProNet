@@ -818,7 +818,26 @@ Server::ExchangeBody(
    if (over_limit) {
       auto const response =
         HttpResponse::Text(Status::SERVICE_UNAVAILABLE, "Too many connections").Serialize();
+
       co_await socket->Write(response);
+
+      // The request that triggered this connection is still unread in the receive buffer: the 503
+      // is sent without parsing it. Closing a socket with unread received bytes makes the OS send
+      // RST instead of FIN, and an RST can discard the 503 before the peer reads it - the shed
+      // client then sees a connection reset rather than the refusal. Consume what is already there,
+      // bounded by a short deadline, so the close is orderly. The HTTP/2 GOAWAY path drains for the
+      // same reason.
+      try {
+         socket->SetReadDeadline(std::chrono::milliseconds{50});
+
+         while (!(co_await socket->Read()).empty()) {
+         }
+      } catch (std::exception const&) {
+         // A timeout means the peer had nothing more to send; either way the close can proceed.
+      }
+
+      socket->SetReadDeadline(Duration::zero());
+
       co_return ExchangeOutcome{};
    }
 
