@@ -118,6 +118,16 @@ pieces a production server needs. See *Migrating from 1.x* below.
 
 ### Fixed
 
+- **Destroying the `Server` handle while a request was still in flight could abort the process
+  with `std::system_error: Resource deadlock avoided`.** Detached sessions keep the shared server
+  state alive; when the handle was already gone, a handler worker dropping the last reference ran
+  the state's destructor on that worker, which destroyed the handler pool inside its own worker
+  thread and joined that thread from itself. `Server` now owns a `WorkerPool` that can be joined
+  without being destroyed, and its destructor joins the handler and accept workers before it
+  releases the state, so no worker can ever be the last owner. Reproduced deterministically in
+  `robustness_test` ("Dropping the server handle while a handler runs is safe"); observed on CI as
+  a sporadic abort in "A blocking handler does not stall the accept loop" after its assertions
+  had already passed.
 - **An HTTP/2 connection could close with RST instead of FIN after the peer's GOAWAY.** Once
   nghttp2 has received GOAWAY with no active streams it reports that it wants no more input, so
   frames the peer sent afterwards (h2spec's generic 3.8 sends a PING right after its GOAWAY) stayed

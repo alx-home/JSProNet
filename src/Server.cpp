@@ -32,6 +32,8 @@ SOFTWARE.
 #include <jspronet/SocketReadiness.h>
 #include <jspronet/Transport.h>
 
+#include "WorkerPool.h"
+
 #include <utils/Pool.h>
 
 #ifdef _WIN32
@@ -330,7 +332,7 @@ struct Server::State {
     * server actually uses without generating one per possible number.
     */
    using Pools =
-     std::variant<Pool<true, 1>, Pool<true, 2>, Pool<true, 4>, Pool<true, 8>, Pool<true, 16>>;
+     std::variant<WorkerPool<1>, WorkerPool<2>, WorkerPool<4>, WorkerPool<8>, WorkerPool<16>>;
    Pools pools_{MakePools(config_.threads_)};
 
    /**
@@ -360,6 +362,20 @@ struct Server::State {
    }
 
    /**
+    * @brief Join every handler thread, after which no session or completion runs on the pools.
+    *
+    * @note Must be called from a thread that is not a handler worker.
+    */
+   void JoinPools() noexcept {
+      std::visit(
+        [](auto& pool) {
+           pool.Join();
+        },
+        pools_
+      );
+   }
+
+   /**
     * @brief Pick the handler pool size for a configured thread count.
     *
     * @param threads Requested handler threads; zero and one both mean one.
@@ -367,25 +383,25 @@ struct Server::State {
     * @return The pool, rounded up to the nearest supported size.
     */
    static Pools MakePools(std::size_t threads) {
-      // `Pool` owns a thread and a mutex, so it is neither copyable nor movable: the variant has to
-      // be constructed in place rather than assigned from a temporary.
+      // `WorkerPool` owns threads and a mutex, so it is neither copyable nor movable: the variant
+      // has to be constructed in place rather than assigned from a temporary.
       if (threads <= 1) {
-         return Pools{std::in_place_type<Pool<true, 1>>, "jspronet handler"};
+         return Pools{std::in_place_type<WorkerPool<1>>, "jspronet handler"};
       }
 
       if (threads <= 2) {
-         return Pools{std::in_place_type<Pool<true, 2>>, "jspronet handler"};
+         return Pools{std::in_place_type<WorkerPool<2>>, "jspronet handler"};
       }
 
       if (threads <= 4) {
-         return Pools{std::in_place_type<Pool<true, 4>>, "jspronet handler"};
+         return Pools{std::in_place_type<WorkerPool<4>>, "jspronet handler"};
       }
 
       if (threads <= 8) {
-         return Pools{std::in_place_type<Pool<true, 8>>, "jspronet handler"};
+         return Pools{std::in_place_type<WorkerPool<8>>, "jspronet handler"};
       }
 
-      return Pools{std::in_place_type<Pool<true, 16>>, "jspronet handler"};
+      return Pools{std::in_place_type<WorkerPool<16>>, "jspronet handler"};
    }
 
    /**
@@ -397,7 +413,7 @@ struct Server::State {
     * accept loop therefore stalls connections under exactly the load a server is built for, which
     * the soak harness reproduces as a flat accepted count.
     */
-   Pool<true, 1> accept_pool_{"jspronet accept"};
+   WorkerPool<1> accept_pool_{"jspronet accept"};
 
    /** @brief Poller that drives the listener, kept apart from the connection shards. */
    SocketReadiness accept_readiness_;
@@ -560,6 +576,15 @@ Server::~Server() {
    state_->accept_readiness_.Stop();
    state_->StopPools();
    state_->accept_pool_.Stop();
+
+   // Join the worker threads before the state is released. A detached session keeps the state
+   // alive and, when the handle is already gone, drops its reference from inside a handler
+   // worker; if that reference were the last, the state would destroy its pools on the very
+   // thread they own, and joining a thread from itself throws `std::system_error(EDEADLK)` out of
+   // a destructor, terminating the process (seen on CI as "Resource deadlock avoided"). Once the
+   // joins below return no worker is running, so the last reference can only be dropped here.
+   state_->JoinPools();
+   state_->accept_pool_.Join();
 
 #if JSPRONET_HAS_IOCP
    // Last: every transport holds a reference, so its operations have all settled by now, and

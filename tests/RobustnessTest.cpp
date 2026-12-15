@@ -1858,6 +1858,59 @@ TEST_CASE("A blocking handler does not stall the accept loop", "[server]") {
    running.WaitDone();
 }
 
+TEST_CASE("Dropping the server handle while a handler runs is safe", "[server]") {
+   // The detached session keeps the shared server state alive after the handle is gone. When the
+   // handler finally returns, the coroutine frame is destroyed on a handler worker and drops the
+   // last reference to that state - from inside the pool the state owns. The state's destructor
+   // then destroyed the pool on its own worker thread and joined that thread from itself, so the
+   // process aborted with `std::system_error: Resource deadlock avoided` after every assertion had
+   // passed (seen on CI). The handle's destructor now joins its workers before releasing the
+   // state; this test enters a blocking handler, drops the only handle, and must simply survive.
+   transport::ServerConfig config{};
+   config.port_    = 0;
+   config.threads_ = 1;
+
+   auto server = transport::Server::Create(config);
+
+   std::atomic<bool> entered{false};
+   std::atomic<bool> completed{false};
+   server->OnRequest([&entered, &completed](transport::Server::Request const&) {
+      entered = true;
+      std::this_thread::sleep_for(400ms);
+      completed = true;
+      return transport::HttpResponse::Text(transport::Status::OK, "slow");
+   });
+
+   auto const running = server->Run();
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = htons(server->Port());
+
+   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+   REQUIRE(transport::SocketPlatform::Valid(client));
+   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+
+   std::string const request = "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
+   REQUIRE(send(client, request.data(), static_cast<int>(request.size()), 0) > 0);
+
+   auto const started = std::chrono::steady_clock::now();
+   while (!entered.load() && (std::chrono::steady_clock::now() - started) < 10s) {
+      std::this_thread::sleep_for(1ms);
+   }
+   REQUIRE(entered.load());
+
+   // Drop the only handle while the worker is still inside the handler. Its destructor must wait
+   // for the handler to return before it can release the shared state.
+   server.reset();
+   // The destructor must wait for the handler to return before it releases the shared state.
+   REQUIRE(completed.load());
+   running.WaitDone();
+
+   transport::SocketPlatform::Close(client);
+}
+
 TEST_CASE("A HEAD response carries the headers of a GET and no body", "[server]") {
    // RFC 9110 9.3.2: HEAD must return the headers GET would - Content-Length included - with no
    // body. A proxy that sees a body here disagrees with the origin about the message length.
