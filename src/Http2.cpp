@@ -283,8 +283,8 @@ private:
                auto const id = static_cast<std::int32_t>(stream_id);
                if (id > highest_stream_id_) {
                   highest_stream_id_ = id;
-                  seen_streams_.insert(id);
-               } else if (!pending_.contains(id) && !seen_streams_.contains(id)) {
+                  RememberOpened(id);
+               } else if (!pending_.contains(id) && !WasOpened(id)) {
                   // Lower than a stream already accepted and never opened before: this is a new
                   // stream whose identifier goes backwards, not a trailer on an existing one.
                   invalid_stream_ = true;
@@ -603,10 +603,66 @@ private:
    std::uint32_t               scan_remaining_{0};
    /** @brief Highest client-initiated stream id accepted so far; new ones must exceed it. */
    std::int32_t highest_stream_id_{0};
-   /** @brief Every client stream identifier opened on this connection, for trailer detection. */
-   std::set<std::int32_t> seen_streams_{};
+
+   /** @brief One contiguous run of opened client stream identifiers, each two apart. */
+   struct StreamRange {
+      std::int32_t first_{0};
+      std::int32_t last_{0};
+   };
+
+   /**
+    * @brief Client stream identifiers previously opened, as increasing ranges of step two.
+    *
+    * The frame scanner needs to tell a backwards *new* stream identifier from a frame on a stream
+    * that was already opened - a trailer on an open stream, or a frame on a closed one. Keeping
+    * every identifier ever seen in a set grows without bound on a long-lived connection (the HTTP/2
+    * soak showed several megabytes per minute across a fleet). Client identifiers the peer
+    * allocated sequentially form one range, and only a peer that skips identifiers creates a new
+    * range, so the representation stays constant for normal traffic and is capped for hostile
+    * skips.
+    */
+   std::vector<StreamRange> opened_ranges_{};
+   /** @brief Set once a peer skipped more ranges than the cap; lower unknown ids are then left to
+    *         nghttp2 rather than risking a false connection error. */
+   bool opened_ranges_overflowed_{false};
    /** @brief Set when a new stream identifier went backwards. */
    bool invalid_stream_{false};
+
+   /** @brief Maximum ranges remembered per connection, about eight kilobytes. */
+   static constexpr std::size_t MAX_OPENED_RANGES = 1024;
+
+   /** @brief Record the highest stream identifier accepted so far. */
+   void RememberOpened(std::int32_t id) noexcept {
+      // `id` is greater than every opened identifier, so the subtraction cannot overflow.
+      if (!opened_ranges_.empty() && id - opened_ranges_.back().last_ == 2) {
+         opened_ranges_.back().last_ = id;
+         return;
+      }
+
+      if (opened_ranges_.size() < MAX_OPENED_RANGES) {
+         opened_ranges_.push_back(StreamRange{.first_ = id, .last_ = id});
+      } else {
+         opened_ranges_overflowed_ = true;
+      }
+   }
+
+   /** @brief Whether a lower identifier belongs to a stream opened earlier on this connection. */
+   [[nodiscard]] bool WasOpened(std::int32_t id) const noexcept {
+      auto const it = std::lower_bound(
+        opened_ranges_.begin(),
+        opened_ranges_.end(),
+        id,
+        [](StreamRange const& range, std::int32_t value) {
+           return range.last_ < value;
+        }
+      );
+
+      if (it != opened_ranges_.end() && it->first_ <= id) {
+         return ((id - it->first_) % 2) == 0;
+      }
+
+      return opened_ranges_overflowed_;
+   }
 };
 
 /** @brief Drive the connection until the peer closes or the session ends. */

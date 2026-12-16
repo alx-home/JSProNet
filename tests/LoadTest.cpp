@@ -38,7 +38,8 @@ SOFTWARE.
  *   4. shutdown is clean: `Drain()` reports nothing left and the run loop returns.
  *
  * Usage:
- *   transport_load [--connections N] [--duration SECONDS] [--ws] [--quiet]
+ *   transport_load [--connections N] [--duration SECONDS] [--ws] [--h2] [--body BYTES]
+ *                  [--churn] [--iocp] [--quiet]
  *
  * Exit code is 0 on success, 1 on an assertion failure, 2 on a usage error.
  */
@@ -75,6 +76,27 @@ SOFTWARE.
 #   include <netinet/in.h>
 #   include <sys/socket.h>
 #   include <unistd.h>
+#endif
+
+#if defined(__has_feature)
+#   if __has_feature(address_sanitizer)
+#      define JSPRONET_LOAD_ASAN 1
+#   endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && !defined(JSPRONET_LOAD_ASAN)
+#   define JSPRONET_LOAD_ASAN 1
+#endif
+
+#if JSPRONET_HAS_HTTP2
+#   if defined(_WIN32)
+// nghttp2's public header uses `ssize_t`, which its build configuration normally supplies.
+#      include <basetsd.h>
+#      if !defined(ssize_t)
+using ssize_t = SSIZE_T;
+#      endif
+#      include <ws2tcpip.h>
+#   endif
+#   include <nghttp2/nghttp2.h>
 #endif
 
 namespace {
@@ -205,7 +227,10 @@ DescriptorCount() {
 struct Options {
    std::size_t connections_{1000};
    std::size_t duration_{30};
+   std::size_t body_bytes_{0};
    bool        websocket_{false};
+   bool        http2_{false};
+   bool        churn_{false};
    bool        quiet_{false};
    /** @brief Whether to drive connections through a completion port (Windows only). */
    bool proactor_{false};
@@ -238,6 +263,19 @@ Parse(int argc, char** argv, Options& options) {
          }
       } else if (flag == "--ws") {
          options.websocket_ = true;
+      } else if (flag == "--h2") {
+#if JSPRONET_HAS_HTTP2
+         options.http2_ = true;
+#else
+         std::cerr << "--h2 needs a build with JSPRONET_HTTP2=ON\n";
+         return false;
+#endif
+      } else if (flag == "--body") {
+         if (!next(options.body_bytes_)) {
+            return false;
+         }
+      } else if (flag == "--churn") {
+         options.churn_ = true;
       } else if (flag == "--iocp") {
 #if JSPRONET_HAS_IOCP
          options.proactor_ = true;
@@ -248,14 +286,18 @@ Parse(int argc, char** argv, Options& options) {
       } else if (flag == "--quiet") {
          options.quiet_ = true;
       } else if (flag == "--help" || flag == "-h") {
-         std::cout
-           << "usage: transport_load [--connections N] [--duration SECONDS] [--ws] [--iocp] "
-              "[--quiet]\n";
+         std::cout << "usage: transport_load [--connections N] [--duration SECONDS] [--ws] [--h2] "
+                      "[--body BYTES] [--churn] [--iocp] [--quiet]\n";
          return false;
       } else {
          std::cerr << "unknown option " << flag << "\n";
          return false;
       }
+   }
+
+   if (options.churn_ && (options.websocket_ || options.http2_)) {
+      std::cerr << "--churn applies to HTTP/1.1 only\n";
+      return false;
    }
 
    return true;
@@ -272,6 +314,18 @@ struct Client {
    bool websocket_{false};
    /** @brief Whether the WebSocket upgrade has completed. */
    bool upgraded_{false};
+   /** @brief Response body length this run expects. */
+   std::size_t expected_body_{0};
+   /** @brief Whether the connection is closed and re-established after every response. */
+   bool churn_{false};
+#if JSPRONET_HAS_HTTP2
+   /** @brief Client protocol session, owned here, for an `--h2` run. */
+   nghttp2_session* h2_{nullptr};
+   /** @brief Set by the nghttp2 callback when the current stream ends. */
+   bool h2_done_{false};
+   /** @brief Body bytes received on the current stream. */
+   std::size_t h2_stream_bytes_{0};
+#endif
 };
 
 /** @brief Handshake a WebSocket client sends. */
@@ -365,11 +419,185 @@ Connect(std::uint16_t port) {
 
 /** @brief Server-side handlers for the run. */
 transport::Server::RequestHandler
-RequestHandler() {
+RequestHandler(std::string const& large_body) {
+   if (!large_body.empty()) {
+      return [large_body](transport::Server::Request const&) {
+         return transport::HttpResponse::Text(transport::Status::OK, large_body);
+      };
+   }
+
    return [](transport::Server::Request const&) {
       return transport::HttpResponse::Json(transport::Status::OK, std::string{BODY});
    };
 }
+
+/**
+ * @brief Send a whole buffer, waiting briefly for writability when the socket is full.
+ *
+ * @param socket Connected non-blocking socket.
+ * @param data Bytes to send.
+ *
+ * @return False when the socket failed or stayed unwritable for too long.
+ */
+bool
+SendAll(transport::NativeSocket socket, std::string_view data) {
+   transport::SocketPlatform platform{};
+   int const                 max_waits = 100;
+   int                       waits     = 0;
+
+   while (!data.empty()) {
+      auto const sent = transport::SocketPlatform::Send(socket, std::span<char const>{data});
+      if (sent > 0) {
+         data.remove_prefix(static_cast<std::size_t>(sent));
+         waits = 0;
+         continue;
+      }
+
+      auto const error = transport::SocketPlatform::LastError();
+      if (sent < 0 && transport::SocketPlatform::Interrupted(error)) {
+         continue;
+      }
+
+      if (sent < 0 && transport::SocketPlatform::WouldBlock(error)) {
+         if (++waits > max_waits) {
+            return false;
+         }
+
+         std::array<transport::SocketPlatform::PollDescriptor, 1> descriptor{};
+         descriptor[0].fd      = socket;
+         descriptor[0].events  = POLLOUT;
+         descriptor[0].revents = 0;
+
+         auto const ready = platform.Poll(std::span{descriptor}, std::chrono::milliseconds{50});
+         if (
+           ready < 0
+           && !transport::SocketPlatform::Interrupted(transport::SocketPlatform::LastError())
+         ) {
+            return false;
+         }
+
+         continue;
+      }
+
+      return false;
+   }
+
+   return true;
+}
+
+#if JSPRONET_HAS_HTTP2
+/** @brief Record the end of a response stream. */
+int
+H2OnFrameRecv(nghttp2_session*, nghttp2_frame const* frame, void* user_data) {
+   auto& client = *static_cast<Client*>(user_data);
+   if (
+     (frame->hd.type == NGHTTP2_HEADERS || frame->hd.type == NGHTTP2_DATA)
+     && (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0
+   ) {
+      client.h2_done_ = true;
+   }
+
+   return 0;
+}
+
+/** @brief Count the body bytes of the response. */
+int
+H2OnData(
+  nghttp2_session*,
+  std::uint8_t,
+  std::int32_t,
+  std::uint8_t const*,
+  std::size_t length,
+  void*       user_data
+) {
+   static_cast<Client*>(user_data)->h2_stream_bytes_ += length;
+   return 0;
+}
+
+/** @brief Queue a GET on a fresh stream of the client's session. */
+bool
+H2Submit(Client& client) {
+   auto* const method = const_cast<std::uint8_t*>(reinterpret_cast<std::uint8_t const*>(":method"));
+   auto* const scheme = const_cast<std::uint8_t*>(reinterpret_cast<std::uint8_t const*>(":scheme"));
+   auto* const path   = const_cast<std::uint8_t*>(reinterpret_cast<std::uint8_t const*>(":path"));
+   auto* const authority =
+     const_cast<std::uint8_t*>(reinterpret_cast<std::uint8_t const*>(":authority"));
+   auto* const get  = const_cast<std::uint8_t*>(reinterpret_cast<std::uint8_t const*>("GET"));
+   auto* const http = const_cast<std::uint8_t*>(reinterpret_cast<std::uint8_t const*>("http"));
+   auto* const root = const_cast<std::uint8_t*>(reinterpret_cast<std::uint8_t const*>("/"));
+   auto* const load = const_cast<std::uint8_t*>(reinterpret_cast<std::uint8_t const*>("load"));
+
+   std::array<nghttp2_nv, 4> headers{{
+     {.name = method, .value = get, .namelen = 7, .valuelen = 3, .flags = NGHTTP2_NV_FLAG_NONE},
+     {.name = scheme, .value = http, .namelen = 7, .valuelen = 4, .flags = NGHTTP2_NV_FLAG_NONE},
+     {.name = path, .value = root, .namelen = 5, .valuelen = 1, .flags = NGHTTP2_NV_FLAG_NONE},
+     {.name     = authority,
+      .value    = load,
+      .namelen  = 10,
+      .valuelen = 4,
+      .flags    = NGHTTP2_NV_FLAG_NONE},
+   }};
+
+   client.h2_done_         = false;
+   client.h2_stream_bytes_ = 0;
+   return nghttp2_submit_request(
+            client.h2_, nullptr, headers.data(), headers.size(), nullptr, nullptr
+          )
+          > 0;
+}
+
+/** @brief Create the client session and queue its first request. */
+bool
+H2Open(Client& client) {
+   nghttp2_session_callbacks* callbacks = nullptr;
+   if (nghttp2_session_callbacks_new(&callbacks) != 0) {
+      return false;
+   }
+
+   nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, &H2OnFrameRecv);
+   nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks, &H2OnData);
+
+   // Closed streams are otherwise kept for the life of the session to support RFC 7540 priority
+   // trees. A soak opens hundreds of thousands of them on one connection: keeping them is a leak in
+   // the harness, not in the server.
+   nghttp2_option* option = nullptr;
+   if (nghttp2_option_new(&option) != 0) {
+      nghttp2_session_callbacks_del(callbacks);
+      return false;
+   }
+
+   nghttp2_option_set_no_closed_streams(option, 1);
+
+   auto const created = nghttp2_session_client_new2(&client.h2_, callbacks, &client, option);
+   nghttp2_option_del(option);
+   nghttp2_session_callbacks_del(callbacks);
+   if (created != 0) {
+      client.h2_ = nullptr;
+      return false;
+   }
+
+   return nghttp2_submit_settings(client.h2_, NGHTTP2_FLAG_NONE, nullptr, 0) == 0
+          && H2Submit(client);
+}
+
+/** @brief Take everything the HTTP/2 session wants to put on the wire. */
+std::string
+H2Output(Client& client) {
+   std::string output{};
+   for (;;) {
+      std::uint8_t const* buffer  = nullptr;
+      auto const          written = nghttp2_session_mem_send(client.h2_, &buffer);
+
+      if (written <= 0 || buffer == nullptr) {
+         break;
+      }
+
+      output.append(reinterpret_cast<char const*>(buffer), static_cast<std::size_t>(written));
+   }
+
+   return output;
+}
+#endif
 
 }  // namespace
 
@@ -389,14 +617,21 @@ main(int argc, char** argv) {
    config.port_                 = 0;  // ephemeral, so concurrent runs never collide
    config.limits_.header_bytes_ = 8 * 1024;
    config.limits_.body_bytes_   = 64 * 1024;
-   config.policy_.max_connections_ =
-     static_cast<std::size_t>(options.connections_) + 64;  // headroom for keep-alive churn
+   // Churn reconnects while the previous session is still unwinding server-side, so the headroom
+   // covers a full second fleet rather than the incidental keep-alive overlap.
+   auto const headroom = options.churn_ ? options.connections_ * 2 + 64 : options.connections_ + 64;
+   config.policy_.max_connections_ = static_cast<std::size_t>(headroom);
    // Every client in the fleet shares one address - loopback - so the per-peer share has to cover
    // the whole fleet. With the default of 100 the acceptor would shed all but the first hundred
    // connections (as designed), and a fleet that is answered 503 and closed can never be
    // established or soaked.
-   config.policy_.max_per_peer_ =
-     static_cast<std::size_t>(options.connections_) + 64;  // headroom for reconnect churn
+   config.policy_.max_per_peer_ = static_cast<std::size_t>(headroom);
+#if JSPRONET_HAS_HTTP2
+   if (options.http2_) {
+      config.http2_ = true;
+   }
+#endif
+
    if (options.websocket_) {
       // The harness is a non-browser client and sends no `Origin`. The same-origin gate exists to
       // stop a web page from driving a local control socket and rightly answers an origin-less
@@ -409,8 +644,10 @@ main(int argc, char** argv) {
       config.proactor_threads_ = options.proactor_threads_;
    }
 #endif
+   auto const large_body =
+     options.body_bytes_ != 0 ? std::string(options.body_bytes_, 'x') : std::string{};
    auto server = transport::Server::Create(config);
-   server->OnRequest(RequestHandler());
+   server->OnRequest(RequestHandler(large_body));
 
    if (options.websocket_) {
       server->OnUpgrade([](
@@ -441,14 +678,18 @@ main(int argc, char** argv) {
 
    // Open the fleet before starting the clock, so connection set-up is not charged to the traffic
    // numbers and a partially accepted fleet is visible as such.
+   auto const expected_body = options.body_bytes_ != 0 ? options.body_bytes_ : BODY.size();
+
    std::vector<Client> clients(static_cast<std::size_t>(options.connections_));
    std::size_t         opened = 0;
    for (auto& client : clients) {
       client.socket_ = Connect(port);
       if (transport::SocketPlatform::Valid(client.socket_)) {
          ++opened;
-         client.connecting_ = true;
-         client.websocket_  = options.websocket_;
+         client.connecting_    = true;
+         client.websocket_     = options.websocket_;
+         client.expected_body_ = expected_body;
+         client.churn_         = options.churn_;
       }
    }
 
@@ -462,17 +703,26 @@ main(int argc, char** argv) {
    if (!options.quiet_) {
       std::cout << "connections=" << opened << " duration=" << options.duration_
                 << "s ws=" << (options.websocket_ ? "on" : "off")
+                << " h2=" << (options.http2_ ? "on" : "off") << " body=" << expected_body
+                << " churn=" << (options.churn_ ? "on" : "off")
                 << " io=" << (options.proactor_ ? "iocp" : "poll") << " port=" << port << "\n";
    }
 
    std::string const request = "GET / HTTP/1.1\r\nHost: load\r\nAccept: application/json\r\n\r\n";
+   // A closing request makes the server initiate the close, so the reconnecting side never parks
+   // ephemeral ports in TIME_WAIT: a churn run would otherwise exhaust them in seconds.
+   std::string const closing_request =
+     "GET / HTTP/1.1\r\nHost: load\r\nConnection: close\r\nAccept: application/json\r\n\r\n";
 
-   std::size_t requests    = 0;
-   std::size_t errors      = 0;
-   std::size_t peak_fds    = baseline_fds;
-   std::size_t warm_mem    = 0;
-   auto const  deadline    = Clock::now() + std::chrono::seconds{options.duration_};
-   auto        next_sample = Clock::now() + 1s;
+   std::size_t requests     = 0;
+   std::size_t errors       = 0;
+   std::size_t peak_fds     = baseline_fds;
+   std::size_t warm_mem     = 0;
+   std::size_t peak_steady  = 0;
+   auto        steady_start = Clock::time_point{};
+   auto const  started      = Clock::now();
+   auto const  deadline     = started + std::chrono::seconds{options.duration_};
+   auto        next_sample  = started + 1s;
 
    // The platform owns the wake pair used to interrupt a blocking poll, so polling goes through an
    // instance rather than a static call.
@@ -519,7 +769,10 @@ main(int argc, char** argv) {
          auto&      client = *live[i];
          auto const events = descriptors[i].revents;
 
-         if (events & (POLLERR | POLLHUP)) {
+         // In churn mode the server closes right after the response, so a hang-up can arrive
+         // together with the last response bytes. Read what arrived first and only treat an
+         // unreadable hang-up as an error.
+         if ((events & (POLLERR | POLLHUP)) && !(options.churn_ && (events & POLLIN))) {
             client.done_ = true;
             ++errors;
             continue;
@@ -528,14 +781,40 @@ main(int argc, char** argv) {
          if (events & POLLOUT) {
             client.connecting_ = false;
 
+            if (options.http2_) {
+#if JSPRONET_HAS_HTTP2
+               if (client.h2_ == nullptr && !H2Open(client)) {
+                  client.done_ = true;
+                  ++errors;
+                  continue;
+               }
+
+               if (!SendAll(client.socket_, H2Output(client))) {
+                  client.done_ = true;
+                  ++errors;
+                  continue;
+               }
+
+               client.awaiting_ = 1;
+#else
+               client.done_ = true;
+               ++errors;
+#endif
+
+               continue;
+            }
+
             // A WebSocket client first asks for the upgrade; a plain one sends its request.
             auto const outbound = client.websocket_ && !client.upgraded_
                                     ? std::string{UpgradeRequest()}
-                                    : std::string{request};
+                                    : std::string{client.churn_ ? closing_request : request};
 
-            static_cast<void>(
-              transport::SocketPlatform::Send(client.socket_, std::span<char const>{outbound})
-            );
+            if (!SendAll(client.socket_, outbound)) {
+               client.done_ = true;
+               ++errors;
+               continue;
+            }
+
             client.awaiting_ = 1;
             continue;
          }
@@ -553,12 +832,58 @@ main(int argc, char** argv) {
             auto const error = transport::SocketPlatform::LastError();
             if (count == 0) {
                client.done_ = true;
+
+               if (client.churn_ && client.awaiting_ > 0) {
+                  ++errors;  // closed before the response was complete
+               }
+
             } else if (!transport::SocketPlatform::WouldBlock(error)) {
                client.done_ = true;
                ++errors;
             }
             continue;
          }
+
+#if JSPRONET_HAS_HTTP2
+         if (options.http2_) {
+            auto const consumed = nghttp2_session_mem_recv(
+              client.h2_,
+              reinterpret_cast<std::uint8_t const*>(buffer),
+              static_cast<std::size_t>(count)
+            );
+
+            if (
+              consumed < 0 || static_cast<std::size_t>(consumed) != static_cast<std::size_t>(count)
+            ) {
+               client.done_ = true;
+               ++errors;
+               continue;
+            }
+
+            if (client.h2_done_) {
+               if (client.h2_stream_bytes_ != expected_body) {
+                  client.done_ = true;
+                  ++errors;
+                  continue;
+               }
+
+               ++requests;
+               if (!H2Submit(client)) {
+                  client.done_ = true;
+                  ++errors;
+                  continue;
+               }
+            }
+
+            auto const out = H2Output(client);
+            if (!out.empty() && !SendAll(client.socket_, out)) {
+               client.done_ = true;
+               ++errors;
+            }
+
+            continue;
+         }
+#endif
 
          client.pending_.append(buffer, static_cast<std::size_t>(count));
 
@@ -614,7 +939,8 @@ main(int argc, char** argv) {
          // terminator plus the known body length.
          auto const header_end = client.pending_.find("\r\n\r\n");
          if (
-           header_end == std::string::npos || client.pending_.size() < header_end + 4 + BODY.size()
+           header_end == std::string::npos
+           || client.pending_.size() < header_end + 4 + client.expected_body_
          ) {
             continue;
          }
@@ -623,16 +949,36 @@ main(int argc, char** argv) {
          client.awaiting_ = 0;
          ++requests;
 
+         if (client.churn_) {
+            transport::SocketPlatform::Close(client.socket_);
+            client.socket_ = Connect(port);
+            if (!transport::SocketPlatform::Valid(client.socket_)) {
+               client.done_ = true;
+               ++errors;
+               continue;
+            }
+
+            client.connecting_ = true;
+            continue;
+         }
+
          // Send the next request straight away so the connection stays busy.
-         static_cast<void>(
-           transport::SocketPlatform::Send(client.socket_, std::span<char const>{request})
-         );
+         if (!SendAll(client.socket_, request)) {
+            client.done_ = true;
+            ++errors;
+            continue;
+         }
          client.awaiting_ = 1;
       }
 
       if (Clock::now() >= next_sample) {
          next_sample = Clock::now() + 1s;
          peak_fds    = std::max(peak_fds, DescriptorCount());
+
+         if (warm_mem != 0) {
+            peak_steady = std::max(peak_steady, ResidentBytes());
+         }
+
          if (!options.quiet_) {
             std::cout << "  requests=" << requests << " rss=" << (ResidentBytes() / 1024)
                       << "KiB fds=" << DescriptorCount() << " accepted="
@@ -643,15 +989,28 @@ main(int argc, char** argv) {
 
       // Sample memory only once the fleet is fully established: half the resident growth is the
       // per-connection buffers themselves, and measuring before they exist would charge the ramp-up
-      // to a leak. Both conditions must hold, and traffic must be flowing.
-      if (warm_mem == 0 && requests > opened * 2 && server->Connections() >= opened) {
-         warm_mem = ResidentBytes();
+      // to a leak. Both conditions must hold, and traffic must be flowing. The fleet also has to
+      // have been up for a second: on a fast loopback a few hundred requests complete before the
+      // server has finished allocating its per-connection state (HTTP/2 sessions especially), and
+      // taking the warm sample that early charges that start-up to growth. A churning fleet is
+      // continuously closing and reconnecting, so it is never all live at one instant; at least
+      // half of it established is the steady state there.
+      auto const fleet_live =
+        options.churn_ ? server->Connections() >= opened / 2 : server->Connections() >= opened;
+      if (warm_mem == 0 && Clock::now() - started >= 1s && requests > opened * 2 && fleet_live) {
+         warm_mem     = ResidentBytes();
+         steady_start = Clock::now();
+         peak_steady  = warm_mem;
       }
    }
 
    auto const served   = requests;
    auto const failures = errors;
-   auto const during   = ResidentBytes();
+   auto const steady_seconds =
+     warm_mem != 0
+       ? std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - steady_start).count()
+       : 0;
+   auto const during = std::max(ResidentBytes(), peak_steady);
 
    // Release the fleet, then let the server notice the closes so the descriptor assertion measures
    // ownership rather than timing.
@@ -660,10 +1019,26 @@ main(int argc, char** argv) {
          transport::SocketPlatform::Close(client.socket_);
          client.socket_ = transport::SocketPlatform::INVALID;
       }
+
+#if JSPRONET_HAS_HTTP2
+      if (client.h2_ != nullptr) {
+         nghttp2_session_del(client.h2_);
+         client.h2_ = nullptr;
+      }
+#endif
    }
 
    auto const remaining = server->Drain(std::chrono::seconds{10});
    running.WaitDone();
+
+   // A connection accepted just as Drain() ran may not have been tracked yet when Drain() checked;
+   // its session observes the stop on its first step and closes itself, releasing its slot. A
+   // churning fleet reconnects right up to the deadline, so that overlap is common there. Give the
+   // cleanup a bounded moment before reading the counters, so a lingering connection still fails.
+   auto const settled = Clock::now() + 5s;
+   while (server->Connections() != 0 && Clock::now() < settled) {
+      std::this_thread::sleep_for(1ms);
+   }
 
    // Give the pollers a moment to unwind their registrations before counting descriptors.
    std::this_thread::sleep_for(500ms);
@@ -708,9 +1083,9 @@ main(int argc, char** argv) {
    }
 
    // 2. The server's own counters agree with the client's view. A mismatch means a request was
-   //    answered without being dispatched, or counted twice. `REQUESTS_TOTAL` counts HTTP
-   //    exchanges only, so a WebSocket run is checked on accepted connections instead.
-   if (options.websocket_) {
+   //    answered without being dispatched, or counted twice. `REQUESTS_TOTAL` counts HTTP/1.1
+   //    exchanges only, so WebSocket and HTTP/2 runs are checked on accepted connections instead.
+   if (options.websocket_ || options.http2_) {
       if (accepted < opened) {
          std::cerr << "FAIL: server accepted " << accepted << " connections, client opened "
                    << opened << "\n";
@@ -718,7 +1093,7 @@ main(int argc, char** argv) {
       }
       if (metric_requests != 0) {
          std::cerr << "FAIL: " << metric_requests
-                   << " HTTP requests counted during a WebSocket-only run\n";
+                   << " HTTP/1.1 requests counted during a WebSocket or HTTP/2 run\n";
          ok = false;
       }
    } else if (metric_requests < served) {
@@ -727,10 +1102,26 @@ main(int argc, char** argv) {
       ok = false;
    }
 
-   // 3. Memory stabilised. 16 MiB of growth *after every connection exists* is well above
-   //    allocator noise for this workload and well below a genuine per-request leak at these
-   //    counts. Growth before that point is the connection buffers themselves, which is why the
-   //    warm sample waits for the fleet to be complete.
+   if (options.churn_ && accepted <= opened) {
+      std::cerr << "FAIL: churn run accepted " << accepted << " connections for " << opened
+                << " clients; no connection was re-established\n";
+      ok = false;
+   }
+
+   // 3. Memory stabilised. The allowance after warm-up is a fixed base plus a per-second rate, so
+   //    a longer run gets a proportionally larger budget instead of a single ceiling that is strict
+   //    for a short run and loose for a long one: 4 MiB covers allocator noise, and 24 KiB/s is
+   //    the slowest growth a genuine leak is allowed to cause without failing. Growth before the
+   //    warm sample is the connection buffers themselves, which is why it waits for the fleet.
+#if defined(JSPRONET_LOAD_ASAN)
+   // AddressSanitizer keeps freed allocations in its quarantine, so resident growth after warm-up
+   // measures the sanitizer allocator, not a leak. LeakSanitizer at exit and the descriptor and
+   // shutdown assertions below still apply to a sanitized run.
+   static_cast<void>(steady_seconds);
+#else
+   auto const memory_budget =
+     (4u << 20) + static_cast<std::size_t>(std::max<std::int64_t>(steady_seconds, 0)) * (24u << 10);
+#endif
    if (warm_mem == 0) {
       std::cerr << "FAIL: the fleet never reached steady state; nothing was measured\n";
       if (shed != 0) {
@@ -740,11 +1131,14 @@ main(int argc, char** argv) {
            << opened << " live: raise policy_.max_per_peer_ or max_connections_\n";
       }
       ok = false;
-   } else if (during > warm_mem + (16u << 20)) {
-      std::cerr << "FAIL: resident memory grew " << mib(during - warm_mem)
-                << " MiB after warm-up\n";
+   }
+#if !defined(JSPRONET_LOAD_ASAN)
+   else if (during > warm_mem + memory_budget) {
+      std::cerr << "FAIL: resident memory grew " << mib(during - warm_mem) << " MiB over "
+                << steady_seconds << "s after warm-up (budget " << mib(memory_budget) << " MiB)\n";
       ok = false;
    }
+#endif
 
    // 4. Descriptors were released. Windows counts *handles*, not file descriptors: threads, the
    //    completion port and its wake mechanisms are all handles, so the baseline taken at start-up

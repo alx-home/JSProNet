@@ -380,6 +380,12 @@ if(JSPRONET_BUILD_TESTS)
     # values, which is not something a unit-test runner should gate on.
     add_executable(transport_load tests/LoadTest.cpp)
     target_link_libraries(transport_load PRIVATE JSProNet)
+    if(JSPRONET_HTTP2)
+        # The `--h2` mode drives a real nghttp2 client session, like `http2_test`; the library
+        # links nghttp2 privately, so the harness needs its own link to reach the headers.
+        target_link_libraries(transport_load PRIVATE nghttp2)
+    endif()
+    
     if(WIN32)
         # Psapi for memory counters, DbgHelp for the crash backtrace.
         target_link_libraries(transport_load PRIVATE Psapi Dbghelp)

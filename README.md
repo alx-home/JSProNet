@@ -1492,26 +1492,29 @@ cmake --build build-fuzz --target FuzzHttpRequestParser FuzzWebSocketHandshake F
 - **`FuzzWebSocketHandshake`** asserts protocol invariants, not just absence of faults: an accepted handshake always carries exactly one `Sec-WebSocket-Accept`, that value is always 28 Base64 characters (a 20-byte SHA-1 digest), and hashing the same request twice gives the same answer.
 - **`FuzzWebSocketProtocol`** checks both directions: the decoder never produces more message bytes than it was fed, and queueing a text message always yields at least a two-byte header plus the payload.
 
-`fuzz/corpus` holds seed inputs - well-formed requests, handshakes and frames - so mutations start from a valid parse. The `stress.yml` workflow runs all three nightly.
+`fuzz/corpus` holds seed inputs - well-formed requests, handshakes and frames - so mutations start from a valid parse. The `stress.yml` workflow runs all three daily for five minutes each and weekly for 5 h 50 min each, in parallel, and caches the work directories between runs so inputs discovered by one run are starting mutations for the next.
 
 ### Load and soak
 
 ```powershell
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DJSPRONET_BUILD_TESTS=ON
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DJSPRONET_BUILD_TESTS=ON -DJSPRONET_HTTP2=ON
 cmake --build build --target transport_load
-.\build\transport_load --connections 1000 --duration 60          # HTTP, keep-alive
-.\build\transport_load --connections 500 --duration 60 --ws      # WebSocket echo
-.\build\transport_load --connections 1000 --duration 60 --iocp  # completion ports (Windows)
+.\build\transport_load --connections 1000 --duration 60               # HTTP/1.1, keep-alive
+.\build\transport_load --connections 500  --duration 60 --ws          # WebSocket echo
+.\build\transport_load --connections 500  --duration 60 --h2          # HTTP/2 cleartext, one stream at a time
+.\build\transport_load --connections 200  --duration 60 --body 65536  # HTTP/1.1, 64 KiB responses
+.\build\transport_load --connections 200  --duration 60 --churn       # HTTP/1.1, Connection: close and reconnect
+.\build\transport_load --connections 1000 --duration 60 --iocp        # completion ports (Windows)
 ```
 
 It runs a real server and a non-blocking client fleet against loopback, then asserts on numbers rather than return values:
 
 - every connection is served, and the server's own metric agrees with what the client observed,
-- resident memory stabilises once the fleet is established (16 MiB of growth after warm-up fails the run, so a per-request leak cannot hide in a long one),
+- resident memory stabilises once the fleet is established: growth after warm-up fails the run once it exceeds 4 MiB plus 24 KiB for every second measured, so the budget scales with the duration and a slow leak cannot hide in a long run,
 - descriptors return to their baseline once the fleet is closed,
 - `Drain()` reports nothing left and the run loop returns.
 
-Exit code is 0 on success, 1 on an assertion failure, 2 on a usage error. `stress.yml` runs both modes nightly.
+Exit code is 0 on success, 1 on an assertion failure, 2 on a usage error. `--body` and `--churn` apply to HTTP/1.1; `--h2` needs a build with `JSPRONET_HTTP2=ON`. `stress.yml` runs every profile as its own parallel job - HTTP/1.1 keep-alive, WebSocket echo, HTTP/2, 64 KiB responses and connection churn - in two cadences: a daily quick pass of five minutes per profile, and a weekly long run of 5 h 45 min (Linux) or 5 h 40 min (Windows IOCP and ASan) so it finishes under GitHub's six-hour job ceiling, build time included. Both cadences also run a Windows IOCP soak (HTTP and WebSocket) and an AddressSanitizer + UBSan soak at reduced fleet sizes, where resident growth is not asserted because the sanitizer quarantine inflates it - LeakSanitizer at exit and the descriptor and drain checks still apply. A manual dispatch defaults to the five-minute durations and can pass `fuzz_seconds` / `soak_seconds` for something in between.
 
 ### External security stress
 
@@ -1555,7 +1558,7 @@ Coverage runs in GitHub Actions on Ubuntu, with GCC 14, `--coverage` and gcovr:
 
 - `build.yml` runs on pushes to `master`, on tags and on demand. It builds and tests with coverage, uploads the report to [Codecov](https://codecov.io/gh/alx-home/JSProNet) and [SonarQube](https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d), and builds Release libraries with GCC 14, Clang 20, clang-cl and MSVC.
 - `pr-tests.yml` runs on pull requests to `master` and on demand: the same tests and Release builds, and a check that fails below 90 % line or 55 % branch coverage. For pull requests from this repository (not from forks), it also uploads to Codecov and publishes an HTML coverage report to GitHub Pages, linked in a pull request comment.
-- `stress.yml` runs nightly and on demand: the three fuzz targets for two minutes each under libFuzzer with ASan and UBSan, then two soak runs at 1000 HTTP and 500 WebSocket connections. Fuzz reproducers are uploaded as artifacts.
+- `stress.yml` runs daily at 03:17 UTC as a quick regression pass (five minutes per fuzz target and per soak profile, about fifteen minutes in total), and weekly on Saturday at 04:17 UTC as the long run of about six hours: the three fuzz targets for 5 h 50 min each under libFuzzer with ASan and UBSan (corpus cached between runs), and soaks for up to 5 h 45 min in parallel jobs - HTTP/1.1 at 1000 connections, WebSocket at 500, HTTP/2 at 500, 64 KiB responses and connection churn at 200, each as its own job so it fits under GitHub's six-hour limit. Windows IOCP (HTTP and WebSocket) and ASan + UBSan soaks run alongside at reduced fleet sizes at both cadences. A manual dispatch defaults to the quick durations. Fuzz reproducers are uploaded as per-target artifacts.
 
 The Linux jobs also run locally with [act](https://github.com/nektos/act) and Docker. For example, the pull request tests and the coverage check:
 

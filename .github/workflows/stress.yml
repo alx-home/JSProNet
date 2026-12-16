@@ -1,50 +1,88 @@
 name: Stress
 
-# Fuzzing and load staying green is not a per-push property: a fuzzer needs minutes to explore and a
-# soak needs a steady fleet before memory or descriptor behaviour means anything. Both therefore run
-# on a schedule and on demand, never on a pull request, so the normal pipeline keeps its runtime.
+# Fuzzing and load staying green is not a per-push property: a fuzzer needs hours to explore a
+# parser, and a soak needs a steady fleet for hours before memory or descriptor behaviour means
+# anything. Both therefore run on a schedule and on demand, never on a pull request, so the normal
+# pipeline keeps its runtime.
+#
+# Two schedules share this workflow:
+#   - daily (every day at 03:17 UTC): the quick regression check, five minutes per fuzz target and
+#     per soak profile - about fifteen minutes of wall clock for the whole run;
+#   - weekly (Saturday at 04:17 UTC): the long run, 5 h 50 min per fuzz target and up to 5 h 45 min
+#     per soak profile.
+#
+# GitHub terminates a hosted job after six hours, build time included. Every job is sized to stay
+# under that ceiling: each profile runs in its own matrix job, so the profiles run in parallel and
+# each gets almost the whole six hours, and the durations below leave room for checkout, tool
+# installation and compilation. A manual dispatch uses the quick durations and can pass larger ones.
 
 on:
   schedule:
-    # Nightly, off the hour so it does not queue behind every other cron on GitHub.
+    # Daily quick pass, off the hour so it does not queue behind every other cron.
     - cron: "17 3 * * *"
+    # Weekly long pass, an hour after the daily one so the two never overlap.
+    - cron: "17 4 * * 6"
   workflow_dispatch:
     inputs:
       fuzz_seconds:
-        description: Seconds each fuzz target runs
-        default: "120"
+        description: Seconds each fuzz target runs (21000 for the weekly long run)
+        default: "300"
       soak_seconds:
-        description: Seconds each soak run lasts
-        default: "60"
+        description: Seconds each soak profile runs (20700 for the weekly long run)
+        default: "300"
 
 permissions:
   contents: read
 
+# One group per schedule: a daily run only supersedes a pending daily one and a manual dispatch
+# never cancels the weekly long run that is in flight.
 concurrency:
-  group: stress-${{ github.workflow }}-${{ github.ref }}
+  group: stress-${{ github.workflow }}-${{ github.ref }}-${{ github.event.schedule || 'manual' }}
   cancel-in-progress: true
 
 jobs:
   fuzz:
-    name: Fuzz
+    name: Fuzz (${{ matrix.target }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 360
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - FuzzHttpRequestParser
+          - FuzzWebSocketHandshake
+          - FuzzWebSocketProtocol
 
     defaults:
       run:
         shell: bash
 
     env:
-      # Scheduled runs get a longer budget than a manual one: the point is to keep exploring.
-      FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '120' }}
+      # A scheduled run has no inputs, so it falls back to the same default the dispatch form
+      # shows. 21000 s is 5 h 50 min: checkout, setup and compiling one target take about three
+      # minutes, leaving a margin under GitHub's six-hour job ceiling.
+      FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || (github.event.schedule == '17 4 * * 6' && '21000' || '300') }}
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      # LibFuzzer writes every new input it discovers into the work directory. Without restoring
+      # that directory each run starts from the seed corpus alone and spends most of its budget
+      # re-exploring coverage earlier runs already found. The key is unique per run and per target
+      # so the cache is always written; restore-keys brings back that target's most recent corpus,
+      # and the action's post-job step saves the enlarged one.
+      - name: Restore fuzzing corpus
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: fuzz-work/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
 
       - name: Install build tools
         run: |
@@ -62,61 +100,71 @@ jobs:
             -DJSPRONET_BUILD_TESTS=OFF \
             -DJSPRONET_BUILD_FUZZERS=ON
 
-      - name: Build fuzz targets
+      - name: Build fuzz target
         run: |
           set -euo pipefail
-          cmake --build build-fuzz --target \
-            FuzzHttpRequestParser FuzzWebSocketHandshake FuzzWebSocketProtocol
+          cmake --build build-fuzz --target "${{ matrix.target }}"
 
-      - name: Run fuzz targets
+      - name: Run fuzz target
         run: |
           set -uo pipefail
 
           # libFuzzer exits non-zero and writes a reproducer when it finds a fault; the artifact
           # upload below is what makes that reproducer available without digging through the log.
-          mkdir -p fuzz-artifacts
+          work="fuzz-work/${{ matrix.target }}"
+          mkdir -p "$work" fuzz-artifacts
+          cp fuzz/corpus/* "$work"/ 2>/dev/null || true
+
+          echo "::group::${{ matrix.target }}"
           status=0
+          ./build-fuzz/"${{ matrix.target }}" \
+            -max_total_time="${FUZZ_SECONDS}" \
+            -artifact_prefix="${work}/crash-" \
+            "$work" || status=$?
+          echo "::endgroup::"
 
-          for target in FuzzHttpRequestParser FuzzWebSocketHandshake FuzzWebSocketProtocol; do
-            work="fuzz-work/${target}"
-            mkdir -p "$work"
-            cp fuzz/corpus/* "$work"/ 2>/dev/null || true
-
-            echo "::group::${target}"
-            ./build-fuzz/"$target" \
-              -max_total_time="${FUZZ_SECONDS}" \
-              -artifact_prefix="${work}/crash-" \
-              "$work" || status=1
-            echo "::endgroup::"
-
-            # Keep whatever the run discovered, so the next one starts further along.
-            find "$work" -name 'crash-*' -exec cp {} fuzz-artifacts/ \; 2>/dev/null || true
-          done
-
+          # Keep whatever the run discovered, so the next one starts further along.
+          find "$work" -name 'crash-*' -exec cp {} fuzz-artifacts/ \; 2>/dev/null || true
           exit "$status"
 
       - name: Upload reproducers
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: jspronet-fuzz-artifacts
+          name: jspronet-fuzz-artifacts-${{ matrix.target }}
           path: fuzz-artifacts
           if-no-files-found: ignore
           retention-days: 14
 
   soak:
-    name: Soak
+    name: Soak (${{ matrix.name }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 360
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: HTTP/1.1 keep-alive, 1000 connections
+            args: --connections 1000
+          - name: WebSocket echo, 500 connections
+            args: --connections 500 --ws
+          - name: HTTP/2, 500 connections
+            args: --connections 500 --h2
+          - name: Large responses, 200 connections x 64 KiB
+            args: --connections 200 --body 65536
+          - name: Connection churn, 200 connections
+            args: --connections 200 --churn
 
     defaults:
       run:
         shell: bash
 
     env:
-      SOAK_SECONDS: ${{ github.event.inputs.soak_seconds || '60' }}
+      # 20700 s is 5 h 45 min; about three minutes of checkout, setup and build stay well inside
+      # GitHub's six-hour job ceiling.
+      SOAK_SECONDS: ${{ github.event.inputs.soak_seconds || (github.event.schedule == '17 4 * * 6' && '20700' || '300') }}
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -140,6 +188,7 @@ jobs:
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=Release \
             -DJSPRONET_BUILD_TESTS=ON \
+            -DJSPRONET_HTTP2=ON \
             -DJSPROCPP_BUILD_TESTS=OFF
 
       - name: Build load harness
@@ -147,12 +196,139 @@ jobs:
           set -euo pipefail
           cmake --build build-soak --target transport_load
 
-      - name: HTTP soak, 1000 connections
+      - name: Run soak profile
         run: |
           set -euo pipefail
-          ./build-soak/transport_load --connections 1000 --duration "${SOAK_SECONDS}"
+          ./build-soak/transport_load ${{ matrix.args }} --duration "${SOAK_SECONDS}"
 
-      - name: WebSocket soak, 500 connections
+  soak-windows:
+    name: Soak Windows IOCP (${{ matrix.name }})
+    runs-on: windows-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: HTTP
+            args: --connections 300 --iocp
+          - name: WebSocket
+            args: --connections 300 --ws --iocp
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Ensure Ninja
+        shell: powershell
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+             choco install -y ninja --no-progress
+          }
+          ninja --version
+
+      - name: Configure Windows Release with cl.exe
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          if not defined VSINSTALL (
+            echo Visual Studio not found
+            exit /b 1
+          )
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build-soak-win -G "Ninja" ^
+            -DCMAKE_C_COMPILER=cl.exe ^
+            -DCMAKE_CXX_COMPILER=cl.exe ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DJSPRONET_BUILD_TESTS=ON ^
+            -DJSPROCPP_BUILD_TESTS=OFF
+
+      - name: Build load harness
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake --build build-soak-win --config Release --target transport_load
+
+      - name: Run soak over IOCP
+        shell: pwsh
+        env:
+          SOAK_SECONDS: ${{ github.event.inputs.soak_seconds || (github.event.schedule == '17 4 * * 6' && '20700' || '300') }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $seconds = [int]$env:SOAK_SECONDS
+          # The MSVC Release build takes longer than the Linux one; 20400 s (5 h 40 min) leaves
+          # twenty minutes for checkout, configure and compile inside the six-hour job ceiling.
+          if ($seconds -gt 20400) { $seconds = 20400 }
+          & .\build-soak-win\transport_load.exe ${{ matrix.args }} --duration $seconds
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  soak-sanitizers:
+    name: Soak ASan + UBSan (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: HTTP
+            args: --connections 200 --quiet
+          - name: WebSocket
+            args: --connections 100 --ws --quiet
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      SOAK_SECONDS: ${{ github.event.inputs.soak_seconds || (github.event.schedule == '17 4 * * 6' && '20700' || '300') }}
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install build tools
         run: |
           set -euo pipefail
-          ./build-soak/transport_load --connections 500 --duration "${SOAK_SECONDS}" --ws
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang libssl-dev
+
+      - name: Configure with ASan and UBSan
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-san -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DJSPRONET_BUILD_TESTS=ON \
+            -DJSPROCPP_BUILD_TESTS=OFF \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build load harness
+        run: |
+          set -euo pipefail
+          cmake --build build-san --target transport_load
+
+      # Sanitizers make every allocation and free slower and enlarge the working set, so this job
+      # drives a smaller fleet than the Release soak. Its purpose is to catch a memory error on the
+      # hot paths under sustained traffic, which the Release soak cannot see. Resident growth is
+      # not asserted under ASan because its quarantine inflates it; LeakSanitizer at exit and the
+      # descriptor and drain checks still apply.
+      - name: Run soak under sanitizers
+        env:
+          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1:quarantine_size_mb=32
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          set -euo pipefail
+          seconds="${SOAK_SECONDS}"
+          # 20400 s (5 h 40 min) leaves room for the sanitized build inside the six-hour ceiling.
+          if [ "${seconds}" -gt 20400 ]; then seconds=20400; fi
+          ./build-san/transport_load ${{ matrix.args }} --duration "${seconds}"

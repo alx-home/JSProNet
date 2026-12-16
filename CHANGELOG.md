@@ -80,9 +80,14 @@ pieces a production server needs. See *Migrating from 1.x* below.
   is honoured only when `-fsanitize=fuzzer` links, so a toolchain without the runtime (MSVC targets
   link against the Visual Studio sanitizer libraries instead) reports why it was skipped.
 - **Load and soak harness**: `transport_load` drives a server and a non-blocking client fleet over
-  loopback, in HTTP keep-alive or WebSocket echo mode, and asserts on served counts, metric
-  agreement, resident-memory stability, descriptor release and clean drain.
-- **`stress.yml`**: nightly fuzzing plus both soak modes, kept out of the pull-request path.
+  loopback - HTTP/1.1 keep-alive, WebSocket echo, HTTP/2 cleartext, large response bodies and
+  connection churn - and asserts on served counts, metric agreement, resident-memory stability
+  (budget proportional to the duration), descriptor release and clean drain.
+- **`stress.yml`**: a daily five-minute quick pass plus a weekly six-hour long run (each profile its
+  own parallel job, sized under GitHub's six-hour job ceiling, corpus cached between runs) covering
+  fuzzing for 5 h 50 min per target in the long run plus the soak profiles, a Windows IOCP soak and
+  a smaller ASan + UBSan soak, kept out of the pull-request path. A manual dispatch defaults to the
+  quick durations and can pass larger ones.
 - **External security stress suite**: `scripts/security-stress.sh` starts the new `security_server`
   target (a hardened HTTP/1.1 + h2c + WebSocket + static-files server) on loopback and points
   third-party tools at it - `h2spec`, `h2load`, `slowhttptest`, `websocat`, `nikto`, `nmap`, `curl`
@@ -118,6 +123,20 @@ pieces a production server needs. See *Migrating from 1.x* below.
 
 ### Fixed
 
+- **An HTTP/2 connection grew without bound with the number of requests it served.** The frame
+  scanner remembered every client stream identifier ever seen in a `std::set` to tell a trailer on
+  an opened stream from a backwards new stream identifier, so a long-lived connection accumulated
+  one tree node per request - several megabytes per minute under the HTTP/2 soak. Opened identifiers
+  are now kept as step-two ranges (one range for the sequential identifiers clients normally
+  allocate) with a per-connection cap.
+- **A shed connection released a slot it never held.** `Acceptor::Next()` already gives an
+  over-limit connection's slot back before handing it to `Server` to answer `503`; the session then
+  released it again at cleanup. Under real shedding `Connections()` collapsed toward zero and the
+  peer count fell below `max_per_peer_`, admitting connections that should have been refused.
+- **A `503` refusal could be lost to a connection reset.** The shed response was written and the
+  socket closed while the client's unread request was still in the receive buffer, which makes the
+  OS send RST instead of FIN and can discard the `503`; the socket now drains what already arrived,
+  bounded by a short deadline, before closing.
 - **Destroying the `Server` handle while a request was still in flight could abort the process
   with `std::system_error: Resource deadlock avoided`.** Detached sessions keep the shared server
   state alive; when the handle was already gone, a handler worker dropping the last reference ran
