@@ -14,7 +14,10 @@ name: Stress
 # GitHub terminates a hosted job after six hours, build time included. Every job is sized to stay
 # under that ceiling: each profile runs in its own matrix job, so the profiles run in parallel and
 # each gets almost the whole six hours, and the durations below leave room for checkout, tool
-# installation and compilation. A manual dispatch uses the quick durations and can pass larger ones.
+# installation and compilation. A manual dispatch picks one of three profiles:
+#   - quick:  5 min per fuzz target and soak profile, the same as the daily run;
+#   - long:   5 h 50 min per fuzz target and up to 5 h 45 min per soak profile, the weekly run;
+#   - custom: uses the fuzz_seconds / soak_seconds fields of the dispatch form.
 
 on:
   schedule:
@@ -24,15 +27,31 @@ on:
     - cron: "17 4 * * 6"
   workflow_dispatch:
     inputs:
+      profile:
+        description: Run length - quick (~15 min), long (~6 h), custom (use the two fields below)
+        type: choice
+        options:
+          - quick
+          - long
+          - custom
+        default: quick
       fuzz_seconds:
-        description: Seconds each fuzz target runs (21000 for the weekly long run)
+        description: Seconds each fuzz target runs when profile is custom
         default: "300"
       soak_seconds:
-        description: Seconds each soak profile runs (20700 for the weekly long run)
+        description: Seconds each soak profile runs when profile is custom
         default: "300"
 
 permissions:
   contents: read
+
+# Resolved once for every job. A scheduled run has no inputs: the Saturday cron is the long run and
+# the daily cron is the quick pass. 21000 s is 5 h 50 min and 20700 s is 5 h 45 min; the Windows
+# and sanitizer jobs clamp themselves lower, leaving room for checkout and compilation under
+# GitHub's six-hour job ceiling.
+env:
+  FUZZ_SECONDS: ${{ (inputs.profile == 'long' && '21000') || (inputs.profile == 'custom' && inputs.fuzz_seconds) || (github.event_name == 'schedule' && github.event.schedule == '17 4 * * 6' && '21000') || '300' }}
+  SOAK_SECONDS: ${{ (inputs.profile == 'long' && '20700') || (inputs.profile == 'custom' && inputs.soak_seconds) || (github.event_name == 'schedule' && github.event.schedule == '17 4 * * 6' && '20700') || '300' }}
 
 # One group per schedule: a daily run only supersedes a pending daily one and a manual dispatch
 # never cancels the weekly long run that is in flight.
@@ -58,12 +77,6 @@ jobs:
     defaults:
       run:
         shell: bash
-
-    env:
-      # A scheduled run has no inputs, so it falls back to the same default the dispatch form
-      # shows. 21000 s is 5 h 50 min: checkout, setup and compiling one target take about three
-      # minutes, leaving a margin under GitHub's six-hour job ceiling.
-      FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || (github.event.schedule == '17 4 * * 6' && '21000' || '300') }}
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -161,11 +174,6 @@ jobs:
       run:
         shell: bash
 
-    env:
-      # 20700 s is 5 h 45 min; about three minutes of checkout, setup and build stay well inside
-      # GitHub's six-hour job ceiling.
-      SOAK_SECONDS: ${{ github.event.inputs.soak_seconds || (github.event.schedule == '17 4 * * 6' && '20700' || '300') }}
-
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -255,8 +263,6 @@ jobs:
 
       - name: Run soak over IOCP
         shell: pwsh
-        env:
-          SOAK_SECONDS: ${{ github.event.inputs.soak_seconds || (github.event.schedule == '17 4 * * 6' && '20700' || '300') }}
         run: |
           $ErrorActionPreference = 'Stop'
           $seconds = [int]$env:SOAK_SECONDS
@@ -284,9 +290,6 @@ jobs:
     defaults:
       run:
         shell: bash
-
-    env:
-      SOAK_SECONDS: ${{ github.event.inputs.soak_seconds || (github.event.schedule == '17 4 * * 6' && '20700' || '300') }}
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4

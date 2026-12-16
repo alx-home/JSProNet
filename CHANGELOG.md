@@ -86,8 +86,8 @@ pieces a production server needs. See *Migrating from 1.x* below.
 - **`stress.yml`**: a daily five-minute quick pass plus a weekly six-hour long run (each profile its
   own parallel job, sized under GitHub's six-hour job ceiling, corpus cached between runs) covering
   fuzzing for 5 h 50 min per target in the long run plus the soak profiles, a Windows IOCP soak and
-  a smaller ASan + UBSan soak, kept out of the pull-request path. A manual dispatch defaults to the
-  quick durations and can pass larger ones.
+  a smaller ASan + UBSan soak, kept out of the pull-request path. A manual dispatch chooses a
+  `profile`: `quick`, `long`, or `custom` with its own `fuzz_seconds` / `soak_seconds`.
 - **External security stress suite**: `scripts/security-stress.sh` starts the new `security_server`
   target (a hardened HTTP/1.1 + h2c + WebSocket + static-files server) on loopback and points
   third-party tools at it - `h2spec`, `h2load`, `slowhttptest`, `websocat`, `nikto`, `nmap`, `curl`
