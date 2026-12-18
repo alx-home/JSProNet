@@ -26,6 +26,7 @@ SOFTWARE.
 
 #include <jspronet/http/HttpRequestParser.h>
 #include <jspronet/http/HttpResponseParser.h>
+#include <jspronet/websocket/WebSocketProtocol.h>
 
 #include <array>
 #include <cstdint>
@@ -42,6 +43,14 @@ namespace transport {
  */
 class WebSocketHandshake {
 public:
+   /** @brief Upgrade response bytes together with the extensions negotiated for the stream. */
+   struct AcceptResult {
+      /** @brief Complete HTTP 101 response to write to the client. */
+      std::string response_{};
+      /** @brief Negotiated compression parameters; disabled when no extension was agreed. */
+      WebSocketDeflate deflate_{};
+   };
+
    /**
     * @brief Validate an HTTP request and create its WebSocket upgrade response.
     *
@@ -52,6 +61,36 @@ public:
     * @throws std::runtime_error if the handshake is invalid or hashing fails.
     */
    [[nodiscard]] static std::string Accept(HttpRequest const& request);
+
+   /**
+    * @brief Validate a request, negotiate `permessage-deflate` and build the 101 response.
+    *
+    * When the client offers `permessage-deflate` and this build has zlib, the response accepts it
+    * with both `client_no_context_takeover` and `server_no_context_takeover`, so every message is
+    * self-contained; `server_max_window_bits` is honoured when the offer requests a smaller window.
+    * Any other extension offer is ignored, as RFC 6455 allows.
+    *
+    * @param request Parsed HTTP request.
+    *
+    * @return The response and the extension settings the stream must apply.
+    *
+    * @throws std::runtime_error if the handshake is invalid or hashing fails.
+    */
+   [[nodiscard]] static AcceptResult AcceptWithExtensions(HttpRequest const& request);
+
+   /**
+    * @brief Parse the `Sec-WebSocket-Extensions` header of a server response.
+    *
+    * @param response Parsed HTTP response to the client upgrade request.
+    *
+    * @return The negotiated compression settings, disabled when the header is absent.
+    *
+    * @throws TransportError with `ErrorCode::INVALID_UPGRADE` when the header is malformed or names
+    *         an extension or parameter the client did not offer.
+    */
+   [[nodiscard]] static WebSocketDeflate NegotiateClientExtensions(
+     HttpResponseMessage const& response
+   );
 
    /** @brief Client upgrade request and the random key needed to validate its response. */
    struct ClientRequest {
@@ -125,8 +164,21 @@ private:
    static void RecordKey(Upgrade& upgrade, std::string_view value);
    /** @brief Reject a request that misses a required upgrade header. */
    static void RequireCompleteUpgrade(Upgrade const& upgrade);
-   /** @brief Build the HTTP 101 response for a validated key. */
-   [[nodiscard]] static std::string AcceptResponse(std::string_view key);
+   /** @brief Build the HTTP 101 response for a validated key and optional extension header value.
+    */
+   [[nodiscard]] static std::string
+   AcceptResponse(std::string_view key, std::string_view extensions = {});
+   /**
+    * @brief Negotiate `permessage-deflate` from a client's `Sec-WebSocket-Extensions` value.
+    *
+    * @param offered Header value offered by the client.
+    * @param deflate Receives the settings when an offer is accepted.
+    *
+    * @return Value for the response `Sec-WebSocket-Extensions` header, empty when nothing is
+    *         accepted.
+    */
+   [[nodiscard]] static std::string
+   NegotiateServerExtensions(std::string_view offered, WebSocketDeflate& deflate);
    /** @brief Reject a client Host or target that would break the request line or headers. */
    static void RequireClientTarget(std::string_view host, std::string_view target);
    /** @brief Whether an extra header is one the handshake already owns. */

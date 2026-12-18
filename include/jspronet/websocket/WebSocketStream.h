@@ -49,7 +49,8 @@ public:
      UpgradeKey,
      std::shared_ptr<AsyncSocket> socket,
      std::string                  input,
-     WebSocketProtocol::Role      role = WebSocketProtocol::Role::SERVER
+     WebSocketProtocol::Role      role    = WebSocketProtocol::Role::SERVER,
+     WebSocketDeflate             deflate = {}
    );
    /** @brief Validate and write the upgrade, keeping already-received frame bytes for Read. */
    static WPromise<std::shared_ptr<WebSocketStream>>
@@ -64,6 +65,8 @@ public:
     * @param extra_headers Optional `Origin`/`Sec-WebSocket-Protocol` headers.
     * @param limits Size limits for the stream.
     * @param timeouts Deadlines used for the handshake response.
+    * @param permessage_deflate Offer the `permessage-deflate` extension when compiled in, and
+    *        enable it if the server accepts. Pass `false` for endpoints that mishandle it.
     *
     * @return Promise resolved with a client-role stream; leftover bytes after the 101 response are
     *         preserved as the first frame input.
@@ -72,9 +75,10 @@ public:
      std::shared_ptr<AsyncSocket>                     socket,
      std::string                                      host,
      std::string                                      target,
-     std::vector<std::pair<std::string, std::string>> extra_headers = {},
-     Limits                                           limits        = Limits::Default(),
-     Timeouts                                         timeouts      = Timeouts::Default()
+     std::vector<std::pair<std::string, std::string>> extra_headers      = {},
+     Limits                                           limits             = Limits::Default(),
+     Timeouts                                         timeouts           = Timeouts::Default(),
+     bool                                             permessage_deflate = true
    );
    /** @brief Read one complete message, or nullopt on peer close. Use one reader at a time. */
    WPromise<std::optional<std::string>> Read();
@@ -106,7 +110,8 @@ private:
      std::string                                      target,
      std::vector<std::pair<std::string, std::string>> extra_headers,
      Limits                                           limits,
-     Timeouts                                         timeouts
+     Timeouts                                         timeouts,
+     bool                                             permessage_deflate
    );
    /** @brief Keep the stream alive while waiting for messages and writing control frames. */
    static Promise<std::optional<std::string>> ReadImpl(std::shared_ptr<WebSocketStream> self);

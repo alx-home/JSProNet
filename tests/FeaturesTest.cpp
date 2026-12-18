@@ -153,15 +153,22 @@ SetSocketTimeout(transport::NativeSocket socket, int milliseconds) {
 class RawConnection {
 public:
    explicit RawConnection(std::uint16_t port) {
-      auto const socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(socket));
-      socket_ = socket;
-      SetSocketTimeout(socket_, 5000);
-
+      Open(AF_INET);
       sockaddr_in address{};
       address.sin_family      = AF_INET;
       address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       address.sin_port        = htons(port);
+      REQUIRE(connect(socket_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   }
+
+   /** @brief Connect to an IPv6 loopback or literal address. */
+   RawConnection(std::string_view literal, std::uint16_t port) {
+      Open(AF_INET6);
+      sockaddr_in6 address{};
+      address.sin6_family = AF_INET6;
+      address.sin6_port   = htons(port);
+      auto const text     = std::string{literal};
+      REQUIRE(inet_pton(AF_INET6, text.c_str(), &address.sin6_addr) == 1);
       REQUIRE(connect(socket_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
    }
 
@@ -247,6 +254,13 @@ private:
          value.remove_suffix(1);
       }
       return value;
+   }
+
+   void Open(int family) {
+      auto const socket = ::socket(family, SOCK_STREAM, IPPROTO_TCP);
+      REQUIRE(transport::SocketPlatform::Valid(socket));
+      socket_ = socket;
+      SetSocketTimeout(socket_, 5000);
    }
 
    void Fill() {
@@ -1066,3 +1080,52 @@ TEST_CASE("Schannel TLS engines secure HTTPS and WSS connections", "[features][t
    stream->Stop();
 }
 #endif
+
+TEST_CASE("A server listens on an IPv6 address", "[features][ipv6]") {
+   transport::ServerConfig config{};
+   config.port_           = 0;
+   config.listen_address_ = "::1";
+   auto server            = transport::Server::Create(config);
+   server->OnRequest([](transport::Server::Request const& request) {
+      return transport::HttpResponse::Text(
+        transport::Status::OK, "v6 " + std::string{request.Path()}
+      );
+   });
+   auto const        running = server->Run();
+   ServerGuard const guard{*server, running};
+
+   RawConnection connection{"::1", server->Port()};
+   connection.Send("GET /v6 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+   auto const response = connection.ReadResponse();
+   REQUIRE(response.starts_with("HTTP/1.1 200 OK"));
+   REQUIRE(ResponseBody(response) == "v6 /v6");
+}
+
+TEST_CASE("A dual-stack IPv6 wildcard listener accepts IPv4 and IPv6", "[features][ipv6]") {
+   transport::ServerConfig config{};
+   config.port_           = 0;
+   config.listen_address_ = "::";
+
+   std::shared_ptr<transport::Server> server{};
+   try {
+      server = transport::Server::Create(config);
+   } catch (std::exception const&) {
+      SKIP("IPv6 is not available on this host");
+   }
+
+   server->OnRequest([](transport::Server::Request const& request) {
+      return transport::HttpResponse::Text(
+        transport::Status::OK, "ok " + std::string{request.Path()}
+      );
+   });
+   auto const        running = server->Run();
+   ServerGuard const guard{*server, running};
+
+   RawConnection v6{"::1", server->Port()};
+   v6.Send("GET /v6 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+   REQUIRE(ResponseBody(v6.ReadResponse()) == "ok /v6");
+
+   RawConnection v4{server->Port()};
+   v4.Send("GET /v4 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+   REQUIRE(ResponseBody(v4.ReadResponse()) == "ok /v4");
+}

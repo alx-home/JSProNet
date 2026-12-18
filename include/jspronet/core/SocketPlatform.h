@@ -26,7 +26,9 @@ SOFTWARE.
 
 #include <jspronet/core/NativeSocket.h>
 #include <chrono>
+#include <cstdint>
 #include <span>
+#include <string_view>
 #include <utility>
 
 #ifdef _WIN32
@@ -184,6 +186,25 @@ public:
     * @throws std::system_error if creation, binding, or listening fails.
     */
    [[nodiscard]] static NativeSocket Listen(std::uint16_t port);
+
+   /**
+    * @brief Create and bind a nonblocking TCP listener on an IPv4 or IPv6 address literal.
+    *
+    * The family is chosen from @p address: `0.0.0.0` and `::` listen on every interface, and a
+    * specific address such as `127.0.0.1` or `::1` binds only that one. Binding the IPv6 wildcard
+    * `::` clears `IPV6_V6ONLY`, so the single listener accepts both IPv6 and IPv4-mapped clients
+    * (dual-stack) wherever the operating system supports it. Binding a specific IPv6 address sets
+    * `IPV6_V6ONLY`, since it cannot receive IPv4 traffic anyway.
+    *
+    * @param port Local port to bind, or 0 for an ephemeral port.
+    * @param address IPv4 dotted-quad or IPv6 colon-separated literal.
+    *
+    * @return Bound listener socket.
+    *
+    * @throws std::invalid_argument if @p address is not an IPv4 or IPv6 literal.
+    * @throws std::system_error if creation, binding, or listening fails.
+    */
+   [[nodiscard]] static NativeSocket Listen(std::uint16_t port, std::string_view address);
    /**
     * @brief Accept one nonblocking connection.
     *

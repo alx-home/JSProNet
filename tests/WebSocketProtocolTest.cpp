@@ -23,11 +23,13 @@ SOFTWARE.
 */
 
 #include <jspronet/websocket/WebSocketProtocol.h>
+#include <jspronet/core/Error.h>
 #include <jspronet/http/HttpRequestParser.h>
 #include <jspronet/websocket/WebSocketHandshake.h>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 #include <string>
+#include <vector>
 
 using namespace std::string_literals;
 
@@ -314,3 +316,138 @@ TEST_CASE("WebSocket framing accepts binary data and reports peer closure", "[tr
    REQUIRE(protocol.WantsInput());
    REQUIRE(protocol.TakeOutput().empty());
 }
+
+#if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
+TEST_CASE("WebSocket handshake negotiates permessage-deflate", "[transport][deflate]") {
+   transport::HttpRequest request;
+   request.method_  = transport::Method::GET;
+   request.major_   = 1;
+   request.minor_   = 1;
+   request.headers_ = {
+     {"Host", "server.example.com"},
+     {"Connection", "Upgrade"},
+     {"Upgrade", "websocket"},
+     {"Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="},
+     {"Sec-WebSocket-Version", "13"},
+     {"Sec-WebSocket-Extensions", "permessage-deflate"}
+   };
+
+   auto const accepted = transport::WebSocketHandshake::AcceptWithExtensions(request);
+   REQUIRE(accepted.deflate_.enabled_);
+   REQUIRE(accepted.deflate_.client_no_context_takeover_);
+   REQUIRE(accepted.deflate_.server_no_context_takeover_);
+   REQUIRE(
+     accepted.response_.find(
+       "Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover; "
+       "server_no_context_takeover\r\n"
+     )
+     != std::string::npos
+   );
+
+   // A window-size limit in the offer is echoed and honoured.
+   request.headers_.back().second = "permessage-deflate; server_max_window_bits=12";
+   auto const limited             = transport::WebSocketHandshake::AcceptWithExtensions(request);
+   REQUIRE(limited.deflate_.enabled_);
+   REQUIRE(limited.deflate_.server_max_window_bits_ == 12);
+   REQUIRE(
+     limited.response_.find(
+       "Sec-WebSocket-Extensions: permessage-deflate; server_max_window_bits=12; "
+       "client_no_context_takeover; server_no_context_takeover\r\n"
+     )
+     != std::string::npos
+   );
+
+   // Unknown parameters or other extensions are declined; the upgrade still succeeds without it.
+   for (auto const* offer :
+        {"permessage-deflate; unknown",
+         "permessage-deflate; server_max_window_bits=7",
+         "other-extension; x=1"}) {
+      request.headers_.back().second = offer;
+      auto const declined            = transport::WebSocketHandshake::AcceptWithExtensions(request);
+      REQUIRE_FALSE(declined.deflate_.enabled_);
+      REQUIRE(declined.response_.find("Sec-WebSocket-Extensions") == std::string::npos);
+   }
+
+   // A list containing one valid offer accepts it and ignores the rest.
+   request.headers_.back().second = "other-extension; x=1, permessage-deflate";
+   auto const listed              = transport::WebSocketHandshake::AcceptWithExtensions(request);
+   REQUIRE(listed.deflate_.enabled_);
+   REQUIRE(
+     listed.response_.find("Sec-WebSocket-Extensions: permessage-deflate") != std::string::npos
+   );
+
+   transport::HttpResponseMessage response{};
+   response.status_code_ = 101;
+   response.headers_     = {
+     {"Sec-WebSocket-Extensions",
+      "permessage-deflate; client_no_context_takeover; server_no_context_takeover"}
+   };
+   auto const client = transport::WebSocketHandshake::NegotiateClientExtensions(response);
+   REQUIRE(client.enabled_);
+   REQUIRE(client.client_no_context_takeover_);
+   REQUIRE(client.server_no_context_takeover_);
+
+   response.headers_.back().second = "permessage-deflate";
+   REQUIRE(transport::WebSocketHandshake::NegotiateClientExtensions(response).enabled_);
+
+   response.headers_.back().second = "permessage-deflate; bogus";
+   REQUIRE_THROWS_AS(
+     transport::WebSocketHandshake::NegotiateClientExtensions(response), transport::TransportError
+   );
+   response.headers_.back().second = "unsupported-extension";
+   REQUIRE_THROWS_AS(
+     transport::WebSocketHandshake::NegotiateClientExtensions(response), transport::TransportError
+   );
+}
+
+TEST_CASE("WebSocket framing compresses and decompresses messages", "[transport][deflate]") {
+   transport::WebSocketDeflate const config{
+     .enabled_                    = true,
+     .client_no_context_takeover_ = true,
+     .server_no_context_takeover_ = true,
+   };
+
+   transport::WebSocketProtocol server{transport::WebSocketProtocol::Role::SERVER};
+   transport::WebSocketProtocol client{transport::WebSocketProtocol::Role::CLIENT};
+   server.EnableDeflate(config);
+   client.EnableDeflate(config);
+
+   auto const payload = "hello permessage-deflate " + std::string(4096, 'a');
+
+   // Client -> server: the client masks and sets RSV1.
+   client.QueueText(payload);
+   auto const client_frame = client.TakeOutput();
+   REQUIRE((static_cast<std::uint8_t>(client_frame[0]) & 0x40) != 0);
+   REQUIRE(client_frame.size() < payload.size());
+   auto const received_by_server = server.Feed(std::span<char const>{client_frame});
+   REQUIRE(received_by_server.size() == 1);
+   REQUIRE(received_by_server[0] == payload);
+
+   // Server -> client, binary frame.
+   server.QueueBinary(payload);
+   auto const server_frame = server.TakeOutput();
+   REQUIRE((static_cast<std::uint8_t>(server_frame[0]) & 0x40) != 0);
+   REQUIRE((static_cast<std::uint8_t>(server_frame[0]) & 0x0f) == 0x02);
+   auto const received_by_client = client.Feed(std::span<char const>{server_frame});
+   REQUIRE(received_by_client.size() == 1);
+   REQUIRE(received_by_client[0] == payload);
+   REQUIRE(client.MessageTypes().size() == 1);
+   REQUIRE(client.MessageTypes()[0]);
+
+   // Several consecutive messages keep working with no context takeover.
+   for (int i = 0; i < 3; ++i) {
+      auto const text =
+        "message " + std::to_string(i) + std::string(static_cast<std::size_t>(i * 100), 'x');
+      server.QueueText(text);
+      auto const frame = server.TakeOutput();
+      auto const out   = client.Feed(std::span<char const>{frame});
+      REQUIRE(out.size() == 1);
+      REQUIRE(out[0] == text);
+   }
+
+   // A payload that is not valid DEFLATE is rejected rather than passed through.
+   // 0xc1: FIN + RSV1 + text, 0x02: one-byte payload (unmasked, from server to client role).
+   auto const bad = "\xc1\x02\xff\xff"s;
+   REQUIRE_THROWS_AS(client.Feed(std::span<char const>{bad}), std::runtime_error);
+}
+#endif

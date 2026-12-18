@@ -58,9 +58,13 @@ using ssize_t = SSIZE_T;
 #   include <nghttp2/nghttp2.h>
 
 #   include <array>
+#   include <condition_variable>
+#   include <map>
+#   include <mutex>
 #   include <optional>
 #   include <chrono>
 #   include <cstring>
+#   include <set>
 #   include <string>
 #   include <vector>
 
@@ -136,6 +140,20 @@ public:
       stream_id_ =
         nghttp2_submit_request(session_, nullptr, views.data(), views.size(), provider, this);
       REQUIRE(stream_id_ > 0);
+   }
+
+   /** @brief Identifier of the most recently queued request stream. */
+   [[nodiscard]] std::int32_t StreamId() const noexcept { return stream_id_; }
+
+   /** @brief Whether the response of @p stream_id ended. */
+   [[nodiscard]] bool IsFinished(std::int32_t stream_id) const noexcept {
+      return finished_streams_.contains(stream_id);
+   }
+
+   /** @brief Body received on one stream. */
+   [[nodiscard]] std::string StreamBody(std::int32_t stream_id) const {
+      auto const it = stream_bodies_.find(stream_id);
+      return it == stream_bodies_.end() ? std::string{} : it->second;
    }
 
    /** @brief Drain frames the session wants to send. */
@@ -252,13 +270,14 @@ private:
    static int OnData(
      nghttp2_session*,
      std::uint8_t,
-     std::int32_t,
+     std::int32_t        stream_id,
      std::uint8_t const* data,
      std::size_t         length,
      void*               user_data
    ) {
       auto& self = *static_cast<Client*>(user_data);
       self.body_.append(reinterpret_cast<char const*>(data), length);
+      self.stream_bodies_[stream_id].append(reinterpret_cast<char const*>(data), length);
 
       return 0;
    }
@@ -287,10 +306,12 @@ private:
 
       if (frame->hd.type == NGHTTP2_DATA && (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0) {
          self.done_ = true;
+         self.finished_streams_.insert(frame->hd.stream_id);
       }
 
       if (frame->hd.type == NGHTTP2_HEADERS && (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0) {
          self.done_ = true;
+         self.finished_streams_.insert(frame->hd.stream_id);
       }
 
       return 0;
@@ -298,6 +319,8 @@ private:
 
    nghttp2_session*                                 session_{nullptr};
    std::int32_t                                     stream_id_{0};
+   std::map<std::int32_t, std::string>              stream_bodies_{};
+   std::set<std::int32_t>                           finished_streams_{};
    std::string                                      status_{};
    std::string                                      body_{};
    std::vector<std::pair<std::string, std::string>> headers_{};
@@ -461,6 +484,60 @@ TEST_CASE("Two HTTP/2 requests multiplex over one connection", "[http2]") {
    RunExchange(*server, running, client, seen);
 
    REQUIRE(client.Status() == "200");
+}
+
+TEST_CASE("HTTP/2 streams of one connection execute in parallel on workers", "[http2]") {
+   // A slow handler on one stream must not hold up another stream of the same connection: each
+   // request is dispatched to the handler pool, so `/fast` completes while `/slow` is still waiting
+   // for it. A server that ran handlers sequentially on the connection would make `/slow` time out.
+   transport::ServerConfig config{};
+   config.port_    = 0;
+   config.threads_ = 4;
+
+   std::mutex              gate_mutex{};
+   std::condition_variable gate{};
+   bool                    fast_done{false};
+
+   auto server = transport::Server::Create(config);
+   server->OnRequest([&](transport::Server::Request const& request) {
+      if (request.Target() == "/slow") {
+         std::unique_lock lock{gate_mutex};
+         bool const       parallel = gate.wait_for(lock, std::chrono::seconds{5}, [&] {
+            return fast_done;
+         });
+         return transport::HttpResponse::Text(
+           parallel ? transport::Status::OK : transport::Status::INTERNAL_SERVER_ERROR,
+           parallel ? "slow" : "serial"
+         );
+      }
+
+      if (request.Target() == "/fast") {
+         {
+            std::scoped_lock lock{gate_mutex};
+            fast_done = true;
+         }
+         gate.notify_all();
+         return transport::HttpResponse::Text(transport::Status::OK, "fast");
+      }
+
+      return transport::HttpResponse::Text(transport::Status::NOT_FOUND, "?");
+   });
+
+   auto const running   = server->Run();
+   auto const authority = "localhost:" + std::to_string(server->Port());
+
+   Client client{};
+   client.Get("/slow", authority);
+   auto const slow_id = client.StreamId();
+   client.Get("/fast", authority);
+   auto const fast_id = client.StreamId();
+
+   RunExchange(*server, running, client, [&client, slow_id, fast_id] {
+      return client.IsFinished(slow_id) && client.IsFinished(fast_id);
+   });
+
+   REQUIRE(client.StreamBody(fast_id) == "fast");
+   REQUIRE(client.StreamBody(slow_id) == "slow");
 }
 
 TEST_CASE("An HTTP/2 response is compressed like an HTTP/1.1 one", "[http2]") {

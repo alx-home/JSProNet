@@ -308,7 +308,11 @@ struct Server::State {
           config_.clock_
         }
       , readiness_{BuildPollers(config_)}
-      , acceptor_{accept_readiness_, SocketPlatform::Listen(config_.port_), config_.policy_} {
+      , acceptor_{
+          accept_readiness_,
+          SocketPlatform::Listen(config_.port_, config_.listen_address_),
+          config_.policy_
+        } {
 #if JSPRONET_HAS_IOCP
       if (config_.proactor_threads_ > 0) {
          proactor_ = MakeIocpProactor(config_.proactor_threads_);
@@ -518,6 +522,30 @@ struct Server::State {
       return connections_.size();
    }
 
+   /**
+    * @brief Answer one HTTP/2 request; called on a handler worker, not on the connection's loop.
+    *
+    * @param request Request assembled by the HTTP/2 driver.
+    *
+    * @return The handler's response, or the client error the authority check produced.
+    */
+   HttpResponse HandleHttp2(HttpRequest const& request) const {
+      try {
+         // The same authority check as the HTTP/1.1 path: HTTP/2 carries it as `:authority`,
+         // which the driver turns into a `Host` header. nghttp2 already resets a stream that omits
+         // or empties the pseudo-header, so this runs as defence in depth - it is what still holds
+         // if that validation is ever switched off.
+         ValidateHost(request, config_.allowed_hosts_);
+      } catch (TransportError const& error) {
+         return HttpResponse::Text(
+           StatusFor(error.Code()).value_or(Status::BAD_REQUEST), error.what()
+         );
+      }
+
+      return on_request_ ? on_request_(Server::Request{request, nullptr, 0})
+                         : HttpResponse::Text(Status::NOT_FOUND, "Not Found");
+   }
+
    std::atomic<bool> stopping_{false};
    std::atomic<bool> drained_{false};
 };
@@ -585,7 +613,7 @@ Server::Request::ReadBody() noexcept(false) {
 Server::Server(ServerConfig config) {
    state_ = std::make_shared<State>(std::move(config));
 
-   sockaddr_in address{};
+   sockaddr_storage address{};
 #ifdef _WIN32
    int length = sizeof(address);
 #else
@@ -595,7 +623,11 @@ Server::Server(ServerConfig config) {
    if (
      getsockname(state_->acceptor_.Handle(), reinterpret_cast<sockaddr*>(&address), &length) == 0
    ) {
-      port_ = ntohs(address.sin_port);
+      if (address.ss_family == AF_INET6) {
+         port_ = ntohs(reinterpret_cast<sockaddr_in6*>(&address)->sin6_port);
+      } else {
+         port_ = ntohs(reinterpret_cast<sockaddr_in*>(&address)->sin_port);
+      }
    }
 }
 
@@ -712,7 +744,7 @@ Server::ServeImpl(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
   bool                         over_limit,
-  std::uint32_t                peer
+  PeerKey                      peer
 ) noexcept(false) {
    // A connection the acceptor shed never held a slot: `Acceptor::Next()` gave it back before
    // handing the socket over to be answered with 503. Releasing it again when this session ends
@@ -761,21 +793,23 @@ Server::ServeImpl(
          } else if (StartsWithHttp2Preface(pending)) {
             co_await ServeHttp2(
               socket,
-              [state](HttpRequest const& request) {
-                 // The same authority check as the HTTP/1.1 path: HTTP/2 carries it as
-                 // `:authority`, which the driver turns into a `Host` header. nghttp2 already
-                 // resets a stream that omits or empties the pseudo-header, so this runs as defence
-                 // in depth - it is what still holds if that validation is ever switched off.
+              // Each stream's handler runs on a handler-pool worker, so multiplexed requests on one
+              // connection execute in parallel and a slow handler cannot stall the others.
+              [state](HttpRequest const& request) -> WPromise<HttpResponse> {
+                 auto [promise, resolve, reject] = Promise<HttpResponse>::Create();
                  try {
-                    ValidateHost(request, state->config_.allowed_hosts_);
-                 } catch (TransportError const& error) {
-                    return HttpResponse::Text(
-                      StatusFor(error.Code()).value_or(Status::BAD_REQUEST), error.what()
-                    );
+                    state->DispatchCompletion([state, request, resolve, reject]() mutable {
+                       try {
+                          (*resolve)(state->HandleHttp2(request));
+                       } catch (...) {
+                          (*reject)(std::current_exception());
+                       }
+                    });
+                 } catch (...) {
+                    (*reject)(std::current_exception());
                  }
 
-                 return state->on_request_ ? state->on_request_(Request{request, nullptr, 0})
-                                           : HttpResponse::Text(Status::NOT_FOUND, "Not Found");
+                 return promise;
               },
               state->config_.limits_,
               state->config_.compression_,
@@ -1249,7 +1283,7 @@ Server::StartSession(
   std::shared_ptr<State> state,
   NativeSocket           handle,
   bool                   over_limit,
-  std::uint32_t          peer
+  PeerKey                peer
 ) noexcept(false) {
    auto task = [state = std::move(state), handle, over_limit, peer]() mutable {
       return StartSessionBody(std::move(state), handle, over_limit, peer);
@@ -1263,7 +1297,7 @@ Server::StartSessionBody(
   std::shared_ptr<State> state,
   NativeSocket           handle,
   bool                   over_limit,
-  std::uint32_t          peer
+  PeerKey                peer
 ) noexcept(false) {
    // The transport decides what the connection actually is. With a completion port the socket is
    // associated with it and every read and write is posted; the TLS engine then decorates that

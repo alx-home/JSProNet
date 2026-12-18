@@ -24,6 +24,7 @@ SOFTWARE.
 
 #pragma once
 
+#include <jspronet/core/Acceptor.h>
 #include <jspronet/core/AsyncSocket.h>
 #include <jspronet/http/Compression.h>
 #include <jspronet/core/Config.h>
@@ -78,6 +79,16 @@ using AccessLog = std::function<void(ExchangeResult const&, HttpRequest const&)>
 struct ServerConfig {
    /** @brief Port to listen on; `0` picks an ephemeral port. */
    std::uint16_t port_{8080};
+   /**
+    * @brief Address literal the listener binds to: an IPv4 dotted quad or an IPv6 literal.
+    *
+    * `0.0.0.0` (the default) listens on every IPv4 interface. `::` listens on every IPv6 interface
+    * and, because the listener clears `IPV6_V6ONLY`, also accepts IPv4-mapped clients (dual-stack)
+    * where the operating system supports it. `127.0.0.1` or `::1` restrict the server to loopback.
+    *
+    * @throws std::invalid_argument from `Server::Create` if the value is not an IP literal.
+    */
+   std::string listen_address_{"0.0.0.0"};
    /** @brief Size limits applied per connection. */
    Limits limits_{Limits::Default()};
    /** @brief Deadlines applied to each connection phase. */
@@ -511,7 +522,7 @@ private:
      std::shared_ptr<State> state,
      NativeSocket           handle,
      bool                   over_limit,
-     std::uint32_t          peer
+     PeerKey          peer
    ) noexcept(false);
 
    /** @brief Coroutine body of `StartSession`, split for the usual `WPromise` reason. */
@@ -519,7 +530,7 @@ private:
      std::shared_ptr<State> state,
      NativeSocket           handle,
      bool                   over_limit,
-     std::uint32_t          peer
+     PeerKey          peer
    ) noexcept(false);
 
    /** @brief Result of one request/response exchange on a keep-alive connection. */
@@ -548,7 +559,7 @@ private:
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
      bool                         over_limit,
-     std::uint32_t                peer
+     PeerKey                peer
    ) noexcept(false);
 
    /**

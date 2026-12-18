@@ -28,21 +28,50 @@ SOFTWARE.
 #include <jspronet/core/Error.h>
 #include <jspronet/http/HttpResponseParser.h>
 
+#include <algorithm>
 #include <cassert>
 #include <stdexcept>
 #include <utility>
 
 namespace transport {
+namespace {
+
+/** @brief Case-insensitive comparison of two HTTP header names. */
+bool
+SameHeaderName(std::string_view left, std::string_view right) {
+   if (left.size() != right.size()) {
+      return false;
+   }
+
+   for (std::size_t i = 0; i < left.size(); ++i) {
+      auto const lower = [](char value) {
+         return value >= 'A' && value <= 'Z' ? static_cast<char>(value + ('a' - 'A')) : value;
+      };
+
+      if (lower(left[i]) != lower(right[i])) {
+         return false;
+      }
+   }
+
+   return true;
+}
+
+}  // namespace
 
 WebSocketStream::WebSocketStream(
   UpgradeKey,
   std::shared_ptr<AsyncSocket> socket,
   std::string                  input,
-  WebSocketProtocol::Role      role
+  WebSocketProtocol::Role      role,
+  WebSocketDeflate             deflate
 )
    : socket_(std::move(socket))
    , protocol_(role)
-   , initial_input_(std::move(input)) {}
+   , initial_input_(std::move(input)) {
+   if (deflate.enabled_) {
+      protocol_.EnableDeflate(deflate);
+   }
+}
 
 WPromise<std::shared_ptr<WebSocketStream>>
 WebSocketStream::Connect(
@@ -51,21 +80,24 @@ WebSocketStream::Connect(
   std::string                                      target,
   std::vector<std::pair<std::string, std::string>> extra_headers,
   Limits                                           limits,
-  Timeouts                                         timeouts
+  Timeouts                                         timeouts,
+  bool                                             permessage_deflate
 ) {
    return WPromise<std::shared_ptr<WebSocketStream>>{[socket        = std::move(socket),
                                                       host          = std::move(host),
                                                       target        = std::move(target),
                                                       extra_headers = std::move(extra_headers),
                                                       limits,
-                                                      timeouts]() mutable {
+                                                      timeouts,
+                                                      permessage_deflate]() mutable {
       return ConnectImpl(
         std::move(socket),
         std::move(host),
         std::move(target),
         std::move(extra_headers),
         limits,
-        timeouts
+        timeouts,
+        permessage_deflate
       );
    }};
 }
@@ -77,8 +109,24 @@ WebSocketStream::ConnectImpl(
   std::string                                      target,
   std::vector<std::pair<std::string, std::string>> extra_headers,
   Limits                                           limits,
-  Timeouts                                         timeouts
+  Timeouts                                         timeouts,
+  bool                                             permessage_deflate
 ) {
+#if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
+   if (permessage_deflate) {
+      bool const custom =
+        std::any_of(extra_headers.begin(), extra_headers.end(), [](auto const& header) {
+           return SameHeaderName(header.first, "Sec-WebSocket-Extensions");
+        });
+
+      if (!custom) {
+         extra_headers.emplace_back("Sec-WebSocket-Extensions", "permessage-deflate");
+      }
+   }
+#else
+   static_cast<void>(permessage_deflate);
+#endif
+
    auto request = WebSocketHandshake::BuildClientRequest(host, target, std::move(extra_headers));
    socket->SetReadDeadline(timeouts.header_);
 
@@ -107,16 +155,21 @@ WebSocketStream::ConnectImpl(
 
       socket->SetReadDeadline(Duration::zero());
       WebSocketHandshake::ValidateClientResponse(parser.Response(), request.key_);
+      auto const deflate = WebSocketHandshake::NegotiateClientExtensions(parser.Response());
+
+      auto stream = std::make_shared<WebSocketStream>(
+        UpgradeKey{},
+        std::move(socket),
+        std::move(leftover),
+        WebSocketProtocol::Role::CLIENT,
+        deflate
+      );
+      co_return stream;
    } catch (...) {
       socket->SetReadDeadline(Duration::zero());
       socket->Stop();
       throw;
    }
-
-   auto stream = std::make_shared<WebSocketStream>(
-     UpgradeKey{}, std::move(socket), std::move(leftover), WebSocketProtocol::Role::CLIENT
-   );
-   co_return stream;
 }
 
 WPromise<std::shared_ptr<WebSocketStream>>
@@ -129,12 +182,16 @@ WebSocketStream::Accept(std::shared_ptr<AsyncSocket> socket, HttpRequest request
 
 Promise<std::shared_ptr<WebSocketStream>>
 WebSocketStream::AcceptImpl(std::shared_ptr<AsyncSocket> socket, HttpRequest request) {
-   auto response = WebSocketHandshake::Accept(request);
-   auto stream   = std::make_shared<WebSocketStream>(
-     UpgradeKey{}, std::move(socket), std::move(request.remaining_)
+   auto negotiated = WebSocketHandshake::AcceptWithExtensions(request);
+   auto stream     = std::make_shared<WebSocketStream>(
+     UpgradeKey{},
+     std::move(socket),
+     std::move(request.remaining_),
+     WebSocketProtocol::Role::SERVER,
+     negotiated.deflate_
    );
 
-   co_await stream->socket_->Write(std::move(response));
+   co_await stream->socket_->Write(std::move(negotiated.response_));
    co_return stream;
 }
 

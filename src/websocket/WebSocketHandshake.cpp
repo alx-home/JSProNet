@@ -29,6 +29,7 @@ SOFTWARE.
 
 #include <array>
 #include <cstdint>
+#include <optional>
 
 #ifdef _WIN32
 #   include <windows.h>
@@ -39,6 +40,159 @@ SOFTWARE.
 #endif
 
 namespace transport {
+namespace {
+
+/** @brief Strip optional whitespace from a header token. */
+std::string_view
+TrimToken(std::string_view value) {
+   auto const begin = value.find_first_not_of(" \t");
+   if (begin == std::string_view::npos) {
+      return {};
+   }
+
+   auto const end = value.find_last_not_of(" \t");
+   return value.substr(begin, end - begin + 1);
+}
+
+/** @brief Case-insensitive equality of two ASCII tokens. */
+bool
+SameToken(std::string_view left, std::string_view right) {
+   if (left.size() != right.size()) {
+      return false;
+   }
+
+   for (std::size_t i = 0; i < left.size(); ++i) {
+      auto const lower = [](char value) {
+         return value >= 'A' && value <= 'Z' ? static_cast<char>(value + ('a' - 'A')) : value;
+      };
+
+      if (lower(left[i]) != lower(right[i])) {
+         return false;
+      }
+   }
+
+   return true;
+}
+
+/** @brief Split a comma- or semicolon-separated header into its raw pieces. */
+std::vector<std::string_view>
+SplitHeader(std::string_view value, char separator) {
+   std::vector<std::string_view> parts{};
+   for (;;) {
+      auto const position = value.find(separator);
+      if (position == std::string_view::npos) {
+         parts.push_back(value);
+         return parts;
+      }
+
+      parts.push_back(value.substr(0, position));
+      value.remove_prefix(position + 1);
+   }
+}
+
+/** @brief Parse a `*_max_window_bits` value: a decimal window size from 9 to 15. */
+std::optional<std::uint8_t>
+ParseWindowBits(std::string_view value) {
+   if (value.empty() || value.size() > 2) {
+      return std::nullopt;
+   }
+
+   unsigned number = 0;
+   for (auto const character : value) {
+      if (character < '0' || character > '9') {
+         return std::nullopt;
+      }
+
+      number = number * 10 + static_cast<unsigned>(character - '0');
+   }
+
+   if (number < 9 || number > 15) {
+      return std::nullopt;
+   }
+
+   return static_cast<std::uint8_t>(number);
+}
+
+struct DeflateOffer {
+   bool             valid_{false};
+   bool             explicit_server_bits_{false};
+   WebSocketDeflate deflate_{};
+};
+
+/** @brief Parse one `permessage-deflate` offer from a client's extension header. */
+DeflateOffer
+ParseDeflateOffer(std::string_view offer) {
+   DeflateOffer result{};
+   auto const   pieces = SplitHeader(offer, ';');
+   if (pieces.empty() || !SameToken(TrimToken(pieces[0]), "permessage-deflate")) {
+      return result;
+   }
+
+   WebSocketDeflate deflate{};
+   deflate.enabled_                    = true;
+   deflate.client_no_context_takeover_ = true;
+   deflate.server_no_context_takeover_ = true;
+
+   bool seen_server_no_takeover = false;
+   bool seen_client_no_takeover = false;
+   bool seen_server_bits        = false;
+   bool seen_client_bits        = false;
+
+   for (std::size_t i = 1; i < pieces.size(); ++i) {
+      auto const parameter = TrimToken(pieces[i]);
+      if (parameter.empty()) {
+         return result;
+      }
+
+      auto const equals = parameter.find('=');
+      auto const name =
+        TrimToken(equals == std::string_view::npos ? parameter : parameter.substr(0, equals));
+      bool const has_value = equals != std::string_view::npos;
+      auto const value = has_value ? TrimToken(parameter.substr(equals + 1)) : std::string_view{};
+
+      if (SameToken(name, "server_no_context_takeover")) {
+         if (has_value || seen_server_no_takeover) {
+            return result;
+         }
+         seen_server_no_takeover = true;
+      } else if (SameToken(name, "client_no_context_takeover")) {
+         if (has_value || seen_client_no_takeover) {
+            return result;
+         }
+         seen_client_no_takeover = true;
+      } else if (SameToken(name, "server_max_window_bits")) {
+         if (!has_value || seen_server_bits) {
+            return result;
+         }
+
+         auto const bits = ParseWindowBits(value);
+         if (!bits) {
+            return result;
+         }
+
+         seen_server_bits                = true;
+         deflate.server_max_window_bits_ = *bits;
+      } else if (SameToken(name, "client_max_window_bits")) {
+         if (seen_client_bits) {
+            return result;
+         }
+
+         seen_client_bits = true;
+         if (has_value && !ParseWindowBits(value)) {
+            return result;
+         }
+      } else {
+         return result;
+      }
+   }
+
+   result.valid_                = true;
+   result.explicit_server_bits_ = seen_server_bits;
+   result.deflate_              = deflate;
+   return result;
+}
+
+}  // namespace
 
 void
 WebSocketHandshake::RequireUpgradeRequest(HttpRequest const& request) {
@@ -106,15 +260,28 @@ WebSocketHandshake::RequireCompleteUpgrade(Upgrade const& upgrade) {
 }
 
 std::string
-WebSocketHandshake::AcceptResponse(std::string_view key) {
-   auto const digest = Digest(std::string{key} + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-   return "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-          "Sec-WebSocket-Accept: "
-          + Base64(digest) + "\r\n\r\n";
+WebSocketHandshake::AcceptResponse(std::string_view key, std::string_view extensions) {
+   auto const  digest = Digest(std::string{key} + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+   std::string response =
+     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+     "Sec-WebSocket-Accept: "
+     + Base64(digest) + "\r\n";
+
+   if (!extensions.empty()) {
+      response.append("Sec-WebSocket-Extensions: ").append(extensions).append("\r\n");
+   }
+
+   response.append("\r\n");
+   return response;
 }
 
 std::string
 WebSocketHandshake::Accept(HttpRequest const& request) {
+   return AcceptWithExtensions(request).response_;
+}
+
+WebSocketHandshake::AcceptResult
+WebSocketHandshake::AcceptWithExtensions(HttpRequest const& request) {
    RequireUpgradeRequest(request);
 
    Upgrade upgrade{};
@@ -125,7 +292,136 @@ WebSocketHandshake::Accept(HttpRequest const& request) {
 
    RequireCompleteUpgrade(upgrade);
 
-   return AcceptResponse(upgrade.key_);
+   AcceptResult result{};
+   std::string  extensions{};
+   if (auto const offered = request.Get(Header::SEC_WEB_SOCKET_EXTENSIONS)) {
+      extensions = NegotiateServerExtensions(*offered, result.deflate_);
+   }
+
+   result.response_ = AcceptResponse(upgrade.key_, extensions);
+   return result;
+}
+
+std::string
+WebSocketHandshake::NegotiateServerExtensions(std::string_view offered, WebSocketDeflate& deflate) {
+#if !(defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE)
+   static_cast<void>(offered);
+   static_cast<void>(deflate);
+   return {};
+#else
+   for (auto const candidate : SplitHeader(offered, ',')) {
+      auto const offer = ParseDeflateOffer(TrimToken(candidate));
+      if (!offer.valid_) {
+         continue;
+      }
+
+      // Both sides reset their compressor for every message: self-contained frames are simpler to
+      // reason about and cost little for the short messages a control socket carries.
+      std::string response{"permessage-deflate"};
+      if (offer.explicit_server_bits_) {
+         response.append("; server_max_window_bits=")
+           .append(std::to_string(offer.deflate_.server_max_window_bits_));
+      }
+
+      response.append("; client_no_context_takeover; server_no_context_takeover");
+      deflate = offer.deflate_;
+      return response;
+   }
+
+   return {};
+#endif
+}
+
+WebSocketDeflate
+WebSocketHandshake::NegotiateClientExtensions(HttpResponseMessage const& response) {
+   WebSocketDeflate deflate{};
+   auto const       header = response.Get(Header::SEC_WEB_SOCKET_EXTENSIONS);
+   if (!header) {
+      return deflate;
+   }
+
+#if !(defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE)
+   throw TransportError{
+     ErrorCode::INVALID_UPGRADE, "Server selected an unsupported WebSocket extension"
+   };
+#else
+   auto const offers = SplitHeader(*header, ',');
+   if (offers.size() != 1) {
+      throw TransportError{ErrorCode::INVALID_UPGRADE, "Invalid WebSocket extension response"};
+   }
+
+   auto const pieces = SplitHeader(TrimToken(offers[0]), ';');
+   if (pieces.empty() || !SameToken(TrimToken(pieces[0]), "permessage-deflate")) {
+      throw TransportError{
+        ErrorCode::INVALID_UPGRADE, "Server selected an unsupported WebSocket extension"
+      };
+   }
+
+   deflate.enabled_             = true;
+   bool seen_server_no_takeover = false;
+   bool seen_client_no_takeover = false;
+   bool seen_server_bits        = false;
+   bool seen_client_bits        = false;
+
+   for (std::size_t i = 1; i < pieces.size(); ++i) {
+      auto const parameter = TrimToken(pieces[i]);
+      auto const invalid   = [&]() -> WebSocketDeflate {
+         throw TransportError{ErrorCode::INVALID_UPGRADE, "Invalid WebSocket extension response"};
+      };
+      if (parameter.empty()) {
+         return invalid();
+      }
+
+      auto const equals = parameter.find('=');
+      auto const name =
+        TrimToken(equals == std::string_view::npos ? parameter : parameter.substr(0, equals));
+      bool const has_value = equals != std::string_view::npos;
+      auto const value = has_value ? TrimToken(parameter.substr(equals + 1)) : std::string_view{};
+
+      if (SameToken(name, "server_no_context_takeover")) {
+         if (has_value || seen_server_no_takeover) {
+            return invalid();
+         }
+         seen_server_no_takeover             = true;
+         deflate.server_no_context_takeover_ = true;
+      } else if (SameToken(name, "client_no_context_takeover")) {
+         if (has_value || seen_client_no_takeover) {
+            return invalid();
+         }
+
+         seen_client_no_takeover             = true;
+         deflate.client_no_context_takeover_ = true;
+      } else if (SameToken(name, "server_max_window_bits")) {
+         if (!has_value || seen_server_bits) {
+            return invalid();
+         }
+
+         auto const bits = ParseWindowBits(value);
+         if (!bits) {
+            return invalid();
+         }
+
+         seen_server_bits                = true;
+         deflate.server_max_window_bits_ = *bits;
+      } else if (SameToken(name, "client_max_window_bits")) {
+         if (!has_value || seen_client_bits) {
+            return invalid();
+         }
+
+         auto const bits = ParseWindowBits(value);
+         if (!bits) {
+            return invalid();
+         }
+
+         seen_client_bits                = true;
+         deflate.client_max_window_bits_ = *bits;
+      } else {
+         return invalid();
+      }
+   }
+
+   return deflate;
+#endif
 }
 
 void

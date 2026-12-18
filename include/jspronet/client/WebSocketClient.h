@@ -47,11 +47,14 @@ struct WebSocketClientOptions {
    std::shared_ptr<IClientTlsEngine> tls_{MakeNullClientTlsEngine()};
    /** @brief Extra handshake headers, such as `Origin` or `Sec-WebSocket-Protocol`. */
    std::vector<std::pair<std::string, std::string>> headers_{};
+   /** @brief Offer `permessage-deflate` during the upgrade and use it when accepted. */
+   bool permessage_deflate_{true};
    /** @brief Budget for one TCP connect attempt. */
    Duration connect_timeout_{30'000};
 };
 
-/** @brief Convenience facade that dials `ws://`/`wss://` and returns a connected WebSocket stream. */
+/** @brief Convenience facade that dials `ws://`/`wss://` and returns a connected WebSocket stream.
+ */
 class WebSocketClient {
 public:
    /**
@@ -63,11 +66,8 @@ public:
     *
     * @return Promise resolved with a client-role `WebSocketStream`.
     */
-   [[nodiscard]] static WPromise<std::shared_ptr<WebSocketStream>> Connect(
-     SocketReadiness&       readiness,
-     Url                    url,
-     WebSocketClientOptions options = {}
-   );
+   [[nodiscard]] static WPromise<std::shared_ptr<WebSocketStream>>
+   Connect(SocketReadiness& readiness, Url url, WebSocketClientOptions options = {});
 };
 
 }  // namespace transport

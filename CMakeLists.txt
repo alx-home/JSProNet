@@ -150,6 +150,39 @@ if(JSPRONET_BROTLI)
     set(JSPRONET_COMPRESSION_ENABLED ON)
 endif()
 
+# --- WebSocket compression (permessage-deflate, RFC 7692) ------------------------------------
+#
+# Compression of WebSocket messages uses raw DEFLATE, which zlib already provides. A build that
+# enables response compression already has a zlib target; a minimal build that still wants
+# permessage-deflate finds a system zlib or fetches the reference implementation.
+option(JSPRONET_WS_DEFLATE "Enable WebSocket permessage-deflate (RFC 7692) when zlib is available" ON)
+set(JSPRONET_WS_DEFLATE_ENABLED OFF)
+if(JSPRONET_WS_DEFLATE)
+    if(NOT JSPRONET_ZLIB_PROVIDED)
+        find_package(ZLIB QUIET)
+        if(ZLIB_FOUND)
+            set(JSPRONET_ZLIB_TARGET ZLIB::ZLIB)
+            set(JSPRONET_ZLIB_PROVIDED ON)
+        else()
+            FetchContent_Declare(zlib_ref
+                GIT_REPOSITORY https://github.com/madler/zlib.git
+                GIT_TAG v1.3.1 GIT_SHALLOW TRUE)
+            set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "Enable Zlib Examples")
+            set(BUILD_SHARED_LIBS OFF)
+            FetchContent_MakeAvailable(zlib_ref)
+            if(TARGET zlibstatic)
+                set(JSPRONET_ZLIB_TARGET zlibstatic)
+            else()
+                set(JSPRONET_ZLIB_TARGET zlib)
+            endif()
+            set(JSPRONET_ZLIB_PROVIDED ON)
+        endif()
+    endif()
+    if(JSPRONET_ZLIB_PROVIDED)
+        set(JSPRONET_WS_DEFLATE_ENABLED ON)
+    endif()
+endif()
+
 # --- HTTP/2 -----------------------------------------------------------------------------------
 #
 # nghttp2 owns the protocol: HPACK, stream state, flow control, CONTINUATION handling and the
@@ -325,6 +358,14 @@ if(JSPRONET_BROTLI)
     target_compile_definitions(JSProNet PRIVATE JSPRONET_HAS_BROTLI=1)
 else()
     target_compile_definitions(JSProNet PRIVATE JSPRONET_HAS_BROTLI=0)
+endif()
+
+if(JSPRONET_WS_DEFLATE_ENABLED)
+    target_link_libraries(JSProNet PRIVATE ${JSPRONET_ZLIB_TARGET})
+    target_compile_definitions(JSProNet PUBLIC JSPRONET_HAS_WS_DEFLATE=1)
+    message(STATUS "JSProNet: WebSocket permessage-deflate enabled")
+else()
+    target_compile_definitions(JSProNet PUBLIC JSPRONET_HAS_WS_DEFLATE=0)
 endif()
 
 if(JSPRONET_HTTP2)

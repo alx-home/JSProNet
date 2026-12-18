@@ -24,6 +24,12 @@ SOFTWARE.
 
 #pragma once
 
+#if !defined(JSPRONET_HAS_WS_DEFLATE)
+/** @brief Whether permessage-deflate is compiled in. Defined by the build system; absent is off. */
+#   define JSPRONET_HAS_WS_DEFLATE 0
+#endif
+
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <string>
@@ -31,6 +37,29 @@ SOFTWARE.
 #include <vector>
 
 namespace transport {
+
+/**
+ * @brief Negotiated parameters of the `permessage-deflate` WebSocket extension (RFC 7692).
+ *
+ * `enabled_` is false when the extension was not negotiated, in which case frames are sent and
+ * received uncompressed. `client_no_context_takeover_` means the client resets its compressor for
+ * every message (the server resets its decompressor to match), and
+ * `server_no_context_takeover_` means the server resets its compressor for every message (the
+ * client resets its decompressor). With both set, every message is self-contained, which is what
+ * JSProNet negotiates; the window bits cap the LZ77 window of the respective compressor.
+ */
+struct WebSocketDeflate {
+   /** @brief Whether permessage-deflate was negotiated. */
+   bool enabled_{false};
+   /** @brief The client does not reuse its compression context across messages. */
+   bool client_no_context_takeover_{false};
+   /** @brief The server does not reuse its compression context across messages. */
+   bool server_no_context_takeover_{false};
+   /** @brief LZ77 window size (9-15) the server compressor may use. */
+   std::uint8_t server_max_window_bits_{15};
+   /** @brief LZ77 window size (9-15) the client compressor may use. */
+   std::uint8_t client_max_window_bits_{15};
+};
 
 /**
  * @brief RFC 6455 framing over a byte stream, backed by a wslay context.
@@ -120,6 +149,20 @@ public:
 
    /** @brief Return whether further client input is accepted. */
    [[nodiscard]] bool WantsInput() const;
+
+   /**
+    * @brief Enable `permessage-deflate` for this connection.
+    *
+    * Must be called after the handshake negotiated the extension and before any message is fed or
+    * queued. Messages queued through `QueueText`/`QueueBinary` are then compressed and sent with
+    * `RSV1` set, and incoming messages carrying `RSV1` are decompressed before they are returned
+    * from `Feed`.
+    *
+    * @param config Negotiated parameters.
+    *
+    * @throws std::logic_error when compression is requested but this build has no zlib.
+    */
+   void EnableDeflate(WebSocketDeflate const& config);
 
 private:
    class Impl;

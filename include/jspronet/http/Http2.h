@@ -69,11 +69,22 @@ inline constexpr std::string_view HTTP2_PREFACE{"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\
 using Http2RequestHandler = std::function<HttpResponse(HttpRequest const&)>;
 
 /**
+ * @brief Answer one HTTP/2 request asynchronously, so streams of one connection can run in
+ *        parallel.
+ *
+ * Each invocation is awaited independently: the connection reads and writes while handlers are
+ * still running, answers are submitted as they arrive, and a handler that rejects is answered with
+ * `500 Internal Server Error` without disturbing the other streams.
+ */
+using Http2AsyncRequestHandler = std::function<WPromise<HttpResponse>(HttpRequest const&)>;
+
+/**
  * @brief Serve one cleartext HTTP/2 connection until it closes.
  *
  * Multiplexed streams arrive over one socket; nghttp2 owns HPACK, stream state, flow control and
  * the settings handshake, and this drives it: feed bytes, dispatch completed requests to the
- * handler, submit responses. Every request on the connection goes through the one handler.
+ * handler, submit responses. Every request on the connection goes through the one handler, which
+ * is called on this coroutine; use the async overload to run handlers on other threads.
  *
  * @param socket Connection to serve.
  * @param handler Answer for each request.
@@ -88,6 +99,32 @@ using Http2RequestHandler = std::function<HttpResponse(HttpRequest const&)>;
 [[nodiscard]] WPromise<void> ServeHttp2(
   std::shared_ptr<AsyncSocket>                                 socket,
   Http2RequestHandler                                          handler,
+  Limits                                                       limits,
+  CompressionPolicy                                            compression,
+  std::string                                                  pending,
+  std::function<void(HttpRequest const&, HttpResponse const&)> on_exchange = {}
+);
+
+/**
+ * @brief Serve one cleartext HTTP/2 connection, awaiting each handler asynchronously.
+ *
+ * A completed request's handler starts immediately and runs concurrently with other streams on the
+ * connection and with I/O. A response is submitted as soon as its handler resolves, so a slow
+ * stream no longer delays the others on the same connection. The returned promise resolves only
+ * once the connection closed, every started handler answered and all queued frames were written.
+ *
+ * @param socket Connection to serve.
+ * @param handler Asynchronous answer for each request.
+ * @param limits Body and header bounds applied to every stream.
+ * @param compression Content-coding policy, the same one the HTTP/1.1 path uses.
+ * @param pending Bytes already read from the socket, fed before anything else is read.
+ * @param on_exchange Optional per-request report, for the access log.
+ *
+ * @return A promise resolved when the connection is finished.
+ */
+[[nodiscard]] WPromise<void> ServeHttp2(
+  std::shared_ptr<AsyncSocket>                                 socket,
+  Http2AsyncRequestHandler                                     handler,
   Limits                                                       limits,
   CompressionPolicy                                            compression,
   std::string                                                  pending,

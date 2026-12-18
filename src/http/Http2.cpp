@@ -45,8 +45,10 @@ using ssize_t = SSIZE_T;
 #   include <chrono>
 #   include <cstdint>
 #   include <cstring>
+#   include <deque>
 #   include <map>
 #   include <memory>
+#   include <mutex>
 #   include <optional>
 #   include <set>
 #   include <string>
@@ -84,7 +86,7 @@ class Http2Connection : public std::enable_shared_from_this<Http2Connection> {
 public:
    Http2Connection(
      std::shared_ptr<AsyncSocket>                                 socket,
-     Http2RequestHandler                                          handler,
+     Http2AsyncRequestHandler                                     handler,
      Limits                                                       limits,
      CompressionPolicy                                            compression,
      std::function<void(HttpRequest const&, HttpResponse const&)> on_exchange
@@ -128,6 +130,11 @@ public:
       ) {
          throw TransportError{ErrorCode::INVALID_HTTP, "Cannot submit HTTP/2 settings"};
       }
+
+      auto [drain, resolve, reject] = Promise<void>::Create();
+      drain_promise_                = std::move(drain);
+      drain_resolve_                = std::move(resolve);
+      static_cast<void>(reject);
    }
 
    ~Http2Connection() {
@@ -139,75 +146,102 @@ public:
    Http2Connection(Http2Connection const&)            = delete;
    Http2Connection& operator=(Http2Connection const&) = delete;
 
-   /** @brief Feed received bytes into the session. */
-   void Consume(std::string_view data) noexcept(false) {
-      if (!invalid_stream_) {
-         ScanFrames(data);
-      }
-
-      if (invalid_stream_) {
-         // The offending frame is not handed to nghttp2: the connection is being torn down with
-         // PROTOCOL_ERROR, and whatever followed it must not be acted on.
-         return;
-      }
-
-      auto const consumed = nghttp2_session_mem_recv(
-        session_, reinterpret_cast<std::uint8_t const*>(data.data()), data.size()
-      );
-
-      if (consumed < 0) {
-         throw TransportError{ErrorCode::INVALID_HTTP, "HTTP/2 protocol error"};
-      }
-   }
-
-   /** @brief Whether a new stream with a non-increasing identifier was seen. */
-   [[nodiscard]] bool InvalidStream() const noexcept { return invalid_stream_; }
-
-   /**
-    * @brief Queue a GOAWAY with `PROTOCOL_ERROR` for the offending stream.
-    *
-    * @return True when the frame was queued.
-    */
-   [[nodiscard]] bool TerminateProtocolError() noexcept {
-      return nghttp2_session_terminate_session(session_, NGHTTP2_PROTOCOL_ERROR) == 0;
-   }
-
-   /**
-    * @brief Drain whatever the session wants to send into the output queue.
-    *
-    * nghttp2 buffers frames internally and hands them out through `send_callback`, so this has to
-    * run after every received frame and every submitted response.
-    */
-   void Flush() noexcept(false) {
-      if (nghttp2_session_send(session_) != 0) {
-         throw TransportError{ErrorCode::INVALID_HTTP, "HTTP/2 send failed"};
-      }
-   }
-
    /** @brief Whether the session wants more input. */
-   [[nodiscard]] bool WantsInput() const noexcept {
+   [[nodiscard]] bool WantsInput() {
+      std::scoped_lock lock{mutex_};
       return nghttp2_session_want_read(session_) != 0;
    }
 
-   /** @brief Whether the session still has frames to write. */
-   [[nodiscard]] bool WantsOutput() const noexcept {
-      return nghttp2_session_want_write(session_) != 0;
+   /**
+    * @brief Feed received bytes into the session and start the newly completed requests.
+    *
+    * @param data Bytes received from the peer.
+    *
+    * @return False when the connection has to close (a protocol error was answered with GOAWAY).
+    */
+   [[nodiscard]] bool Feed(std::string_view data) noexcept(false) {
+      std::vector<ReadyRequest> ready{};
+      std::exception_ptr        failure{};
+      bool                      protocol_error = false;
+      {
+         std::scoped_lock lock{mutex_};
+         try {
+            if (!invalid_stream_) {
+               ScanFrames(data);
+            }
+
+            if (invalid_stream_) {
+               protocol_error = true;
+
+               if (nghttp2_session_terminate_session(session_, NGHTTP2_PROTOCOL_ERROR) == 0) {
+                  FlushLocked();
+               }
+
+               QueueOutputLocked();
+            } else {
+               auto const consumed = nghttp2_session_mem_recv(
+                 session_, reinterpret_cast<std::uint8_t const*>(data.data()), data.size()
+               );
+               if (consumed < 0) {
+                  throw TransportError{ErrorCode::INVALID_HTTP, "HTTP/2 protocol error"};
+               }
+
+               PullReadyLocked(ready);
+               FlushLocked();
+               QueueOutputLocked();
+            }
+         } catch (...) {
+            failure = std::current_exception();
+         }
+      }
+
+      StartWritePump();
+      if (failure) {
+         std::rethrow_exception(failure);
+      }
+
+      if (protocol_error) {
+         return false;
+      }
+
+      Launch(std::move(ready));
+      return true;
    }
 
-   /** @brief Take everything the send callback has produced. */
-   std::string TakeOutput() { return std::exchange(output_, {}); }
-
-   /**
-    * @brief Answer every request that completed since the last call.
-    *
-    * Called from the read loop rather than from inside the callback: the handler is application
-    * code and must not run inside the protocol engine's stack.
+   /** @brief Note that no further input will be read; resolves `Drained` once work and output end.
     */
-   void DispatchReady() noexcept(false) {
-      auto ready = std::exchange(ready_, {});
-      for (auto& stream_id : ready) {
-         Answer(stream_id);
+   void SetInputDone() {
+      std::shared_ptr<promise::Resolve<void>> finished{};
+      {
+         std::scoped_lock lock{mutex_};
+         input_done_ = true;
+         finished    = FinishIfDrainedLocked();
       }
+
+      if (finished) {
+         (*finished)();
+      }
+   }
+
+   /** @brief Resolves when input ended, every started handler answered and all output was written.
+    */
+   [[nodiscard]] WPromise<void> Drained() const { return drain_promise_; }
+
+   /** @brief Flush whatever the session still wants to send and queue it for writing. */
+   void DrainOutput() {
+      {
+         std::scoped_lock lock{mutex_};
+         if (!write_failed_) {
+            try {
+               FlushLocked();
+            } catch (std::exception const&) {
+               write_failed_ = true;
+            }
+
+            QueueOutputLocked();
+         }
+      }
+      StartWritePump();
    }
 
 private:
@@ -449,38 +483,10 @@ private:
       return static_cast<ssize_t>(length);
    }
 
-   /** @brief Answer one completed request. */
-   void Answer(std::int32_t stream_id) noexcept(false) {
-      auto const it = pending_.find(stream_id);
-      if (it == pending_.end()) {
-         return;
-      }
-
-      auto pending = std::move(it->second);
-      pending_.erase(it);
-
-      auto response =
-        pending.reject_
-          ? HttpResponse::Text(*pending.reject_, std::string{ReasonPhrase(*pending.reject_)})
-          : handler_(pending.request_);
-
-      // Same coding as the HTTP/1.1 path, from the same policy: a client that asked for gzip must
-      // not have to notice which protocol it got. Applied before the exchange report, so the log
-      // records the bytes that actually go out.
-      if (!pending.reject_) {
-         auto const accept = pending.request_.Get(Header::ACCEPT_ENCODING);
-         ApplyCompression(response, accept.value_or(std::string_view{}), compression_);
-      }
-
-      if (on_exchange_) {
-         on_exchange_(pending.request_, response);
-      }
-
-      Submit(stream_id, response, pending.request_.method_ == Method::HEAD);
-   }
-
-   /** @brief Submit a response for a stream. */
-   void Submit(std::int32_t stream_id, HttpResponse const& response, bool head) noexcept(false) {
+   /** @brief Submit a response for a stream; the caller holds `mutex_`. */
+   void SubmitLocked(std::int32_t stream_id, HttpResponse const& response, bool head) noexcept(
+     false
+   ) {
       // Header names and values are owned by this vector and must outlive
       // `nghttp2_submit_response`, which copies them - but the `nghttp2_nv` entries point into it,
       // so it is kept alive until after the call.
@@ -586,15 +592,217 @@ private:
    }
 
    std::shared_ptr<AsyncSocket>                                 socket_;
-   Http2RequestHandler                                          handler_;
+   Http2AsyncRequestHandler                                     handler_;
    Limits                                                       limits_{};
    CompressionPolicy                                            compression_{};
    std::function<void(HttpRequest const&, HttpResponse const&)> on_exchange_{};
+
+   /** @brief Guards the nghttp2 session, request assembly and the output queue. */
+   mutable std::mutex mutex_{};
 
    nghttp2_session*                       session_{nullptr};
    std::map<std::int32_t, PendingRequest> pending_{};
    std::vector<std::int32_t>              ready_{};
    std::string                            output_{};
+   /** @brief Complete frames waiting for the write pump, in order; guarded by `mutex_`. */
+   std::deque<std::string> write_queue_{};
+   /** @brief Whether a socket write is currently in flight; guarded by `mutex_`. */
+   bool writing_{false};
+   /** @brief Set when a write failed; further output is dropped; guarded by `mutex_`. */
+   bool write_failed_{false};
+   /** @brief Handlers started and not finished yet; guarded by `mutex_`. */
+   std::size_t in_flight_{0};
+   /** @brief Whether the read loop ended; guarded by `mutex_`. */
+   bool input_done_{false};
+   /** @brief Whether the drain promise was already resolved; guarded by `mutex_`. */
+   bool                                    drained_{false};
+   std::shared_ptr<promise::Resolve<void>> drain_resolve_{};
+   WPromise<void>                          drain_promise_{WPromise<void>::Resolve()};
+
+   /** @brief One request that finished arriving and is ready for the handler. */
+   struct ReadyRequest {
+      std::int32_t          stream_id_{0};
+      HttpRequest           request_{};
+      std::optional<Status> reject_{};
+   };
+
+   /** @brief Move completed requests out of `ready_`, counting them as in flight. */
+   void PullReadyLocked(std::vector<ReadyRequest>& out) {
+      auto ready = std::exchange(ready_, {});
+      for (auto const stream_id : ready) {
+         auto const it = pending_.find(stream_id);
+         if (it == pending_.end()) {
+            continue;
+         }
+
+         ReadyRequest item{};
+         item.stream_id_ = stream_id;
+         item.request_   = std::move(it->second.request_);
+         item.reject_    = it->second.reject_;
+
+         pending_.erase(it);
+         out.push_back(std::move(item));
+         ++in_flight_;
+      }
+   }
+
+   /** @brief Start the handler of every ready request as its own detached task. */
+   void Launch(std::vector<ReadyRequest> ready) {
+      for (auto& item : ready) {
+         WPromise<void> task{
+           [self = shared_from_this(), item = std::move(item)]() mutable -> Promise<void> {
+              HttpResponse response{};
+              if (item.reject_) {
+                 response =
+                   HttpResponse::Text(*item.reject_, std::string{ReasonPhrase(*item.reject_)});
+              } else {
+                 try {
+                    response = co_await self->handler_(item.request_);
+                 } catch (...) {
+                    response =
+                      HttpResponse::Text(Status::INTERNAL_SERVER_ERROR, "Internal Server Error");
+                 }
+              }
+
+              self->Complete(
+                item.stream_id_, item.request_, std::move(response), item.reject_.has_value()
+              );
+              co_return;
+           }
+         };
+         std::move(task).Detach();
+      }
+   }
+
+   /** @brief Submit one handler's response, flush it and account for the finished stream. */
+   void Complete(
+     std::int32_t       stream_id,
+     HttpRequest const& request,
+     HttpResponse       response,
+     bool               rejected
+   ) noexcept {
+      std::shared_ptr<promise::Resolve<void>> finished{};
+      bool                                    failed = false;
+      {
+         std::scoped_lock lock{mutex_};
+         try {
+            if (!write_failed_) {
+               // Same coding as the HTTP/1.1 path, from the same policy: a client that asked for
+               // gzip must not have to notice which protocol it got. Applied before the exchange
+               // report, so the log records the bytes that actually go out.
+               if (!rejected) {
+                  auto const accept = request.Get(Header::ACCEPT_ENCODING);
+                  ApplyCompression(response, accept.value_or(std::string_view{}), compression_);
+               }
+
+               if (on_exchange_) {
+                  on_exchange_(request, response);
+               }
+
+               SubmitLocked(stream_id, response, request.method_ == Method::HEAD);
+               FlushLocked();
+               QueueOutputLocked();
+            }
+         } catch (...) {
+            failed = true;
+         }
+         if (in_flight_ > 0) {
+            --in_flight_;
+         }
+         finished = FinishIfDrainedLocked();
+      }
+
+      if (failed) {
+         socket_->Stop();
+         return;
+      }
+      StartWritePump();
+      if (finished) {
+         (*finished)();
+      }
+   }
+
+   /** @brief Flush the session's pending frames into `output_`; the caller holds `mutex_`. */
+   void FlushLocked() noexcept(false) {
+      if (nghttp2_session_send(session_) != 0) {
+         throw TransportError{ErrorCode::INVALID_HTTP, "HTTP/2 send failed"};
+      }
+   }
+
+   /** @brief Move `output_` into the write queue; the caller holds `mutex_`. */
+   void QueueOutputLocked() {
+      if (!output_.empty()) {
+         write_queue_.push_back(std::exchange(output_, {}));
+      }
+   }
+
+   /** @brief Resolve the drain promise when nothing is left to run or write; caller holds lock. */
+   std::shared_ptr<promise::Resolve<void>> FinishIfDrainedLocked() {
+      if (
+        input_done_ && in_flight_ == 0 && (write_failed_ || (!writing_ && write_queue_.empty()))
+        && !drained_
+      ) {
+         drained_ = true;
+         return std::move(drain_resolve_);
+      }
+      return {};
+   }
+
+   /** @brief Start the next socket write when none is in flight and output is queued. */
+   void StartWritePump() {
+      std::string data{};
+      {
+         std::scoped_lock lock{mutex_};
+         if (writing_ || write_failed_ || write_queue_.empty()) {
+            return;
+         }
+         writing_ = true;
+         data     = std::move(write_queue_.front());
+         write_queue_.pop_front();
+      }
+
+      try {
+         auto self       = shared_from_this();
+         auto write      = socket_->Write(std::move(data));
+         auto completion = std::move(write)
+                             .Then([self] {
+                                self->OnWriteComplete(false);
+                             })
+                             .Catch([self](std::exception_ptr const&) {
+                                self->OnWriteComplete(true);
+                             });
+         std::move(completion).Detach();
+      } catch (...) {
+         OnWriteComplete(true);
+      }
+   }
+
+   /** @brief Retire one socket write and continue the pump or finish the drain. */
+   void OnWriteComplete(bool failed) noexcept {
+      std::shared_ptr<promise::Resolve<void>> finished{};
+      {
+         std::scoped_lock lock{mutex_};
+         writing_ = false;
+         if (failed) {
+            write_failed_ = true;
+            write_queue_.clear();
+         }
+
+         finished = FinishIfDrainedLocked();
+      }
+
+      if (failed) {
+         socket_->Stop();
+      }
+
+      if (finished) {
+         (*finished)();
+      }
+
+      if (!failed) {
+         StartWritePump();
+      }
+   }
    /** @brief Client preface bytes the scanner still has to skip before the first frame header. */
    std::size_t preface_remaining_{HTTP2_PREFACE.size()};
    /** @brief Frame-header scanner state: the 9 bytes read so far and payload bytes left to skip. */
@@ -669,7 +877,7 @@ private:
 Promise<void>
 ServeImpl(
   std::shared_ptr<AsyncSocket>                                 socket,
-  Http2RequestHandler                                          handler,
+  Http2AsyncRequestHandler                                     handler,
   Limits                                                       limits,
   CompressionPolicy                                            compression,
   std::string                                                  pending,
@@ -679,56 +887,32 @@ ServeImpl(
      socket, std::move(handler), std::move(limits), std::move(compression), std::move(on_exchange)
    );
 
-   // The preface (and possibly the first frames) arrived while the server was deciding which
-   // protocol this connection speaks, so it is fed first. nghttp2 expects the preface as input.
-   connection->Consume(pending);
-   if (connection->InvalidStream() && connection->TerminateProtocolError()) {
-      connection->Flush();
-      if (auto out = connection->TakeOutput(); !out.empty()) {
-         co_await socket->Write(std::move(out));
-      }
+   std::exception_ptr failure{};
+   try {
+      // The preface (and possibly the first frames) arrived while the server was deciding which
+      // protocol this connection speaks, so it is fed first. nghttp2 expects the preface as input.
+      if (connection->Feed(pending)) {
+         while (connection->WantsInput()) {
+            auto input = co_await socket->Read();
+            if (input.empty()) {
+               break;
+            }
 
-      co_return;
-   }
-
-   connection->DispatchReady();
-   connection->Flush();
-   if (auto out = connection->TakeOutput(); !out.empty()) {
-      co_await socket->Write(std::move(out));
-   }
-
-   while (connection->WantsInput()) {
-      auto input = co_await socket->Read();
-      if (input.empty()) {
-         break;
-      }
-
-      connection->Consume(input);
-      if (connection->InvalidStream()) {
-         if (connection->TerminateProtocolError()) {
-            connection->Flush();
-            if (auto out = connection->TakeOutput(); !out.empty()) {
-               co_await socket->Write(std::move(out));
+            if (!connection->Feed(input)) {
+               break;
             }
          }
-
-         co_return;
       }
-
-      connection->DispatchReady();
-      connection->Flush();
-
-      if (auto out = connection->TakeOutput(); !out.empty()) {
-         co_await socket->Write(std::move(out));
-      }
+   } catch (...) {
+      failure = std::current_exception();
    }
 
-   // Drain anything still queued, so a GOAWAY reaches the peer instead of the socket simply
-   // closing.
-   connection->Flush();
-   if (auto out = connection->TakeOutput(); !out.empty()) {
-      co_await socket->Write(std::move(out));
-   }
+   // Flush anything still queued, then wait until every started handler answered and every frame
+   // reached the socket. A response submitted from a handler thread is written by the pump, so this
+   // wait is what keeps the connection alive until the last response is out.
+   connection->DrainOutput();
+   connection->SetInputDone();
+   co_await connection->Drained();
 
    // Once nghttp2 has seen the peer's GOAWAY with no active streams it reports that it wants no
    // more input, and anything the peer sent after that stays unread in the kernel buffer. Closing
@@ -745,6 +929,10 @@ ServeImpl(
       socket->SetReadDeadline(Duration::zero());
    } catch (std::exception const&) {
       // A timeout or reset during the drain is expected: the peer is gone either way.
+   }
+
+   if (failure) {
+      std::rethrow_exception(failure);
    }
 }
 
@@ -765,6 +953,34 @@ WPromise<void>
 ServeHttp2(
   std::shared_ptr<AsyncSocket>                                 socket,
   Http2RequestHandler                                          handler,
+  Limits                                                       limits,
+  CompressionPolicy                                            compression,
+  std::string                                                  pending,
+  std::function<void(HttpRequest const&, HttpResponse const&)> on_exchange
+) {
+   // The synchronous handler keeps its historical contract: it runs to completion before its
+   // promise resolves. It is wrapped into the async seam so both overloads share one driver.
+   Http2AsyncRequestHandler async_handler =
+     [handler = std::move(handler)](HttpRequest const& request) -> WPromise<HttpResponse> {
+      return WPromise<HttpResponse>{[handler, request]() -> Promise<HttpResponse> {
+         co_return handler(request);
+      }};
+   };
+
+   return ServeHttp2(
+     std::move(socket),
+     std::move(async_handler),
+     std::move(limits),
+     std::move(compression),
+     std::move(pending),
+     std::move(on_exchange)
+   );
+}
+
+WPromise<void>
+ServeHttp2(
+  std::shared_ptr<AsyncSocket>                                 socket,
+  Http2AsyncRequestHandler                                     handler,
   Limits                                                       limits,
   CompressionPolicy                                            compression,
   std::string                                                  pending,

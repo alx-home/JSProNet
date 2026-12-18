@@ -68,7 +68,8 @@ ConnectImpl(SocketReadiness& readiness, Url url, WebSocketClientOptions options)
      url.target_,
      std::move(options.headers_),
      options.limits_,
-     options.timeouts_
+     options.timeouts_,
+     options.permessage_deflate_
    );
 }
 

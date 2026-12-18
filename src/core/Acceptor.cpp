@@ -33,6 +33,8 @@ SOFTWARE.
 #endif
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <system_error>
 
@@ -58,6 +60,37 @@ IsEmpty(int error) noexcept {
    return (error == EAGAIN) || (error == EWOULDBLOCK) || (error == ECONNABORTED)
           || (error == ECONNRESET);
 #endif
+}
+
+/** @brief FNV-1a hash of an IPv6 address, with the top bit set to stay disjoint from IPv4 keys. */
+PeerKey
+HashIpv6(unsigned char const* bytes) noexcept {
+   std::uint64_t hash = 14695981039346656037ULL;
+   for (std::size_t i = 0; i < 16; ++i) {
+      hash ^= bytes[i];
+      hash *= 1099511628211ULL;
+   }
+
+   return hash | 0x8000000000000000ULL;
+}
+
+/** @brief Turn an accepted peer endpoint into its per-peer accounting key. */
+PeerKey
+PeerKeyOf(sockaddr_storage const& endpoint) noexcept {
+   if (endpoint.ss_family == AF_INET6) {
+      auto const* const v6    = reinterpret_cast<sockaddr_in6 const*>(&endpoint);
+      auto const* const bytes = reinterpret_cast<unsigned char const*>(&v6->sin6_addr);
+      if (IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr) != 0) {
+         std::uint32_t address = 0;
+         std::memcpy(&address, bytes + 12, sizeof(address));
+         return ntohl(address);
+      }
+
+      return HashIpv6(bytes);
+   }
+
+   auto const* const v4 = reinterpret_cast<sockaddr_in const*>(&endpoint);
+   return ntohl(v4->sin_addr.s_addr);
 }
 
 }  // namespace
@@ -89,7 +122,7 @@ Acceptor::Stop() noexcept {
 }
 
 std::size_t
-Acceptor::Released(std::uint32_t peer) noexcept {
+Acceptor::Released(PeerKey peer) noexcept {
    {
       // Decremented first: a peer whose last connection closes must be able to connect again, and
       // a map entry that reached zero is erased rather than kept, so a long-running server does not
@@ -112,7 +145,7 @@ Acceptor::Released(std::uint32_t peer) noexcept {
 }
 
 bool
-Acceptor::PerPeerExceeded(std::uint32_t peer) noexcept {
+Acceptor::PerPeerExceeded(PeerKey peer) noexcept {
    if (policy_.max_per_peer_ == 0) {
       return false;  // zero means unlimited, not "refuse everything"
    }
@@ -126,8 +159,8 @@ Acceptor::PerPeerExceeded(std::uint32_t peer) noexcept {
 }
 
 AcceptOutcome
-Acceptor::TryAccept(NativeSocket& socket, std::uint32_t& peer) noexcept(false) {
-   sockaddr_in address{};
+Acceptor::TryAccept(NativeSocket& socket, PeerKey& peer) noexcept(false) {
+   sockaddr_storage address{};
 #ifdef _WIN32
    int length = sizeof(address);
 #else
@@ -139,7 +172,7 @@ Acceptor::TryAccept(NativeSocket& socket, std::uint32_t& peer) noexcept(false) {
 
    if (SocketPlatform::Valid(client)) {
       socket = client;
-      peer   = ntohl(address.sin_addr.s_addr);
+      peer   = PeerKeyOf(address);
       ++connections_;
 
       {
@@ -173,9 +206,9 @@ Acceptor::Next() noexcept(false) {
    // Drain the backlog: with a level-triggered poller a full queue makes every cycle return at
    // once, so take everything pending instead of one connection per wake-up.
    for (;;) {
-      NativeSocket  client{SocketPlatform::INVALID};
-      std::uint32_t peer{};
-      auto const    outcome = TryAccept(client, peer);
+      NativeSocket client{SocketPlatform::INVALID};
+      PeerKey      peer{};
+      auto const   outcome = TryAccept(client, peer);
 
       if (outcome == AcceptOutcome::EXHAUSTED) {
          // Double the back-off up to the ceiling; a successful accept resets it below.

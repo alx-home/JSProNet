@@ -39,6 +39,16 @@ SOFTWARE.
 namespace transport {
 
 /**
+ * @brief Opaque per-peer identity used for `ConnectionPolicy::max_per_peer_` accounting.
+ *
+ * An IPv4 peer is its 32-bit address in host order, so existing values are unchanged. A native
+ * IPv6 peer is a 64-bit hash of its 16-byte address with the top bit set, which keeps it disjoint
+ * from every IPv4 key. An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) maps to the IPv4 key, so a
+ * dual-stack listener counts both spellings of the same peer together.
+ */
+using PeerKey = std::uint64_t;
+
+/**
  * @brief Why an accept attempt produced no connection.
  */
 enum class AcceptOutcome {
@@ -60,8 +70,8 @@ struct AcceptResult {
    AcceptOutcome outcome_{AcceptOutcome::EMPTY};
    /** @brief Accepted handle; valid only when `outcome_ == CONNECTED`. */
    NativeSocket socket_{SocketPlatform::INVALID};
-   /** @brief Peer IPv4 address in host order, for per-peer accounting. */
-   std::uint32_t peer_{};
+   /** @brief Peer identity, for per-peer accounting; see @ref PeerKey. */
+   PeerKey peer_{};
    /**
     * @brief Whether the connection was admitted past the ceiling.
     *
@@ -128,7 +138,7 @@ public:
     *
     * @return The number of live connections after the decrement.
     */
-   std::size_t Released(std::uint32_t peer) noexcept;
+   std::size_t Released(PeerKey peer) noexcept;
 
    /**
     * @brief How long the loop should wait before retrying after `EXHAUSTED`.
@@ -172,7 +182,7 @@ private:
     *
     * @return The outcome and, on success, the accepted handle.
     */
-   AcceptOutcome TryAccept(NativeSocket& socket, std::uint32_t& peer) noexcept(false);
+   AcceptOutcome TryAccept(NativeSocket& socket, PeerKey& peer) noexcept(false);
 
    /**
     * @brief Whether one more connection from `peer` would exceed `policy_.max_per_peer_`.
@@ -181,7 +191,7 @@ private:
     *
     * @return True when the peer already holds the maximum.
     */
-   [[nodiscard]] bool PerPeerExceeded(std::uint32_t peer) noexcept;
+   [[nodiscard]] bool PerPeerExceeded(PeerKey peer) noexcept;
 
    SocketReadiness&         readiness_;
    NativeSocket             listener_;
@@ -201,8 +211,8 @@ private:
     * from whichever thread finishes a connection, so the map is mutex-guarded. Accepting is one
     * syscall per connection; a mutex around a hash lookup does not change its order.
     */
-   std::mutex                                     peers_mutex_{};
-   std::unordered_map<std::uint32_t, std::size_t> peers_{};
+   std::mutex                               peers_mutex_{};
+   std::unordered_map<PeerKey, std::size_t> peers_{};
 };
 
 }  // namespace transport

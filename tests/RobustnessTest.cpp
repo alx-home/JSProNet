@@ -763,7 +763,7 @@ TEST_CASE("Acceptor drains its backlog and refuses past the ceiling", "[robustne
       client = connect_one();
    }
 
-   std::uint32_t peer{};
+   transport::PeerKey peer{};
    for (auto i = 0; i < 3; ++i) {
       auto const result = acceptor.Next();
       REQUIRE(result.outcome_ == transport::AcceptOutcome::CONNECTED);
