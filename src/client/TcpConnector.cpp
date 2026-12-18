@@ -203,12 +203,26 @@ TcpConnector::ConnectImpl(
                                  : std::chrono::steady_clock::time_point::max();
          co_await readiness->Wait(socket.Get(), SocketReadiness::Event::WRITE, deadline);
       } catch (TransportError const& failure) {
+         last_error = SocketPlatform::LastError();
+         // The wait is over, but the poller's current snapshot may still list the descriptor and
+         // touch it from its thread. Retire that snapshot before the socket is closed below - the
+         // same contract `PlainTransport` honours before closing its descriptor.
+         readiness->Cancel(socket.Get());
+
          if (failure.Code() == ErrorCode::TIMEOUT) {
             throw TransportError{ErrorCode::TIMEOUT, "TCP connect exceeded its deadline"};
          }
-         last_error = SocketPlatform::LastError();
+
          continue;
+      } catch (...) {
+         readiness->Cancel(socket.Get());
+         throw;
       }
+
+      // Ready or not, the connect wait is finished: detach the descriptor from the poller so the
+      // socket can be closed on any failure path, or handed to its new owner on success, without a
+      // concurrent poll mutating or closing it.
+      readiness->Cancel(socket.Get());
 
       error = SocketError(socket.Get());
       if (error == 0) {
