@@ -149,7 +149,17 @@ SocketPlatform::SendVectored(NativeSocket socket, std::span<std::span<char const
    }
    return static_cast<int>(sent);
 #else
-   auto const sent = writev(socket, vectors.data(), count);
+   // `sendmsg` with `MSG_NOSIGNAL` matches `send`'s guarantee: a peer that has gone away returns
+   // an error instead of raising SIGPIPE, which would terminate a process that did not ignore it.
+   msghdr message{};
+   message.msg_iov    = vectors.data();
+   message.msg_iovlen = static_cast<decltype(message.msg_iovlen)>(count);
+
+#   ifdef MSG_NOSIGNAL
+   auto const sent = ::sendmsg(socket, &message, MSG_NOSIGNAL);
+#   else
+   auto const sent = ::sendmsg(socket, &message, 0);
+#   endif
    return static_cast<int>(sent);
 #endif
 }

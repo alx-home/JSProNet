@@ -25,12 +25,15 @@ SOFTWARE.
 #pragma once
 
 #include <jspronet/http/HttpRequestParser.h>
+#include <jspronet/http/HttpResponseParser.h>
 
 #include <array>
 #include <cstdint>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace transport {
 
@@ -49,6 +52,48 @@ public:
     * @throws std::runtime_error if the handshake is invalid or hashing fails.
     */
    [[nodiscard]] static std::string Accept(HttpRequest const& request);
+
+   /** @brief Client upgrade request and the random key needed to validate its response. */
+   struct ClientRequest {
+      std::string key_{};
+      std::string request_{};
+   };
+
+   /**
+    * @brief Build a client WebSocket upgrade request.
+    *
+    * @param host Value of the `Host` header.
+    * @param target Origin-form path and query.
+    * @param extra_headers Optional additional headers, such as `Origin` or
+    *        `Sec-WebSocket-Protocol`.
+    *
+    * @return Generated key and complete HTTP/1.1 request bytes.
+    */
+   [[nodiscard]] static ClientRequest BuildClientRequest(
+     std::string_view                                 host,
+     std::string_view                                 target,
+     std::vector<std::pair<std::string, std::string>> extra_headers = {}
+   );
+
+   /**
+    * @brief Compute the `Sec-WebSocket-Accept` value for a client key.
+    *
+    * @param key Base64 client key sent in the request.
+    *
+    * @return Expected accept token.
+    */
+   [[nodiscard]] static std::string ExpectedAccept(std::string_view key);
+
+   /**
+    * @brief Validate a server response to a client upgrade request.
+    *
+    * @param response Parsed HTTP response.
+    * @param key Key sent in the upgrade request.
+    *
+    * @throws TransportError with `ErrorCode::INVALID_UPGRADE` when the response is not a valid
+    *         WebSocket handshake for @p key.
+    */
+   static void ValidateClientResponse(HttpResponseMessage const& response, std::string_view key);
 
 private:
    /** @brief Header requirements collected while scanning an upgrade request. */

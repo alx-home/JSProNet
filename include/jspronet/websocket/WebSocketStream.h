@@ -25,27 +25,57 @@ SOFTWARE.
 #pragma once
 
 #include <jspronet/core/AsyncSocket.h>
+#include <jspronet/core/Config.h>
 #include <jspronet/http/HttpRequestParser.h>
 #include <jspronet/websocket/WebSocketProtocol.h>
 
 #include <atomic>
 #include <deque>
 #include <optional>
+#include <utility>
+#include <vector>
 
 namespace transport {
 
-/** @brief Server-side WebSocket over a Promise socket, with one reader and bounded writes. */
+/** @brief WebSocket over a Promise socket, with one reader and bounded writes. */
 class WebSocketStream : public std::enable_shared_from_this<WebSocketStream> {
    struct UpgradeKey {
       explicit UpgradeKey() = default;
    };
 
 public:
-   /** @brief Construct an upgraded stream; only Accept can supply the key. */
-   WebSocketStream(UpgradeKey, std::shared_ptr<AsyncSocket> socket, std::string input);
+   /** @brief Construct an upgraded stream; only Accept/Connect can supply the key. */
+   WebSocketStream(
+     UpgradeKey,
+     std::shared_ptr<AsyncSocket> socket,
+     std::string                  input,
+     WebSocketProtocol::Role      role = WebSocketProtocol::Role::SERVER
+   );
    /** @brief Validate and write the upgrade, keeping already-received frame bytes for Read. */
    static WPromise<std::shared_ptr<WebSocketStream>>
    Accept(std::shared_ptr<AsyncSocket> socket, HttpRequest request);
+
+   /**
+    * @brief Perform a client WebSocket upgrade over an already-connected socket.
+    *
+    * @param socket Connected transport socket.
+    * @param host Value of the `Host` header.
+    * @param target Origin-form path and query.
+    * @param extra_headers Optional `Origin`/`Sec-WebSocket-Protocol` headers.
+    * @param limits Size limits for the stream.
+    * @param timeouts Deadlines used for the handshake response.
+    *
+    * @return Promise resolved with a client-role stream; leftover bytes after the 101 response are
+    *         preserved as the first frame input.
+    */
+   [[nodiscard]] static WPromise<std::shared_ptr<WebSocketStream>> Connect(
+     std::shared_ptr<AsyncSocket>                     socket,
+     std::string                                      host,
+     std::string                                      target,
+     std::vector<std::pair<std::string, std::string>> extra_headers = {},
+     Limits                                           limits        = Limits::Default(),
+     Timeouts                                         timeouts      = Timeouts::Default()
+   );
    /** @brief Read one complete message, or nullopt on peer close. Use one reader at a time. */
    WPromise<std::optional<std::string>> Read();
    /**
@@ -70,6 +100,14 @@ private:
    /** @brief Send the opening handshake before exposing the stream to the caller. */
    static Promise<std::shared_ptr<WebSocketStream>>
    AcceptImpl(std::shared_ptr<AsyncSocket> socket, HttpRequest request);
+   static Promise<std::shared_ptr<WebSocketStream>> ConnectImpl(
+     std::shared_ptr<AsyncSocket>                     socket,
+     std::string                                      host,
+     std::string                                      target,
+     std::vector<std::pair<std::string, std::string>> extra_headers,
+     Limits                                           limits,
+     Timeouts                                         timeouts
+   );
    /** @brief Keep the stream alive while waiting for messages and writing control frames. */
    static Promise<std::optional<std::string>> ReadImpl(std::shared_ptr<WebSocketStream> self);
    /** @brief Reserve output capacity and serialize frame writes. */
@@ -88,7 +126,7 @@ private:
       std::shared_ptr<promise::Reject>        reject_{};
    };
    std::shared_ptr<AsyncSocket> socket_;
-   WebSocketProtocol            protocol_{};
+   WebSocketProtocol            protocol_;
    std::mutex                   protocol_mutex_{};
    std::string                  initial_input_;
    /** @brief One decoded message with the frame type it arrived in. */

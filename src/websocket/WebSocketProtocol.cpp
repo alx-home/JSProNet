@@ -26,6 +26,13 @@ SOFTWARE.
 #include "WslayCompat.h"
 #include <wslay/wslay.h>
 
+#ifdef _WIN32
+#   include <windows.h>
+#   include <bcrypt.h>
+#else
+#   include <openssl/rand.h>
+#endif
+
 #include <algorithm>
 #include <exception>
 #include <limits>
@@ -36,14 +43,17 @@ namespace transport {
 
 class WebSocketProtocol::Impl {
 public:
-   /** @brief Create the server-side framing context. */
-   Impl() {
+   /** @brief Create the framing context for the requested role. */
+   explicit Impl(WebSocketProtocol::Role role) {
       wslay_event_callbacks callbacks{};
       callbacks.recv_callback        = Receive;
       callbacks.send_callback        = Send;
+      callbacks.genmask_callback     = GenerateMask;
       callbacks.on_msg_recv_callback = Message;
 
-      int const result = wslay_event_context_server_init(&context_, &callbacks, this);
+      int const result = role == WebSocketProtocol::Role::CLIENT
+                           ? wslay_event_context_client_init(&context_, &callbacks, this)
+                           : wslay_event_context_server_init(&context_, &callbacks, this);
       if (result != 0) {
          throw std::runtime_error(
            "Unable to initialize WebSocket framing: " + std::to_string(result)
@@ -207,6 +217,36 @@ private:
    }
 
    /**
+    * @brief Supply a fresh masking key for client frames.
+    *
+    * wslay only invokes this callback in client mode; a null pointer would be dereferenced on the
+    * first outgoing client frame.
+    */
+   static int GenerateMask(
+     wslay_event_context_ptr context,
+     std::uint8_t*           buffer,
+     std::size_t             length,
+     void*                   user_data
+   ) noexcept {
+      (void)user_data;
+#ifdef _WIN32
+      auto const status = BCryptGenRandom(
+        nullptr, buffer, static_cast<ULONG>(length), BCRYPT_USE_SYSTEM_PREFERRED_RNG
+      );
+      if (status < 0) {
+#else
+      if (
+        length > static_cast<std::size_t>(std::numeric_limits<int>::max())
+        || RAND_bytes(buffer, static_cast<int>(length)) != 1
+      ) {
+#endif
+         wslay_event_set_error(context, WSLAY_ERR_CALLBACK_FAILURE);
+         return -1;
+      }
+      return 0;
+   }
+
+   /**
     * @brief Capture completed application messages.
     *
     * @param context wslay context.
@@ -249,7 +289,10 @@ private:
 };
 
 WebSocketProtocol::WebSocketProtocol()
-   : impl_(std::make_unique<Impl>()) {}
+   : WebSocketProtocol(Role::SERVER) {}
+
+WebSocketProtocol::WebSocketProtocol(Role role)
+   : impl_(std::make_unique<Impl>(role)) {}
 
 WebSocketProtocol::~WebSocketProtocol() = default;
 

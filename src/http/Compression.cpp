@@ -41,8 +41,11 @@ SOFTWARE.
 #endif
 
 #if JSPRONET_HAS_BROTLI
+#   include <brotli/decode.h>
 #   include <brotli/encode.h>
 #endif
+
+#include <jspronet/core/Error.h>
 
 namespace transport {
 namespace {
@@ -582,6 +585,90 @@ ApplyCompression(
    }
 
    return encoding;
+}
+
+std::string
+DecodeBody(Encoding encoding, std::string_view data) noexcept(false) {
+   if (encoding == Encoding::NONE || data.empty()) {
+      return std::string{data};
+   }
+
+   if (encoding == Encoding::GZIP) {
+#if JSPRONET_HAS_ZLIB
+      z_stream stream{};
+      if (inflateInit2(&stream, 15 + 32) != Z_OK) {
+         throw TransportError{ErrorCode::INVALID_HTTP, "Unable to initialize gzip decoder"};
+      }
+
+      std::string                 output{};
+      std::array<char, 16 * 1024> buffer{};
+      stream.next_in  = reinterpret_cast<Bytef*>(const_cast<char*>(data.data()));
+      stream.avail_in = static_cast<uInt>(data.size());
+
+      int status = Z_OK;
+      do {
+         stream.next_out   = reinterpret_cast<Bytef*>(buffer.data());
+         stream.avail_out  = static_cast<uInt>(buffer.size());
+         auto const before = stream.avail_in;
+         status            = inflate(&stream, Z_NO_FLUSH);
+
+         if (
+           status == Z_OK && stream.avail_in == before
+           && stream.avail_out == static_cast<uInt>(buffer.size())
+         ) {
+            inflateEnd(&stream);
+            throw TransportError{ErrorCode::INVALID_HTTP, "Invalid gzip response body"};
+         }
+
+         if (status != Z_OK && status != Z_STREAM_END) {
+            inflateEnd(&stream);
+            throw TransportError{ErrorCode::INVALID_HTTP, "Invalid gzip response body"};
+         }
+
+         output.append(buffer.data(), buffer.size() - stream.avail_out);
+      } while (status != Z_STREAM_END);
+
+      inflateEnd(&stream);
+      return output;
+#else
+      throw TransportError{ErrorCode::UNSUPPORTED, "gzip decoding is not enabled in this build"};
+#endif
+   }
+
+#if JSPRONET_HAS_BROTLI
+   auto* state = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
+   if (state == nullptr) {
+      throw TransportError{ErrorCode::INVALID_HTTP, "Unable to initialize brotli decoder"};
+   }
+
+   std::string                         output{};
+   std::array<std::uint8_t, 16 * 1024> buffer{};
+   auto const*                         next_in = reinterpret_cast<std::uint8_t const*>(data.data());
+   std::size_t                         available_in = data.size();
+
+   for (;;) {
+      auto*       next_out      = buffer.data();
+      std::size_t available_out = buffer.size();
+      auto const  result        = BrotliDecoderDecompressStream(
+        state, &available_in, &next_in, &available_out, &next_out, nullptr
+      );
+      output.append(reinterpret_cast<char const*>(buffer.data()), buffer.size() - available_out);
+
+      if (result == BROTLI_DECODER_RESULT_SUCCESS) {
+         BrotliDecoderDestroyInstance(state);
+         return output;
+      }
+
+      if (result == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT) {
+         continue;
+      }
+
+      BrotliDecoderDestroyInstance(state);
+      throw TransportError{ErrorCode::INVALID_HTTP, "Invalid brotli response body"};
+   }
+#else
+   throw TransportError{ErrorCode::UNSUPPORTED, "brotli decoding is not enabled in this build"};
+#endif
 }
 
 }  // namespace transport

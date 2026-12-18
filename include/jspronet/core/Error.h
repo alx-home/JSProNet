@@ -67,6 +67,18 @@ enum class ErrorCode {
    UNAVAILABLE,
    /** @brief The TLS layer reported a protocol or certificate failure. */
    TLS,
+   /** @brief A URL could not be parsed or uses a scheme this client does not support. */
+   INVALID_URL,
+   /** @brief Host name resolution failed. */
+   DNS,
+   /** @brief A TCP connection could not be established. */
+   CONNECT,
+   /** @brief Redirect following exceeded its configured limit. */
+   TOO_MANY_REDIRECTS,
+   /** @brief An HTTP/2 connection or stream failed. */
+   HTTP2,
+   /** @brief The requested client capability is not available in this build or configuration. */
+   UNSUPPORTED,
    /** @brief The operating system reported an error that has no more specific code. */
    SYSTEM,
 };
@@ -107,6 +119,18 @@ ErrorCodeName(ErrorCode code) noexcept {
          return "Unavailable";
       case ErrorCode::TLS:
          return "Tls";
+      case ErrorCode::INVALID_URL:
+         return "InvalidUrl";
+      case ErrorCode::DNS:
+         return "Dns";
+      case ErrorCode::CONNECT:
+         return "Connect";
+      case ErrorCode::TOO_MANY_REDIRECTS:
+         return "TooManyRedirects";
+      case ErrorCode::HTTP2:
+         return "Http2";
+      case ErrorCode::UNSUPPORTED:
+         return "Unsupported";
       case ErrorCode::SYSTEM:
          return "System";
    }

@@ -168,4 +168,17 @@ Encoding ApplyCompression(
   CompressionPolicy policy
 ) noexcept(false);
 
+/**
+ * @brief Decode a response body encoded with gzip or brotli.
+ *
+ * @param encoding Coding to decode; `Encoding::NONE` returns the input unchanged.
+ * @param data Encoded bytes.
+ *
+ * @return Decoded bytes.
+ *
+ * @throws TransportError with `ErrorCode::UNSUPPORTED` when the build lacks the decoder, or
+ *         `ErrorCode::INVALID_HTTP` when the payload is truncated or corrupt.
+ */
+[[nodiscard]] std::string DecodeBody(Encoding encoding, std::string_view data) noexcept(false);
+
 }  // namespace transport

@@ -37,8 +37,16 @@ namespace transport {
  */
 class WebSocketProtocol {
 public:
-   /** @brief Initialize the WebSocket server framing state. */
+   /** @brief Role of the endpoint: clients mask outgoing frames and expect unmasked input. */
+   enum class Role : std::uint8_t {
+      SERVER,
+      CLIENT,
+   };
+
+   /** @brief Initialize the WebSocket framing state for a server endpoint. */
    WebSocketProtocol();
+   /** @brief Initialize the WebSocket framing state for the given role. */
+   explicit WebSocketProtocol(Role role);
    /** @brief Release the wslay context. */
    ~WebSocketProtocol();
    /** @brief Transfer ownership of the wslay context. */

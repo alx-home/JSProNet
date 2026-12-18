@@ -277,11 +277,19 @@ src/http/Compression.cpp
 src/http/Http2.cpp
 src/http/HttpRequestParser.cpp
 src/http/HttpRequestReader.cpp
+src/http/HttpRequestSerializer.cpp
 src/http/HttpResponse.cpp
+src/http/HttpResponseParser.cpp
 src/http/StaticFiles.cpp
 src/websocket/WebSocketHandshake.cpp
 src/websocket/WebSocketProtocol.cpp
 src/websocket/WebSocketStream.cpp
+src/client/ClientTls.cpp
+src/client/Http2Client.cpp
+src/client/HttpClient.cpp
+src/client/TcpConnector.cpp
+src/client/Url.cpp
+src/client/WebSocketClient.cpp
 )
 add_library(alx-home::jspronet ALIAS JSProNet)
 target_compile_features(JSProNet PUBLIC cxx_std_23)
@@ -359,12 +367,17 @@ if(JSPRONET_BUILD_TESTS)
     transport_test(transport_integration_test TransportIntegrationTest)
     transport_test(compression_test CompressionTest)
     transport_test(static_files_test StaticFilesTest)
+    transport_test(client_unit_test ClientUnitTest)
+    transport_test(transport_behavior_test TransportBehaviorTest)
+    transport_test(http_client_test HttpClientTest)
+    transport_test(websocket_client_test WebSocketClientTest)
     if(JSPRONET_HTTP2)
         # The HTTP/2 test drives a real nghttp2 *client* session, so it needs the headers that
         # `JSProNet` links privately. Without nghttp2 there is no target at all rather than an empty
         # suite that CTest would report as passing.
         transport_test(http2_test Http2Test)
         target_link_libraries(http2_test PRIVATE nghttp2)
+        transport_test(http2_client_test Http2ClientTest)
     endif()
     if(WIN32)
         # Completion ports only exist on Windows, and so does this suite.

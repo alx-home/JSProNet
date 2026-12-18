@@ -27,11 +27,15 @@ SOFTWARE.
 
 #include <stdexcept>
 
+#include <array>
+#include <cstdint>
+
 #ifdef _WIN32
 #   include <windows.h>
 #   include <bcrypt.h>
 #else
 #   include <openssl/evp.h>
+#   include <openssl/rand.h>
 #endif
 
 namespace transport {
@@ -122,6 +126,101 @@ WebSocketHandshake::Accept(HttpRequest const& request) {
    RequireCompleteUpgrade(upgrade);
 
    return AcceptResponse(upgrade.key_);
+}
+
+WebSocketHandshake::ClientRequest
+WebSocketHandshake::BuildClientRequest(
+  std::string_view                                 host,
+  std::string_view                                 target,
+  std::vector<std::pair<std::string, std::string>> extra_headers
+) {
+   if (host.empty() || host.find_first_of("\r\n") != std::string_view::npos) {
+      throw TransportError{ErrorCode::INVALID_UPGRADE, "Invalid WebSocket Host"};
+   }
+
+   if (
+     target.empty() || target.front() != '/'
+     || target.find_first_of("\r\n") != std::string_view::npos
+   ) {
+      throw TransportError{ErrorCode::INVALID_UPGRADE, "Invalid WebSocket target"};
+   }
+
+   std::array<std::uint8_t, 16> nonce{};
+#ifdef _WIN32
+   auto const status = BCryptGenRandom(
+     nullptr, nonce.data(), static_cast<ULONG>(nonce.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG
+   );
+
+   if (status < 0) {
+      throw std::runtime_error("WebSocket key generation failed");
+   }
+#else
+   if (RAND_bytes(nonce.data(), static_cast<int>(nonce.size())) != 1) {
+      throw std::runtime_error("WebSocket key generation failed");
+   }
+#endif
+
+   ClientRequest result{};
+   result.key_ = Base64(nonce);
+
+   std::string request{};
+   request.reserve(256);
+   request.append("GET ")
+     .append(target)
+     .append(" HTTP/1.1\r\nHost: ")
+     .append(host)
+     .append("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ");
+   request.append(result.key_);
+   request.append("\r\nSec-WebSocket-Version: 13\r\n");
+
+   for (auto const& [name, value] : extra_headers) {
+      if (
+        name.empty() || name.find_first_of(":\r\n") != std::string::npos
+        || value.find_first_of("\r\n") != std::string::npos
+      ) {
+         throw TransportError{ErrorCode::INVALID_UPGRADE, "Invalid WebSocket request header"};
+      }
+
+      if (
+        EqualAscii(name, "Host") || EqualAscii(name, "Upgrade") || EqualAscii(name, "Connection")
+        || EqualAscii(name, "Sec-WebSocket-Key") || EqualAscii(name, "Sec-WebSocket-Version")
+      ) {
+         continue;
+      }
+
+      request.append(name).append(": ").append(value).append("\r\n");
+   }
+
+   request.append("\r\n");
+   result.request_ = std::move(request);
+   return result;
+}
+
+std::string
+WebSocketHandshake::ExpectedAccept(std::string_view key) {
+   auto const digest = Digest(std::string{key} + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+   return Base64(digest);
+}
+
+void
+WebSocketHandshake::ValidateClientResponse(
+  HttpResponseMessage const& response,
+  std::string_view           key
+) {
+   if (response.status_code_ != 101) {
+      throw TransportError{ErrorCode::INVALID_UPGRADE, "WebSocket upgrade was rejected"};
+   }
+
+   auto const upgrade    = response.Get(Header::UPGRADE);
+   auto const connection = response.Get(Header::CONNECTION);
+   auto const accept     = response.Get(Header::SEC_WEB_SOCKET_ACCEPT);
+
+   if (
+     !upgrade || !HasToken(Trim(*upgrade), "websocket") || !connection
+     || !HasToken(Trim(*connection), "upgrade") || !accept || Trim(*accept) != ExpectedAccept(key)
+   ) {
+      throw TransportError{ErrorCode::INVALID_UPGRADE, "Invalid WebSocket handshake response"};
+   }
 }
 
 bool

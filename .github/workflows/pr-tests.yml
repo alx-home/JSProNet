@@ -23,10 +23,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Enforced floors, not the current numbers. Line coverage is 94% and branch 64% on Linux with
+  # Enforced floors, not the current numbers. Line coverage is 96.5% and branch 83% on Linux with
   # gcc-14; the gap is deliberately held so a small refactor does not fail the build, while a
   # genuine regression - a new untested source file - does.
-  COVERAGE_LINE_MIN: "90"
+  COVERAGE_LINE_MIN: "95"
   COVERAGE_BRANCH_MIN: "55"
 
 jobs:

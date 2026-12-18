@@ -47,6 +47,36 @@
 Wait on sockets with one shared poller, read requests with <code>co_await</code>, answer with <code>HttpResponse</code>, and upgrade to a <code>WebSocketStream</code> — built on llhttp and wslay instead of Boost.
 </p>
 
+```cpp
+#include <jspronet/server/Server.h>
+#include <jspronet/websocket/WebSocketStream.h>
+
+int main() {
+   transport::ServerConfig config{};
+   config.port_          = 8080;
+   config.allowed_hosts_ = {"localhost", "127.0.0.1"};  // also admits same-origin WebSocket
+
+   auto server = transport::Server::Create(config);
+
+   // Plain HTTP: every path gets a text answer.
+   server->OnRequest([](transport::Server::Request const& request) {
+      return transport::HttpResponse::Text(transport::Status::OK, "hello " + std::string{request.Target()});
+   });
+
+   // WebSocket on the same port: echo every message back.
+   server->OnUpgrade([](transport::Server::Request const& request, std::shared_ptr<transport::AsyncSocket> socket) {
+      return WPromise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
+         auto stream = co_await transport::WebSocketStream::Accept(socket, raw);
+         while (auto message = co_await stream->Read()) {
+            co_await stream->WriteText(*message);
+         }
+      }};
+   });
+
+   server->Run().WaitDone();  // one call to serve
+}
+```
+
 ---
 
 ## Why this library exists
@@ -90,12 +120,15 @@ The promise layer costs little because it does little: a wait that can be satisf
 | Content coding | `CompressionPolicy`: gzip (zlib or zlib-ng) and optional brotli, RFC 9110 negotiation, `Vary` |
 | Static files | `StaticFiles`: MIME by extension, embedded or mapped resources, mount prefix, SPA fallback, `Cache-Control` |
 | HTTP/2 | `JSPRONET_HTTP2`: cleartext `h2c` through nghttp2 on the same port, multiplexed streams |
+| HTTP/1.1 client | **`HttpClient`**: GET/POST, keep-alive pool, redirects, gzip/brotli decoding, pluggable client TLS |
+| HTTP/2 client | **`HttpClient`** / **`Http2ClientConnection`**: multiplexed streams, negotiated via ALPN `h2` or cleartext prior knowledge |
+| WebSocket client | **`WebSocketClient`** / `WebSocketStream::Connect`: `ws://`/`wss://` upgrade, masked client frames, text and binary |
 | HTTP conformance | `HEAD` returns `GET` headers with no body on both protocols; `Expect: 100-continue`; `Date`; request smuggling rejected |
 | I/O backends | `IIoBackend`: portable `poll`/`WSAPoll`, or `epoll` on Linux |
-| TLS seam | `ServerConfig::tls_`: `NullTlsEngine` by default (no crypto linked), your engine to negotiate TLS |
+| TLS seam | `ServerConfig::tls_` (`ITlsEngine`) and `HttpClientConfig::tls_` (`IClientTlsEngine`): null engines by default (no crypto linked), yours to negotiate TLS |
 | Runtime limits | `Limits`, `Timeouts`, `ConnectionPolicy` - all configurable, no rebuild |
 | Benchmarks | `transport_benchmark`: wall-clock **and** CPU time per operation, per-core throughput |
-| Platforms | Windows (Winsock 2, `WSAPoll`, BCrypt) and Linux (`poll`, OpenSSL libcrypto), IPv4 |
+| Platforms | Windows (Winsock 2, `WSAPoll`, BCrypt) and Linux (`poll`, OpenSSL libcrypto); server listens on IPv4, client dials IPv4/IPv6 |
 
 ## Contents
 
@@ -104,6 +137,7 @@ The promise layer costs little because it does little: a wait that can be satisf
 - [Install instructions](#install-instructions)
 - [Quick start](#quick-start)
 - [`Server`: the one-call facade](#server-the-one-call-facade)
+- [Client (HTTP/1.1, WebSocket and HTTP/2)](#client-http11-websocket-and-http2)
 - [Basic usage](#basic-usage)
 - [Quick Card](#quick-card)
 - [Socket readiness and the completion pool](#socket-readiness-and-the-completion-pool)
@@ -245,6 +279,7 @@ For anything beyond a single connection, use [`Server`](#server-the-one-call-fac
 
 ```cpp
 #include <jspronet/server/Server.h>
+#include <jspronet/websocket/WebSocketStream.h>
 
 auto config         = transport::ServerConfig{};
 config.port_        = 8080;
@@ -261,21 +296,22 @@ server->OnRequest([](transport::Server::Request const& request) {
 	return transport::HttpResponse::Json(transport::Status::NOT_FOUND, R"({"error":"no route"})");
 });
 
-// WebSocket upgrade; returning null rejects it with 400.
+// Refuse an upload we do not want before it is transmitted.
 server->OnExpect([](transport::HttpRequest const& headers) {
-	// Refuse an upload we do not want before it is transmitted.
 	auto const length = headers.Get(transport::Header::CONTENT_LENGTH);
 	return !length || std::stoull(std::string{*length}) <= 1'000'000;
 });
 
+// WebSocket upgrade: the handler owns the connection - it performs the handshake itself, then
+// serves until the session ends.
 server->OnUpgrade([](transport::Server::Request const& request,
-                     std::shared_ptr<transport::AsyncSocket> socket)
-                    -> transport::WPromise<void> {
-	// The handler owns the connection: handshake here, then serve until the session ends.
-	auto stream = co_await transport::WebSocketStream::Accept(socket, request.Raw());
-	while (auto message = co_await stream->Read()) {
-		co_await stream->WriteText(*message);
-	}
+                     std::shared_ptr<transport::AsyncSocket> socket) {
+	return WPromise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
+		auto stream = co_await transport::WebSocketStream::Accept(socket, raw);
+		while (auto message = co_await stream->Read()) {
+			co_await stream->WriteText(*message);
+		}
+	}};
 });
 
 auto const running = server->Run();     // accept loop, self-retaining
@@ -1149,17 +1185,52 @@ The remaining messages report internal failures: `HTTP parser made no progress` 
 
 `SocketReadiness` also writes three messages to `std::cerr`: `Socket readiness wake failed: ...` when waking the poller fails (nothing is rejected), `Socket readiness completion failed: ...` when the completion dispatcher throws `QueueStopped` (the wait is rejected with that exception), and the message of the poller failure that stopped it (the `socket readiness poll` and `socket readiness wake receive` row above).
 
+## Client (HTTP/1.1, WebSocket and HTTP/2)
+
+The client layer is built on the same `SocketReadiness`, `ITransport` and `WPromise` primitives as the server. Cleartext `http://` and `ws://` work with no TLS backend; `https://` and `wss://` go through the `IClientTlsEngine` seam, and the default `NullClientTlsEngine` refuses secure URLs with `ErrorCode::TLS` rather than falling back to plaintext. The client dials IPv4 and IPv6 addresses and runs DNS resolution off the completion pool.
+
+```cpp
+#include <jspronet/client/HttpClient.h>
+#include <jspronet/client/Url.h>
+#include <jspronet/client/WebSocketClient.h>
+#include <jspronet/core/SocketReadiness.h>
+
+Pool<true, 4>              pool{"my client"};
+transport::SocketReadiness readiness{pool};
+
+transport::HttpClientConfig config{};
+// Optional: config.tls_ = std::make_shared<MyClientTlsEngine>(); for https/wss.
+// Optional: config.prior_knowledge_http2_ = true; for cleartext h2c.
+transport::HttpClient client{readiness, config};
+
+auto response = co_await client.Get(transport::Url::Parse("https://example.com/api"));
+// response.status_code_, response.headers_, response.body_, response.protocol_ ("http/1.1" or "h2")
+
+auto stream = co_await transport::WebSocketClient::Connect(
+  readiness, transport::Url::Parse("wss://example.com/chat")
+);
+co_await stream->WriteText("hello");
+auto message = co_await stream->Read();
+```
+
+- **`HttpClient`**: `Get`, `Post` and `Send(HttpClientRequest)`. HTTP/1.1 connections are pooled per origin with keep-alive and retried only when an idle connection fails before a safe idempotent request is sent. Redirects (`301`/`302`/`303`/`307`/`308`) are followed up to `max_redirects_`, cross-origin credentials are stripped, and `303`/POST redirects switch to `GET`. `Stop()` closes active and pooled connections and waits for HTTP/2 read loops to exit, so the poller can be torn down right after it returns.
+- **HTTP/2**: when built with `JSPRONET_HTTP2=ON`, HTTPS requests offer ALPN `h2` followed by `http/1.1`; if the TLS engine selects `h2`, concurrent requests multiplex over one `Http2ClientConnection` (nghttp2 handles HPACK, flow control and stream state). Cleartext h2c uses prior knowledge through `HttpClientConfig::prior_knowledge_http2_` or `HttpClientRequest::prior_knowledge_http2_`. Response headers and bodies obey `Limits`; a stream that exceeds them is rejected with `TOO_LARGE`.
+- **`IClientTlsEngine`**: implement `Wrap(ClientTlsParams, inner, limits, timeouts)` to SNI/verify/negotiate TLS and return `ClientTlsResult{transport, negotiated_alpn}`. The engine receives the hostname and ALPN list the client wants to offer.
+- **Client WebSocket**: `WebSocketClient::Connect` dials `ws://` or `wss://`, generates a random `Sec-WebSocket-Key`, validates status `101`, `Upgrade`/`Connection` tokens and `Sec-WebSocket-Accept`, and returns a client-role `WebSocketStream`. Client frames are masked, incoming messages preserve text/binary type, and bytes arriving in the same segment as the `101` response are kept for the first `Read`. `WebSocketStream::Connect(socket, host, target, ...)` is available for callers that already have a socket.
+- **Compression**: the client advertises `gzip`/`br` only when the corresponding decoder is compiled in, and transparently decodes `Content-Encoding` on responses.
+- **Errors**: client failures use `TransportError` codes including `INVALID_URL`, `DNS`, `CONNECT`, `TLS`, `TIMEOUT`, `TOO_LARGE`, `TOO_MANY_REDIRECTS`, `INVALID_UPGRADE`, `HTTP2`, `UNSUPPORTED` and `STOPPED`.
+
 ## Scope and non-goals
 
 `JSProNet` is a transport, not a web framework:
 
-- Server side only: no HTTP or WebSocket client.
-- HTTP/1.1 and cleartext HTTP/2 (`h2c`, [opt-in](#http2)); no HTTP/3. No TLS backend is shipped or linked; a TLS transport is something you implement against `ITransport`, or terminate at a reverse proxy.
+- Clients cover HTTP/1.1, WebSocket (`ws`/`wss`) and, with `JSPRONET_HTTP2`, HTTP/2. HTTP/3 is not implemented; `Upgrade: h2c` is not supported (cleartext HTTP/2 uses prior knowledge), and WebSocket over HTTP/2 (RFC 8441) is not supported.
+- HTTP/1.1 and cleartext HTTP/2 (`h2c`, [opt-in](#http2)); no HTTP/3. No TLS backend is shipped or linked; a TLS transport is something you implement against `ITransport`/`ITlsEngine` (server) or `IClientTlsEngine` (client), or terminate at a reverse proxy.
 - No routing, URL decoding, query parsing or cookies: `target_` and `headers_` are raw. [`StaticFiles`](#static-files) is the one opinionated handler, and it does no more than look a path up in a map.
-- Request bodies are retained up to `Limits::body_bytes_` (1 MiB by default) and delivered whole; they are not streamed, so a very large upload should use the lower layers.
-- Keep-alive is managed by `Server` (idle timeout, `Connection: close` in both directions). When using `HttpRequestReader` directly, the application decides when to close a connection and whether to read another request.
+- Request bodies are retained up to `Limits::body_bytes_` (1 MiB by default) and delivered whole; they are not streamed, so a very large upload should use the lower layers. The same whole-message model applies to client requests and responses.
+- Keep-alive is managed by `Server` (idle timeout, `Connection: close` in both directions) and by `HttpClient` for pooled client connections. When using `HttpRequestReader` directly, the application decides when to close a connection and whether to read another request.
 - WebSocket has no application pings, no extensions such as permessage-deflate, no subprotocol negotiation, and no close frame on `Stop()`. Text and binary messages are both supported in both directions.
-- IPv4 only, always bound to all interfaces.
+- The server is IPv4 only and always bound to all interfaces; the client dials IPv4 and IPv6.
 - One poller thread per `SocketReadiness`, and `ServerConfig::pollers_` defaults to `1`. `epoll` is available on Linux ([I/O backends](#io-backends)) and costs O(ready) per cycle; Windows uses `WSAPoll`, which is O(n), unless `ServerConfig::proactor_threads_` switches connection I/O to an I/O completion port ([completion ports](#completion-ports)). Sharding multiplies the poller ceiling by its count. See the measured ceiling in [Performance](#performance).
 - Writes are coalesced per call, not buffered across calls: `WriteMany` and `WebSocketStream` gather what is already queued, but there is no output buffer a caller can append to and flush later, and no write behind an `AsyncSocket` operation that is already in flight.
 
@@ -1579,6 +1650,8 @@ From this folder, to build only the library:
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DJSPRONET_BUILD_TESTS=OFF
 cmake --build build --target JSProNet
 ```
+
+Client sources are always compiled into `JSProNet`; add `-DJSPRONET_HTTP2=ON` for the HTTP/2 client/server driver, `-DJSPRONET_COMPRESSION=zlib` (or `zlib-ng`) for gzip decoding/encoding, and `-DJSPRONET_BROTLI=ON` for brotli. Public headers are organised under `include/jspronet/core/`, `include/jspronet/http/`, `include/jspronet/websocket/`, `include/jspronet/client/` and `include/jspronet/server/`.
 
 ## License
 

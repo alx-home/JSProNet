@@ -11,6 +11,12 @@ pieces a production server needs. See *Migrating from 1.x* below.
 
 ### Added
 
+- **Client support**:
+  - **`HttpClient`** (`jspronet/client/HttpClient.h`): HTTP/1.1 GET/POST/`Send`, per-origin keep-alive connection pooling, redirect following with method rewriting and credential stripping across origins, phase/request timeouts, response compression decoding, and deterministic `Stop()`.
+  - **HTTP/2 client** (`jspronet/client/Http2Client.h`): nghttp2-backed multiplexed connections (`Http2ClientConnection`), selected automatically through ALPN `h2` on HTTPS when `JSPRONET_HTTP2=ON`, or through prior-knowledge cleartext `h2c` with `HttpClientConfig::prior_knowledge_http2_`.
+  - **`WebSocketClient`** (`jspronet/client/WebSocketClient.h`) and `WebSocketStream::Connect`: `ws://`/`wss://` client upgrade with random key generation, `Sec-WebSocket-Accept` validation, leftover frame bytes preserved after the `101` response, masked outgoing frames via wslay client mode, and text/binary messages.
+  - **Client TLS seam** (`jspronet/client/ClientTls.h`): `IClientTlsEngine` receives hostname/SNI, ALPN offer and the connected transport; `NullClientTlsEngine` is the default and refuses `https`/`wss` with `ErrorCode::TLS`. No TLS backend is bundled.
+  - **Client building blocks**: `Url` parsing and redirect resolution, `TcpConnector` asynchronous DNS plus non-blocking IPv4/IPv6 connect, `HttpRequestSerializer`, `HttpResponseParser` (llhttp response mode, chunked, trailers, interim 1xx, HEAD/204/304, limits), `DecodeBody` for gzip/brotli, and new error codes `INVALID_URL`, `DNS`, `CONNECT`, `TOO_MANY_REDIRECTS`, `HTTP2`, `UNSUPPORTED`.
 - **Header/source folder reorganisation**: public headers now live under `include/jspronet/{core,http,websocket,client,server}/`, and sources under `src/{core,http,websocket,client,server}/`. Include paths updated across the project and README examples.
 - **`Server`**: a one-call facade that owns the listener, the worker pool, keep-alive, the
   configured limits and deadlines, the connection ceiling and graceful drain.

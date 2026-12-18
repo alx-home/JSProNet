@@ -25,15 +25,99 @@ SOFTWARE.
 #include <jspronet/websocket/WebSocketStream.h>
 #include <jspronet/websocket/WebSocketHandshake.h>
 
+#include <jspronet/core/Error.h>
+#include <jspronet/http/HttpResponseParser.h>
+
 #include <cassert>
 #include <stdexcept>
 #include <utility>
 
 namespace transport {
 
-WebSocketStream::WebSocketStream(UpgradeKey, std::shared_ptr<AsyncSocket> socket, std::string input)
+WebSocketStream::WebSocketStream(
+  UpgradeKey,
+  std::shared_ptr<AsyncSocket> socket,
+  std::string                  input,
+  WebSocketProtocol::Role      role
+)
    : socket_(std::move(socket))
+   , protocol_(role)
    , initial_input_(std::move(input)) {}
+
+WPromise<std::shared_ptr<WebSocketStream>>
+WebSocketStream::Connect(
+  std::shared_ptr<AsyncSocket>                     socket,
+  std::string                                      host,
+  std::string                                      target,
+  std::vector<std::pair<std::string, std::string>> extra_headers,
+  Limits                                           limits,
+  Timeouts                                         timeouts
+) {
+   return WPromise<std::shared_ptr<WebSocketStream>>{[socket        = std::move(socket),
+                                                      host          = std::move(host),
+                                                      target        = std::move(target),
+                                                      extra_headers = std::move(extra_headers),
+                                                      limits,
+                                                      timeouts]() mutable {
+      return ConnectImpl(
+        std::move(socket),
+        std::move(host),
+        std::move(target),
+        std::move(extra_headers),
+        limits,
+        timeouts
+      );
+   }};
+}
+
+Promise<std::shared_ptr<WebSocketStream>>
+WebSocketStream::ConnectImpl(
+  std::shared_ptr<AsyncSocket>                     socket,
+  std::string                                      host,
+  std::string                                      target,
+  std::vector<std::pair<std::string, std::string>> extra_headers,
+  Limits                                           limits,
+  Timeouts                                         timeouts
+) {
+   auto request = WebSocketHandshake::BuildClientRequest(host, target, std::move(extra_headers));
+   socket->SetReadDeadline(timeouts.header_);
+
+   try {
+      co_await socket->Write(request.request_);
+   } catch (...) {
+      socket->Stop();
+      throw;
+   }
+
+   HttpResponseParser parser{limits};
+   std::string        leftover{};
+   try {
+      while (!parser.Complete()) {
+         auto input = co_await socket->Read();
+         if (input.empty()) {
+            parser.Finish();
+            break;
+         }
+
+         auto const consumed = parser.Feed(input);
+         if (parser.Complete()) {
+            leftover = input.substr(consumed);
+         }
+      }
+
+      socket->SetReadDeadline(Duration::zero());
+      WebSocketHandshake::ValidateClientResponse(parser.Response(), request.key_);
+   } catch (...) {
+      socket->SetReadDeadline(Duration::zero());
+      socket->Stop();
+      throw;
+   }
+
+   auto stream = std::make_shared<WebSocketStream>(
+     UpgradeKey{}, std::move(socket), std::move(leftover), WebSocketProtocol::Role::CLIENT
+   );
+   co_return stream;
+}
 
 WPromise<std::shared_ptr<WebSocketStream>>
 WebSocketStream::Accept(std::shared_ptr<AsyncSocket> socket, HttpRequest request) {
