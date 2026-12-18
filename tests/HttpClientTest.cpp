@@ -39,11 +39,11 @@ SOFTWARE.
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <atomic>
+#include <array>
 #include <chrono>
 #include <memory>
 #include <mutex>
-#include <stdexcept>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -468,24 +468,22 @@ TEST_CASE("HttpClient merges headers, honours Connection: close and rejects misu
      {"Transfer-Encoding", "chunked"},
      {"Content-Length", "999"},
    };
-   request.body_ = "payload";
-   auto posted   = client.Send(std::move(request));
+   request.body_       = "payload";
+   auto       posted   = client.Send(std::move(request));
    auto const response = ValueOf(posted);
    REQUIRE(response.status_code_ == 200);
    REQUIRE(response.body_ == "x-dup=override;transfer=;length=7;connection=");
 
    transport::HttpClientRequest closing{};
-   closing.url_     = LocalUrl(*server, "/close");
-   closing.headers_ = {{"Connection", "keep-alive,   close  "}};
-   auto closed      = client.Send(std::move(closing));
+   closing.url_              = LocalUrl(*server, "/close");
+   closing.headers_          = {{"Connection", "keep-alive,   close  "}};
+   auto       closed         = client.Send(std::move(closing));
    auto const close_response = ValueOf(closed);
-   REQUIRE(
-     close_response.body_.find("connection=keep-alive,   close") != std::string::npos
-   );
+   REQUIRE(close_response.body_.find("connection=keep-alive,   close") != std::string::npos);
 
    transport::HttpClientRequest single{};
-   single.url_     = LocalUrl(*server, "/single");
-   single.headers_ = {{"Connection", "close"}};
+   single.url_         = LocalUrl(*server, "/single");
+   single.headers_     = {{"Connection", "close"}};
    auto single_promise = client.Send(std::move(single));
    REQUIRE(ValueOf(single_promise).status_code_ == 200);
 
@@ -495,9 +493,9 @@ TEST_CASE("HttpClient merges headers, honours Connection: close and rejects misu
    REQUIRE(ErrorOf(after_stop).Code() == transport::ErrorCode::STOPPED);
 
    transport::HttpClient ws_client{readiness};
-   auto ws_request     = transport::HttpClientRequest{};
-   ws_request.url_     = transport::Url::Parse("ws://127.0.0.1:1/ws");
-   auto ws_promise     = ws_client.Send(std::move(ws_request));
+   auto                  ws_request = transport::HttpClientRequest{};
+   ws_request.url_                  = transport::Url::Parse("ws://127.0.0.1:1/ws");
+   auto ws_promise                  = ws_client.Send(std::move(ws_request));
    REQUIRE(ErrorOf(ws_promise).Code() == transport::ErrorCode::INVALID_URL);
    ws_client.Stop();
 }
@@ -531,9 +529,9 @@ TEST_CASE("HttpClient decodes encoding variants and rejects unsupported coding",
             );
             response.SetHeader("Content-Encoding", "br");
          } else {
-            response.body_     = "not-brotli";
-            response.status_   = transport::Status::OK;
-            response.headers_  = {{"Content-Encoding", "br"}};
+            response.body_    = "not-brotli";
+            response.status_  = transport::Status::OK;
+            response.headers_ = {{"Content-Encoding", "br"}};
          }
       } else if (request.Target() == "/unknown") {
          response.body_ = "opaque";
@@ -564,7 +562,7 @@ TEST_CASE("HttpClient decodes encoding variants and rejects unsupported coding",
       REQUIRE(ErrorOf(br).Code() == transport::ErrorCode::UNSUPPORTED);
    }
 
-   auto unknown = client.Get(LocalUrl(*server, "/unknown"));
+   auto       unknown  = client.Get(LocalUrl(*server, "/unknown"));
    auto const response = ValueOf(unknown);
    REQUIRE(response.body_ == "opaque");
    REQUIRE(response.Get("content-encoding") == "deflate");
@@ -594,7 +592,7 @@ TEST_CASE("HttpClient stops on missing or unsupported redirects", "[client]") {
    transport::SocketReadiness readiness{pool};
    transport::HttpClient      client{readiness};
 
-   auto missing = client.Get(LocalUrl(*server, "/missing"));
+   auto       missing          = client.Get(LocalUrl(*server, "/missing"));
    auto const missing_response = ValueOf(missing);
    REQUIRE(missing_response.status_code_ == 302);
    REQUIRE(missing_response.redirect_count_ == 0);
@@ -630,23 +628,22 @@ TEST_CASE("HttpClient strips credentials across origins on redirect", "[client]"
       return transport::HttpResponse::Text(transport::Status::OK, body);
    });
 
-   auto const running_a = server_a->Run();
+   auto const  running_a = server_a->Run();
    ServerGuard guard_a{*server_a, running_a};
-   auto const running_b = server_b->Run();
+   auto const  running_b = server_b->Run();
    ServerGuard guard_b{*server_b, running_b};
 
    Pool<true, 2>              pool{"http client cross origin test"};
    transport::SocketReadiness readiness{pool};
    auto                       client_config = transport::HttpClientConfig{};
-   client_config.default_headers_           = {{"Authorization", "Bearer default"},
-                                                {"Cookie", "default=1"}};
+   client_config.default_headers_ = {{"Authorization", "Bearer default"}, {"Cookie", "default=1"}};
    transport::HttpClient client{readiness, client_config};
 
    transport::HttpClientRequest request{};
-   request.url_     = LocalUrl(*server_a, "/start");
-   request.headers_ = {{"authorization", "Bearer secret"}, {"Cookie", "session=abc"}};
-   auto redirected  = client.Send(std::move(request));
-   auto const response = ValueOf(redirected);
+   request.url_          = LocalUrl(*server_a, "/start");
+   request.headers_      = {{"authorization", "Bearer secret"}, {"Cookie", "session=abc"}};
+   auto       redirected = client.Send(std::move(request));
+   auto const response   = ValueOf(redirected);
    REQUIRE(response.status_code_ == 200);
    REQUIRE(response.body_ == "auth=;cookie=");
    REQUIRE(response.redirect_count_ == 1);
@@ -669,7 +666,7 @@ TEST_CASE("HttpClient closes excess pooled connections", "[client]") {
 
    Pool<true, 3>              pool{"http client pool cap test"};
    transport::SocketReadiness readiness{pool};
-   auto                       client_config = transport::HttpClientConfig{};
+   auto                       client_config  = transport::HttpClientConfig{};
    client_config.max_connections_per_origin_ = 1;
    transport::HttpClient client{readiness, client_config};
 
@@ -687,7 +684,7 @@ TEST_CASE("HttpClient rejects a TLS engine that returns no transport", "[client]
    transport::ServerConfig config{};
    config.port_                = 0;
    config.require_same_origin_ = false;
-   auto server = transport::Server::Create(config);
+   auto server                 = transport::Server::Create(config);
    server->OnRequest([](transport::Server::Request const&) {
       return transport::HttpResponse::Text(transport::Status::OK, "unused");
    });
@@ -744,7 +741,7 @@ TEST_CASE("TcpConnector reports DNS and connection failures", "[client]") {
 
    std::uint16_t unused_port = 0;
    {
-      auto const listener = transport::SocketPlatform::Listen(0);
+      auto const  listener = transport::SocketPlatform::Listen(0);
       sockaddr_in address{};
 #ifdef _WIN32
       int length = sizeof(address);
@@ -756,19 +753,20 @@ TEST_CASE("TcpConnector reports DNS and connection failures", "[client]") {
       transport::SocketPlatform::Close(listener);
    }
 
-   auto       refused = transport::TcpConnector::Connect(readiness, "127.0.0.1", unused_port, 2000ms);
-   auto const error   = ErrorOf(refused);
+   auto refused     = transport::TcpConnector::Connect(readiness, "127.0.0.1", unused_port, 2000ms);
+   auto const error = ErrorOf(refused);
    bool const expected =
      error.Code() == transport::ErrorCode::CONNECT || error.Code() == transport::ErrorCode::TIMEOUT;
    REQUIRE(expected);
 
-   auto       refused_long = transport::TcpConnector::Connect(readiness, "127.0.0.1", unused_port, 5000ms);
+   auto refused_long =
+     transport::TcpConnector::Connect(readiness, "127.0.0.1", unused_port, 5000ms);
    auto const refused_error = ErrorOf(refused_long);
-   bool const  refused_ok    = refused_error.Code() == transport::ErrorCode::CONNECT
+   bool const refused_ok    = refused_error.Code() == transport::ErrorCode::CONNECT
                               || refused_error.Code() == transport::ErrorCode::TIMEOUT;
    REQUIRE(refused_ok);
 
-   auto const listener = transport::SocketPlatform::Listen(0);
+   auto const  listener = transport::SocketPlatform::Listen(0);
    sockaddr_in laddr{};
 #ifdef _WIN32
    int llen = sizeof(laddr);
@@ -777,8 +775,8 @@ TEST_CASE("TcpConnector reports DNS and connection failures", "[client]") {
 #endif
    REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&laddr), &llen) == 0);
    auto const success_port = ntohs(laddr.sin_port);
-   auto       success = transport::TcpConnector::Connect(readiness, "127.0.0.1", success_port, 2000ms);
-   auto       connected_handle = ValueOf(success);
+   auto success = transport::TcpConnector::Connect(readiness, "127.0.0.1", success_port, 2000ms);
+   auto connected_handle = ValueOf(success);
    REQUIRE(transport::SocketPlatform::Valid(connected_handle));
    transport::SocketPlatform::Close(connected_handle);
    transport::SocketPlatform::Close(listener);
@@ -808,12 +806,12 @@ TEST_CASE("HttpClient cleans up when the TLS engine rejects", "[client]") {
    transport::ServerConfig config{};
    config.port_                = 0;
    config.require_same_origin_ = false;
-   auto server = transport::Server::Create(config);
-   auto const  running = server->Run();
+   auto        server          = transport::Server::Create(config);
+   auto const  running         = server->Run();
    ServerGuard guard{*server, running};
 
-   Pool<true, 2>              pool{"http client rejecting tls test"};
-   transport::SocketReadiness readiness{pool};
+   Pool<true, 2>               pool{"http client rejecting tls test"};
+   transport::SocketReadiness  readiness{pool};
    transport::HttpClientConfig tls_config{};
    tls_config.tls_ = std::make_shared<RejectingTlsEngine>();
    transport::HttpClient client{readiness, tls_config};
@@ -826,8 +824,8 @@ TEST_CASE("HttpClient cleans up when the TLS engine rejects", "[client]") {
 TEST_CASE("HttpClient reports malformed responses from a raw server", "[client]") {
    Pool<true, 2>              pool{"http client raw server test"};
    transport::SocketReadiness readiness{pool};
-   auto const listener = transport::SocketPlatform::Listen(0);
-   sockaddr_in address{};
+   auto const                 listener = transport::SocketPlatform::Listen(0);
+   sockaddr_in                address{};
 #ifdef _WIN32
    int length = sizeof(address);
 #else
@@ -845,19 +843,83 @@ TEST_CASE("HttpClient reports malformed responses from a raw server", "[client]"
          }
       }
       if (transport::SocketPlatform::Valid(client)) {
-         char buffer[1024];
-         static_cast<void>(recv(client, buffer, sizeof(buffer), 0));
+         // Accepted sockets are non-blocking: wait for readiness instead of assuming recv returns
+         // the whole request at once, or the partial response can be sent and the socket closed
+         // while the request is still unread - an RST that overtakes the response.
+         transport::SocketPlatform                                platform{};
+         std::array<transport::SocketPlatform::PollDescriptor, 1> descriptor{};
+         auto const                                               wait_readable = [&] {
+            descriptor[0].fd      = client;
+            descriptor[0].events  = POLLIN;
+            descriptor[0].revents = 0;
+            static_cast<void>(platform.Poll(std::span{descriptor}, 50ms));
+         };
+
+         auto const             deadline = std::chrono::steady_clock::now() + 5s;
+         std::string            request{};
+         std::array<char, 1024> buffer{};
+         while (request.find("\r\n\r\n") == std::string::npos
+                && std::chrono::steady_clock::now() < deadline) {
+            auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
+            if (count > 0) {
+               request.append(buffer.data(), static_cast<std::size_t>(count));
+               continue;
+            }
+
+            if (
+              count == 0
+              || !transport::SocketPlatform::WouldBlock(transport::SocketPlatform::LastError())
+            ) {
+               break;
+            }
+
+            wait_readable();
+         }
+
          auto const partial = std::string{"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc"};
          static_cast<void>(transport::SocketPlatform::Send(client, partial));
+         // Half-close so the client observes the truncated body as a clean end of stream, then
+         // wait for it to close before releasing the socket: closing while the peer is still
+         // reading can turn the orderly FIN into an RST that overtakes the response.
+#ifdef _WIN32
+         shutdown(client, SD_SEND);
+#else
+         shutdown(client, SHUT_WR);
+#endif
+         while (std::chrono::steady_clock::now() < deadline) {
+            auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
+            if (count > 0) {
+               continue;
+            }
+
+            if (
+              count == 0
+              || !transport::SocketPlatform::WouldBlock(transport::SocketPlatform::LastError())
+            ) {
+               break;
+            }
+
+            wait_readable();
+         }
          transport::SocketPlatform::Close(client);
       }
       transport::SocketPlatform::Close(listener);
    }};
 
-   transport::HttpClient      client{readiness};
-   auto url = transport::Url::Parse("http://127.0.0.1:" + std::to_string(port) + "/broken");
+   // If an assertion below fails, unwind joins the server thread instead of calling std::terminate.
+   struct JoinOnExit {
+      std::thread& thread_;
+      ~JoinOnExit() {
+         if (thread_.joinable()) {
+            thread_.join();
+         }
+      }
+   } const join_on_exit{server_thread};
+
+   transport::HttpClient client{readiness};
+   auto url     = transport::Url::Parse("http://127.0.0.1:" + std::to_string(port) + "/broken");
    auto request = client.Get(url);
-   auto error = ErrorOf(request);
+   auto error   = ErrorOf(request);
    REQUIRE(error.Code() == transport::ErrorCode::INVALID_HTTP);
    client.Stop();
    server_thread.join();
@@ -867,30 +929,30 @@ TEST_CASE("HttpClient reports malformed responses from a raw server", "[client]"
 TEST_CASE("HttpClient rethrows prior-knowledge HTTP/2 dial failures", "[http2]") {
    Pool<true, 2>              pool{"http client prior h2 failure test"};
    transport::SocketReadiness readiness{pool};
-   std::uint16_t unused_port = 0;
+   std::uint16_t              unused_port = 0;
    {
-      auto const listener = transport::SocketPlatform::Listen(0);
+      auto const  listener = transport::SocketPlatform::Listen(0);
       sockaddr_in address{};
-#ifdef _WIN32
+#   ifdef _WIN32
       int length = sizeof(address);
-#else
+#   else
       socklen_t length = sizeof(address);
-#endif
+#   endif
       REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
       unused_port = ntohs(address.sin_port);
       transport::SocketPlatform::Close(listener);
    }
 
-   auto                       client_config = transport::HttpClientConfig{};
-   client_config.prior_knowledge_http2_     = true;
-   client_config.connect_timeout_           = 200ms;
+   auto client_config                   = transport::HttpClientConfig{};
+   client_config.prior_knowledge_http2_ = true;
+   client_config.connect_timeout_       = 200ms;
    transport::HttpClient client{readiness, client_config};
 
-   auto url = transport::Url::Parse("http://127.0.0.1:" + std::to_string(unused_port) + "/");
-   auto request = client.Get(url);
-   auto const error = ErrorOf(request);
-   bool const expected = error.Code() == transport::ErrorCode::CONNECT
-                         || error.Code() == transport::ErrorCode::TIMEOUT;
+   auto       url = transport::Url::Parse("http://127.0.0.1:" + std::to_string(unused_port) + "/");
+   auto       request = client.Get(url);
+   auto const error   = ErrorOf(request);
+   bool const expected =
+     error.Code() == transport::ErrorCode::CONNECT || error.Code() == transport::ErrorCode::TIMEOUT;
    REQUIRE(expected);
    client.Stop();
 }
