@@ -1,0 +1,633 @@
+/*
+MIT License
+
+Copyright (c) 2026 Alexandre GARCIN
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#pragma once
+
+#include <jspronet/core/AsyncSocket.h>
+#include <jspronet/http/Compression.h>
+#include <jspronet/core/Config.h>
+#include <jspronet/core/Error.h>
+#include <jspronet/http/HttpRequestParser.h>
+#include <jspronet/http/HttpResponse.h>
+#include <jspronet/core/Observability.h>
+#include <jspronet/core/Proactor.h>
+#include <jspronet/server/Tls.h>
+#include <jspronet/core/Types.h>
+
+#include <promise/promise.h>
+
+#include <cstdint>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+#include <string_view>
+
+namespace transport {
+
+/** @brief How a request was answered, for logging and metrics hooks. */
+struct ExchangeResult {
+   /** @brief Status actually sent. */
+   Status status_{Status::OK};
+   /** @brief Bytes written for the response, header block included. */
+   std::size_t bytes_{};
+   /** @brief Whether the connection stayed open afterwards. */
+   bool keep_alive_{};
+};
+
+/**
+ * @brief Called once per completed exchange, on the handler thread.
+ *
+ * This is the access log. A server that faces clients directly has nothing in front of it to record
+ * what was served, so without this an incident leaves no trace beyond aggregate counters.
+ *
+ * @param result Status, size and keep-alive decision.
+ * @param request Request that was answered.
+ *
+ * @note Runs before the response is written, so it measures a decision rather than a delivery. Keep
+ *       it fast and non-blocking: it is on the request path.
+ */
+using AccessLog = std::function<void(ExchangeResult const&, HttpRequest const&)>;
+
+/** @brief Everything the server needs to start. */
+struct ServerConfig {
+   /** @brief Port to listen on; `0` picks an ephemeral port. */
+   std::uint16_t port_{8080};
+   /** @brief Size limits applied per connection. */
+   Limits limits_{Limits::Default()};
+   /** @brief Deadlines applied to each connection phase. */
+   Timeouts timeouts_{Timeouts::Default()};
+   /** @brief Connection count, per-peer and keep-alive policy. */
+   ConnectionPolicy policy_{ConnectionPolicy::Default()};
+   /** @brief Number of threads used to run handlers. */
+   std::size_t threads_{4};
+
+   /**
+    * @brief Number of poller threads, each owning its own `SocketReadiness`.
+    *
+    * Connections are handed to the pollers round-robin at accept, so readiness work and the
+    * dispatch it causes spread over cores instead of queueing behind one thread. `1` keeps the
+    * single-poller behaviour; values above the machine's core count gain nothing. The listener
+    * itself stays on the first poller: accepting is one syscall per connection, and spreading it
+    * would need `SO_REUSEPORT` and one listener per poller for no measured benefit.
+    */
+   std::size_t pollers_{1};
+
+   /** @brief Whether to reuse connections for further requests when the peer allows it. */
+   bool keep_alive_{true};
+
+#if JSPRONET_HAS_IOCP
+   /**
+    * @brief Number of I/O completion port threads; `0` keeps the readiness poller.
+    *
+    * Setting this switches connection I/O from the poller to a completion port, which removes the
+    * `WSAPoll` scan and the per-completion hand-off to the handler pool: a waiting coroutine is
+    * resumed on the thread that received the completion. Accepting still goes through `Acceptor`,
+    * so `pollers_` is unused in this mode.
+    *
+    * It composes with TLS: the transport the port produces is handed to `ITlsEngine::Wrap`, so an
+    * engine that supports decorating a transport keeps working. An engine that only implements the
+    * readiness overload rejects the connection with `ErrorCode::TLS` rather than serving it
+    * unsecured.
+    *
+    * Only declared where completion ports exist, so selecting it on another platform is a compile
+    * error rather than a runtime surprise.
+    */
+   std::size_t proactor_threads_{0};
+#endif
+
+   /**
+    * @brief TLS engine used for every accepted connection.
+    *
+    * Defaults to `NullTlsEngine`, so a build with no TLS library links no crypto code. Assign your
+    * own engine to negotiate TLS: the HTTP and WebSocket layers never learn the difference.
+    */
+   std::shared_ptr<ITlsEngine> tls_{MakeNullTlsEngine()};
+
+   /**
+    * @brief Metrics counters, always maintained.
+    *
+    * Shared with the poller and every session, so an application can read them at any time. Attach
+    * a `Metrics::Sink` to publish instead of scraping.
+    */
+   std::shared_ptr<Metrics> metrics_{std::make_shared<Metrics>()};
+
+   /**
+    * @brief Time source for every deadline in this server.
+    *
+    * Defaults to `MakeSystemClock()`. Replacing it makes timeouts testable without sleeping: a fake
+    * clock advanced by the test expires the poller waits and the transport deadlines together,
+    * because the transports read time through the poller they are attached to.
+    */
+   std::shared_ptr<Clock> clock_{MakeSystemClock()};
+
+   /** @brief Where the library reports its own diagnostics; null silences them. */
+   std::shared_ptr<LogSink> log_{};
+
+   /**
+    * @brief Per-request access log.
+    *
+    * Called once for every exchange the server completes, with the status it sent, the bytes it
+    * wrote and whether the connection stayed open. Direct-facing deployments need this: with no
+    * reverse proxy there is nothing else recording what was served.
+    */
+   AccessLog access_log_{};
+
+   /**
+    * @brief Response compression: threshold, levels and quality.
+    *
+    * Enabled by default when the build links a coder, because a server facing clients directly has
+    * no proxy to do it. Set `threshold_bytes_` above any body you serve to turn it off without
+    * rebuilding, or build with `JSPRONET_COMPRESSION=none`.
+    */
+   CompressionPolicy compression_{CompressionPolicy::Default()};
+
+#if JSPRONET_HAS_HTTP2
+   /**
+    * @brief Accept cleartext HTTP/2 alongside HTTP/1.1 on the same port.
+    *
+    * A connection that opens with the HTTP/2 preface is served as `h2c` with prior knowledge; every
+    * other connection stays HTTP/1.1. Direct-facing deployments want this: with no TLS there is no
+    * ALPN, so prior knowledge is the only negotiation available, and browsers will not use `h2c`
+    * without it being explicitly configured anyway.
+    *
+    * Only declared where nghttp2 is linked, so selecting it on a build without HTTP/2 is a compile
+    * error rather than a silent no-op.
+    */
+   bool http2_{true};
+#endif
+
+   /**
+    * @brief Authorities this server answers to; empty accepts any well-formed one.
+    *
+    * RFC 9110 7.2 asks a server to reject a request whose `Host` it does not recognise, and that is
+    * what stops DNS rebinding: an attacker points `evil.example` at `127.0.0.1`, the browser then
+    * sends `Host: evil.example`, and a server that only checks "a Host is present" serves the
+    * request to the attacker's page. Listing the names this service is reachable under closes it.
+    *
+    * Entries are compared case-insensitively against the `Host` header, with the port ignored, so
+    * `localhost` matches `localhost:8080` and `127.0.0.1:8080` matches an entry of `127.0.0.1`.
+    *
+    * @note Empty by default, because the correct set is deployment knowledge - a library cannot
+    *       know whether it is reachable as `localhost`, a LAN name or a public host. A
+    *       control-plane server should always set it; see also `require_same_origin_`.
+    */
+   std::vector<std::string> allowed_hosts_{};
+
+   /**
+    * @brief Refuse a WebSocket upgrade whose `Origin` is not one of `allowed_origins_`.
+    *
+    * `true` by default. This is the check that matters for a local control server: a page on any
+    * site can open `ws://127.0.0.1:<port>`, and the WebSocket handshake is not subject to CORS, so
+    * without an `Origin` check the browser is a confused deputy that lets a random website drive
+    * whatever the socket controls.
+    *
+    * A request with no `Origin` is refused while this is on: a browser always sends one for a
+    * WebSocket handshake, so its absence means a non-browser client, which is exactly the case a
+    * relayed control socket should not accept by default. Set `allowed_origins_` to `{"*"}` to
+    * accept any origin, or turn this off for a non-browser client.
+    */
+   bool require_same_origin_{true};
+
+   /**
+    * @brief Origins accepted by `require_same_origin_`; empty accepts the server's own authority.
+    *
+    * Matched exactly (case-insensitive) against the `Origin` header, which is a scheme, host and
+    * port: `http://localhost:8080`, not `localhost`. The special value `*` accepts anything.
+    *
+    * When empty, an origin is accepted when its host is one of `allowed_hosts_` - so a server that
+    * lists its authorities gets same-origin enforcement without repeating them. With neither set,
+    * every upgrade is refused, which is the safe end of the scale: it fails closed and the message
+    * says how to fix it.
+    */
+   std::vector<std::string> allowed_origins_{};
+};
+
+/**
+ * @brief One-call HTTP/1.1 and WebSocket server.
+ *
+ * It owns the pool, the readiness poller and the listener, then runs an accept loop that applies
+ * the configured limits, deadlines, connection caps and graceful shutdown. A handler only has to
+ * return a response; everything a production server needs is already wired:
+ *
+ * ```cpp
+ * auto server = transport::Server::Create(config);
+ * server->OnRequest([](transport::Request const& request) {
+ *    return transport::HttpResponse::Text(transport::Status::OK, "hello");
+ * });
+ * co_await server->Run();
+ * server->Drain(5s);
+ * ```
+ *
+ * `Pool`, `SocketReadiness`, `Acceptor` and `AsyncSocket` stay public for callers that need the
+ * lower layers, but this is the documented entry point.
+ */
+class Server {
+public:
+   /**
+    * @brief A parsed request plus the socket it arrived on.
+    *
+    * Exposes the raw `HttpRequest` and a coroutine-friendly body reader.
+    */
+   class Request {
+   public:
+      /**
+       * @brief Wrap a parsed request and record its body size.
+       *
+       * @param request Parsed request, taken by value.
+       * @param transport Transport that produced it; null when only metadata is handed over.
+       * @param body_bytes Declared body length, or zero when the request has no body.
+       */
+      Request(
+        HttpRequest                     request,
+        std::shared_ptr<PlainTransport> transport,
+        std::size_t                     body_bytes
+      );
+
+      /** @brief Parsed request metadata and headers. */
+      [[nodiscard]] HttpRequest const& Raw() const noexcept { return request_; }
+
+      /** @brief Request method. */
+      [[nodiscard]] Method Method() const noexcept { return request_.method_; }
+
+      /** @brief Request target, for example `/index.html`. */
+      [[nodiscard]] std::string_view Target() const noexcept { return request_.target_; }
+
+      /** @brief Case-insensitive header lookup. */
+      [[nodiscard]] std::optional<std::string_view> Header(std::string_view name) const noexcept {
+         return request_.Get(name);
+      }
+
+      /** @brief Typed header lookup. */
+      [[nodiscard]] std::optional<std::string_view> Header(transport::Header name) const noexcept {
+         return request_.Get(name);
+      }
+
+      /** @brief Declared body size, or zero when there is none. */
+      [[nodiscard]] std::size_t BodySize() const noexcept { return body_bytes_; }
+
+      /**
+       * @brief Read the whole body.
+       *
+       * @return The body bytes, empty when the request has none.
+       *
+       * @note Bounded by `Limits::body_bytes_`; a larger body rejects with `ErrorCode::TOO_LARGE`.
+       */
+      [[nodiscard]] WPromise<std::string> ReadBody() noexcept(false);
+
+   private:
+      HttpRequest                     request_;
+      std::shared_ptr<PlainTransport> transport_;
+      std::size_t                     body_bytes_{};
+      bool                            body_consumed_{};
+   };
+
+   /** @brief Handler for a plain HTTP exchange. */
+   using RequestHandler = std::function<HttpResponse(Request const&)>;
+
+   /**
+    * @brief Handler deciding whether an `Expect: 100-continue` upload is wanted.
+    *
+    * @param headers Request metadata; the body has not been read yet.
+    *
+    * @return `true` to send `100 Continue`; `false` to answer `417` and close without reading the
+    * body.
+    */
+   using ExpectHandler = std::function<bool(HttpRequest const& headers)>;
+
+   /**
+    * @brief Handler for an upgrade; it owns the connection until its promise settles.
+    *
+    * The handler performs the handshake itself - usually with `WebSocketStream::Accept` - and
+    * resolves once the session is over. The server keeps the connection tracked and accounted for
+    * while the promise is pending, then closes the socket.
+    *
+    * Ownership is what makes this the right shape: `WebSocketStream` allows one reader, so a
+    * handler that shared the stream with the server would lose messages to whichever side read
+    * first. Rejecting an upgrade is the handler's own decision, and it can write whatever response
+    * it wants before resolving.
+    */
+   using UpgradeHandler =
+     std::function<WPromise<void>(Request const&, std::shared_ptr<AsyncSocket>)>;
+
+   /**
+    * @brief Create a server and bind its listener.
+    *
+    * @param config Listener, limits, deadlines and policy.
+    *
+    * @return The server, ready for handlers and `Run`.
+    *
+    * @throws std::system_error if the listener cannot be created or bound.
+    * @throws TransportError if the server state cannot be allocated.
+    */
+   [[nodiscard]] static std::shared_ptr<Server> Create(ServerConfig config = {}) noexcept(false);
+
+   /** @brief Stop accepting, drain live connections and release everything. */
+   ~Server();
+
+   Server(Server const&)            = delete;
+   Server& operator=(Server const&) = delete;
+
+   /**
+    * @brief Install the HTTP handler.
+    *
+    * @param handler Called for every non-upgrade request. Defaults to `404 Not Found`.
+    *
+    * @return This server, for chaining.
+    */
+   Server& OnRequest(RequestHandler handler);
+
+   /**
+    * @brief Install the upgrade handler.
+    *
+    * @param handler Performs the handshake and owns the connection until its promise settles.
+    *
+    * @return This server, for chaining.
+    */
+   Server& OnUpgrade(UpgradeHandler handler);
+
+   /**
+    * @brief Install an `Expect: 100-continue` decision handler.
+    *
+    * @param handler Called once the headers arrived and before the body is read. Without one, the
+    *        interim `100 Continue` is sent automatically.
+    *
+    * @return This server, for chaining.
+    */
+   Server& OnExpect(ExpectHandler handler);
+
+   /**
+    * @brief Accept and serve connections until `Drain()` or `Stop()`.
+    *
+    * @return A promise resolved once the accept loop has finished.
+    *
+    * @note The coroutine keeps itself alive with a shared reference, so it is safe to spawn and
+    *       forget, but the returned handle must not be dropped undetached (see the promise rules).
+    */
+   [[nodiscard]] WPromise<void> Run() noexcept(false);
+
+   /**
+    * @brief Graceful shutdown with a deadline.
+    *
+    * Stops accepting, asks live connections to close (`Connection: close`), waits for in-flight
+    * exchanges up to the deadline, then force-closes whatever is left.
+    *
+    * @param deadline How long in-flight work may take; `0` closes immediately.
+    *
+    * @return The number of connections that were still open when it returned.
+    */
+   std::size_t Drain(Duration deadline) noexcept;
+
+   /**
+    * @brief Immediate shutdown: stop accepting and close every connection.
+    */
+   void Stop() noexcept;
+
+   /**
+    * @brief Bound port, useful when the configuration asked for an ephemeral one.
+    *
+    * @return The port the listener is bound to.
+    */
+   [[nodiscard]] std::uint16_t Port() const noexcept { return port_; }
+
+   /**
+    * @brief Number of connections currently being served.
+    *
+    * @return The live count.
+    */
+   [[nodiscard]] std::size_t Connections() const noexcept;
+
+   /**
+    * @brief Number of poller threads actually running.
+    *
+    * @return The poller count, clamped to at least one.
+    */
+   [[nodiscard]] std::size_t Pollers() const noexcept;
+
+   /**
+    * @brief Whether the server has stopped accepting.
+    *
+    * @return True after `Drain()` or `Stop()`.
+    */
+   [[nodiscard]] bool Stopped() const noexcept;
+
+private:
+   struct State;
+
+   explicit Server(ServerConfig config) noexcept(false);
+
+   /**
+    * @brief Accept loop body: take connections until the server is asked to stop.
+    *
+    * @param state Server state.
+    *
+    * @return A promise resolved when accepting stops.
+    */
+   static Promise<void> RunLoop(std::shared_ptr<State> state) noexcept(false);
+
+   /**
+    * @brief Serve one accepted connection: build its transport, account for it, start the session.
+    *
+    * @param state Server state.
+    * @param handle Accepted native socket; ownership transfers.
+    * @param over_limit Whether the connection must be answered with 503.
+    * @param peer Peer IPv4 address, for per-peer accounting.
+    *
+    * @return A promise handle resolved once the session has been started or refused.
+    */
+   static WPromise<void> StartSession(
+     std::shared_ptr<State> state,
+     NativeSocket           handle,
+     bool                   over_limit,
+     std::uint32_t          peer
+   ) noexcept(false);
+
+   /** @brief Coroutine body of `StartSession`, split for the usual `WPromise` reason. */
+   static Promise<void> StartSessionBody(
+     std::shared_ptr<State> state,
+     NativeSocket           handle,
+     bool                   over_limit,
+     std::uint32_t          peer
+   ) noexcept(false);
+
+   /** @brief Result of one request/response exchange on a keep-alive connection. */
+   struct ExchangeOutcome {
+      /** @brief Whether the connection should serve another request. */
+      bool keep_alive_{false};
+      /**
+       * @brief Bytes the peer already sent beyond this request.
+       *
+       * A pipelined peer sends several requests in one segment; the remainder belongs to the next
+       * request and is handed back on the following read. Discarding it stalls the peer.
+       */
+      std::string leftover_{};
+   };
+
+   /**
+    * @brief Session body, taking the state by value so a detached session cannot outlive it.
+    *
+    * @param state Server state, kept alive for the whole session.
+    * @param socket Adopted connection.
+    * @param over_limit Whether the connection must be answered with 503.
+    *
+    * @return A promise resolved when the connection is finished.
+    */
+   static Promise<void> ServeImpl(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     bool                         over_limit,
+     std::uint32_t                peer
+   ) noexcept(false);
+
+   /**
+    * @brief Body of one exchange: read a request, dispatch it, write the response.
+    *
+    * @param state Server state.
+    * @param socket Connection to serve.
+    * @param over_limit Whether to answer 503 without reading further requests.
+    * @param pending Bytes left over from the previous request.
+    *
+    * @return The outcome, including any bytes belonging to the next request.
+    */
+   static Promise<ExchangeOutcome> ExchangeBody(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     bool                         over_limit,
+     std::string                  pending
+   ) noexcept(false);
+
+   /**
+    * @brief Awaitable form of `ExchangeBody`.
+    *
+    * A coroutine cannot return `WPromise` directly, and `co_await` on a bare `Promise` is not
+    * supported by the promise library, so the two are kept apart: the body is a `Promise` coroutine
+    * and this is the handle callers await.
+    *
+    * @param state Server state.
+    * @param socket Connection to serve.
+    * @param over_limit Whether to answer 503 without reading further requests.
+    * @param pending Bytes left over from the previous request.
+    *
+    * @return A promise handle resolved with the outcome of the exchange.
+    */
+   static WPromise<ExchangeOutcome> ExchangeImpl(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     bool                         over_limit,
+     std::string                  pending
+   ) noexcept(false);
+
+   /**
+    * @brief Read one request, writing the failure response if the peer cannot be read.
+    *
+    * @param state Server state.
+    * @param socket Connection to read from.
+    * @param pending Bytes left over from the previous request.
+    *
+    * @return A promise handle resolved with the request, or `std::nullopt` once an error response
+    *         has already been written and the connection must close.
+    */
+   static WPromise<std::optional<HttpRequest>> ReadOrRefuse(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     std::string                  pending
+   ) noexcept(false);
+
+   /**
+    * @brief Body of `ReadOrRefuse`, split for the same reason as `ExchangeBody`.
+    *
+    * @param state Server state.
+    * @param socket Connection to read from.
+    * @param pending Bytes left over from the previous request.
+    *
+    * @return The request, or `std::nullopt` after writing the failure response.
+    */
+   static Promise<std::optional<HttpRequest>> ReadOrRefuseBody(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     std::string                  pending
+   ) noexcept(false);
+
+   /**
+    * @brief Answer a request that could not be read, then report that the connection must close.
+    *
+    * @param socket Connection to answer on.
+    * @param error Failure that stopped the read.
+    *
+    * @return A promise handle resolving to `std::nullopt`; the error must outlive the await.
+    */
+   static WPromise<std::optional<HttpRequest>>
+   Refuse(std::shared_ptr<AsyncSocket> socket, TransportError const& error) noexcept(false);
+
+   /**
+    * @brief Body of `Refuse`, split for the same reason as `ExchangeBody`.
+    *
+    * @param socket Connection to answer on.
+    * @param error Failure that stopped the read.
+    *
+    * @return Always `std::nullopt`.
+    */
+   static Promise<std::optional<HttpRequest>>
+   RefuseBody(std::shared_ptr<AsyncSocket> socket, TransportError const& error) noexcept(false);
+
+   /**
+    * @brief Run the HTTP handler and write its response.
+    *
+    * @param state Server state.
+    * @param socket Connection to answer on.
+    * @param request Request to dispatch; the caller must await this before it goes out of scope.
+    *
+    * @return A promise handle resolving to `true` to keep the connection open.
+    */
+   static WPromise<bool> Respond(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     HttpRequest const&           request
+   ) noexcept(false);
+
+   /**
+    * @brief Body of `Respond`, split for the same reason as `ExchangeBody`.
+    *
+    * @param state Server state.
+    * @param socket Connection to answer on.
+    * @param request Request to dispatch.
+    *
+    * @return `true` to keep the connection open for another request.
+    */
+   static Promise<bool> RespondBody(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     HttpRequest const&           request
+   ) noexcept(false);
+
+   /** @brief Server state, shared so a detached session cannot outlive it. */
+   std::shared_ptr<State> state_;
+
+   /** @brief Bound port, kept for `Port()`. */
+   std::uint16_t port_{0};
+};
+
+}  // namespace transport

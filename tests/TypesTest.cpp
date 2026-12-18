@@ -22,11 +22,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
-#include <jspronet/Error.h>
-#include <jspronet/HttpRequestParser.h>
-#include <jspronet/HttpResponse.h>
-#include <jspronet/Observability.h>
-#include <jspronet/Types.h>
+#include <jspronet/core/Error.h>
+#include <jspronet/http/HttpRequestParser.h>
+#include <jspronet/http/HttpResponse.h>
+#include <jspronet/core/Observability.h>
+#include <jspronet/core/Types.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_tostring.hpp>

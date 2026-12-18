@@ -221,7 +221,7 @@ if(JSPRONET_HTTP2)
         # `ssize_t` normally comes from its configure step; forced in so its headers parse.
         if(MSVC)
             target_compile_options(nghttp2 PRIVATE
-                "/FI${CMAKE_CURRENT_SOURCE_DIR}/src/Nghttp2Win32Compat.h")
+                "/FI${CMAKE_CURRENT_SOURCE_DIR}/src/http/Nghttp2Win32Compat.h")
         endif()
     else()
         # Byte-order helpers come from the platform headers on POSIX. Without these it falls back to
@@ -255,33 +255,33 @@ else()
     target_compile_definitions(wslay PRIVATE HAVE_ARPA_INET_H HAVE_NETINET_IN_H)
 endif()
 if(MSVC)
-    target_compile_options(wslay PRIVATE "/FI${CMAKE_CURRENT_SOURCE_DIR}/src/WslayCompat.h")
+    target_compile_options(wslay PRIVATE "/FI${CMAKE_CURRENT_SOURCE_DIR}/src/websocket/WslayCompat.h")
 endif()
 
 win32_library(TARGET_NAME JSProNet
     STATIC
     FILES
-        src/Acceptor.cpp
-src/AsyncSocket.cpp
-        src/SocketPlatform.cpp
-        src/SocketReadiness.cpp
-        src/IoBackendEpoll.cpp
-src/IoBackendPoll.cpp
-src/IocpProactor.cpp
-src/Observability.cpp
-src/Compression.cpp
-src/StaticFiles.cpp
-src/Http2.cpp
-src/Tls.cpp
-src/Transport.cpp
-src/TransportIocp.cpp
-        src/HttpRequestParser.cpp
-        src/HttpRequestReader.cpp
-        src/HttpResponse.cpp
-src/Server.cpp
-        src/WebSocketHandshake.cpp
-        src/WebSocketProtocol.cpp
-        src/WebSocketStream.cpp
+src/core/Acceptor.cpp
+src/core/AsyncSocket.cpp
+src/core/IoBackendEpoll.cpp
+src/core/IoBackendPoll.cpp
+src/core/IocpProactor.cpp
+src/core/Observability.cpp
+src/core/SocketPlatform.cpp
+src/core/SocketReadiness.cpp
+src/core/Transport.cpp
+src/core/TransportIocp.cpp
+src/server/Server.cpp
+src/server/Tls.cpp
+src/http/Compression.cpp
+src/http/Http2.cpp
+src/http/HttpRequestParser.cpp
+src/http/HttpRequestReader.cpp
+src/http/HttpResponse.cpp
+src/http/StaticFiles.cpp
+src/websocket/WebSocketHandshake.cpp
+src/websocket/WebSocketProtocol.cpp
+src/websocket/WebSocketStream.cpp
 )
 add_library(alx-home::jspronet ALIAS JSProNet)
 target_compile_features(JSProNet PUBLIC cxx_std_23)

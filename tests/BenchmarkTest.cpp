@@ -24,14 +24,14 @@ SOFTWARE.
 
 #define CATCH_CONFIG_ENABLE_BENCHMARKING
 
-#include <jspronet/AsyncSocket.h>
-#include <jspronet/Compression.h>
-#include <jspronet/HttpRequestParser.h>
-#include <jspronet/HttpResponse.h>
-#include <jspronet/SocketPlatform.h>
-#include <jspronet/SocketReadiness.h>
-#include <jspronet/WebSocketHandshake.h>
-#include <jspronet/WebSocketProtocol.h>
+#include <jspronet/core/AsyncSocket.h>
+#include <jspronet/http/Compression.h>
+#include <jspronet/http/HttpRequestParser.h>
+#include <jspronet/http/HttpResponse.h>
+#include <jspronet/core/SocketPlatform.h>
+#include <jspronet/core/SocketReadiness.h>
+#include <jspronet/websocket/WebSocketHandshake.h>
+#include <jspronet/websocket/WebSocketProtocol.h>
 
 #include <catch2/benchmark/catch_benchmark.hpp>
 #include <catch2/catch_test_macros.hpp>

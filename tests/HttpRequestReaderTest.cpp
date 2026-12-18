@@ -22,9 +22,9 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
-#include <jspronet/HttpRequestReader.h>
-#include <jspronet/SocketReadiness.h>
-#include <jspronet/SocketPlatform.h>
+#include <jspronet/http/HttpRequestReader.h>
+#include <jspronet/core/SocketReadiness.h>
+#include <jspronet/core/SocketPlatform.h>
 
 #ifdef _WIN32
 #   include <winsock2.h>

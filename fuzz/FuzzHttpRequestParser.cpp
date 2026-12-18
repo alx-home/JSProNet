@@ -38,9 +38,9 @@ SOFTWARE.
  *   33..255  `Feed` one byte per call
  */
 
-#include <jspronet/Error.h>
-#include <jspronet/HttpRequestParser.h>
-#include <jspronet/Types.h>
+#include <jspronet/core/Error.h>
+#include <jspronet/http/HttpRequestParser.h>
+#include <jspronet/core/Types.h>
 
 #include <algorithm>
 #include <cstddef>

@@ -31,10 +31,10 @@ SOFTWARE.
  * a completion, and settling exactly once.
  */
 
-#include <jspronet/Error.h>
-#include <jspronet/Proactor.h>
-#include <jspronet/SocketPlatform.h>
-#include <jspronet/Transport.h>
+#include <jspronet/core/Error.h>
+#include <jspronet/core/Proactor.h>
+#include <jspronet/core/SocketPlatform.h>
+#include <jspronet/core/Transport.h>
 
 #include <catch2/catch_test_macros.hpp>
 

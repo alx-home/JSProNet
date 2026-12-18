@@ -28,12 +28,12 @@ SOFTWARE.
 // instead of a guessed one that cannot find `wslay/wslay.h` and greys the whole file out.
 #if defined(__linux__)
 
-#   include <jspronet/SocketPlatform.h>
-#   include <jspronet/Acceptor.h>
-#   include <jspronet/Config.h>
-#   include <jspronet/IoBackend.h>
-#   include <jspronet/SocketReadiness.h>
-#   include <jspronet/WebSocketProtocol.h>
+#   include <jspronet/core/SocketPlatform.h>
+#   include <jspronet/core/Acceptor.h>
+#   include <jspronet/core/Config.h>
+#   include <jspronet/core/IoBackend.h>
+#   include <jspronet/core/SocketReadiness.h>
+#   include <jspronet/websocket/WebSocketProtocol.h>
 #   include <functional>
 #   include <utility>
 #   include <catch2/catch_test_macros.hpp>

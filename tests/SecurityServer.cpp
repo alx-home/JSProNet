@@ -43,9 +43,9 @@ SOFTWARE.
  * Prints `listening <port>` on stdout once bound and serves until the process is terminated.
  */
 
-#include <jspronet/Server.h>
-#include <jspronet/StaticFiles.h>
-#include <jspronet/WebSocketStream.h>
+#include <jspronet/server/Server.h>
+#include <jspronet/http/StaticFiles.h>
+#include <jspronet/websocket/WebSocketStream.h>
 
 #include <cstdint>
 #include <cstdlib>

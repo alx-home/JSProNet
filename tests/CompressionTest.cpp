@@ -31,9 +31,9 @@ SOFTWARE.
  * wildcard, and `identity` is always available.
  */
 
-#include <jspronet/Compression.h>
-#include <jspronet/HttpResponse.h>
-#include <jspronet/Types.h>
+#include <jspronet/http/Compression.h>
+#include <jspronet/http/HttpResponse.h>
+#include <jspronet/core/Types.h>
 
 #include <catch2/catch_test_macros.hpp>
 

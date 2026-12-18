@@ -38,7 +38,7 @@ SOFTWARE.
  * that arrives in an arbitrary number of pieces.
  */
 
-#include <jspronet/WebSocketProtocol.h>
+#include <jspronet/websocket/WebSocketProtocol.h>
 
 #include <algorithm>
 #include <cstddef>

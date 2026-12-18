@@ -11,6 +11,7 @@ pieces a production server needs. See *Migrating from 1.x* below.
 
 ### Added
 
+- **Header/source folder reorganisation**: public headers now live under `include/jspronet/{core,http,websocket,client,server}/`, and sources under `src/{core,http,websocket,client,server}/`. Include paths updated across the project and README examples.
 - **`Server`**: a one-call facade that owns the listener, the worker pool, keep-alive, the
   configured limits and deadlines, the connection ceiling and graceful drain.
   - `Server::Create(ServerConfig)` binds and returns a ready server.

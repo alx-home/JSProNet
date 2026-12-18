@@ -37,10 +37,10 @@ SOFTWARE.
  *   - a rejected handshake throws `TransportError` and never returns a response.
  */
 
-#include <jspronet/Error.h>
-#include <jspronet/HttpRequestParser.h>
-#include <jspronet/Types.h>
-#include <jspronet/WebSocketHandshake.h>
+#include <jspronet/core/Error.h>
+#include <jspronet/http/HttpRequestParser.h>
+#include <jspronet/core/Types.h>
+#include <jspronet/websocket/WebSocketHandshake.h>
 
 #include <cstddef>
 #include <cstdint>

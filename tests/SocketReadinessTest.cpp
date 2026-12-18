@@ -37,11 +37,11 @@ SOFTWARE.
 #   endif
 #endif
 
-#include <jspronet/SocketPlatform.h>
-#include <jspronet/SocketReadiness.h>
-#include <jspronet/AsyncSocket.h>
-#include <jspronet/IoBackend.h>
-#include <jspronet/Observability.h>
+#include <jspronet/core/SocketPlatform.h>
+#include <jspronet/core/SocketReadiness.h>
+#include <jspronet/core/AsyncSocket.h>
+#include <jspronet/core/IoBackend.h>
+#include <jspronet/core/Observability.h>
 #include <catch2/catch_test_macros.hpp>
 #include <array>
 #include <atomic>

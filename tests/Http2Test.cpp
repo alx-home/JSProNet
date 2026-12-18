@@ -31,13 +31,13 @@ SOFTWARE.
  * that only compiles is worth nothing, so the assertions are on what a client actually observes.
  */
 
-#include <jspronet/Http2.h>
+#include <jspronet/http/Http2.h>
 
 #if JSPRONET_HAS_HTTP2
 
-#   include <jspronet/Server.h>
-#   include <jspronet/SocketPlatform.h>
-#   include <jspronet/Types.h>
+#   include <jspronet/server/Server.h>
+#   include <jspronet/core/SocketPlatform.h>
+#   include <jspronet/core/Types.h>
 
 #   include <catch2/catch_test_macros.hpp>
 

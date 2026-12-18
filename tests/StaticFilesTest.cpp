@@ -31,7 +31,7 @@ SOFTWARE.
  * table and the SPA fallback are asserted here rather than trusted.
  */
 
-#include <jspronet/StaticFiles.h>
+#include <jspronet/http/StaticFiles.h>
 
 #include <catch2/catch_test_macros.hpp>
 

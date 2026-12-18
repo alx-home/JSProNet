@@ -219,8 +219,8 @@ ctest --test-dir build --output-on-failure
 Minimal request handler:
 
 ```cpp
-#include <jspronet/HttpRequestReader.h>
-#include <jspronet/HttpResponse.h>
+#include <jspronet/http/HttpRequestReader.h>
+#include <jspronet/http/HttpResponse.h>
 
 #include <memory>
 
@@ -244,7 +244,7 @@ For anything beyond a single connection, use [`Server`](#server-the-one-call-fac
 `Server` is the documented entry point. It creates the poller and the worker pool, binds the listener, accepts until told to stop, applies the configured limits and deadlines, keeps connections alive where the peer allows it, sheds load past the connection ceiling, and drains gracefully. A whole server is two lambdas:
 
 ```cpp
-#include <jspronet/Server.h>
+#include <jspronet/server/Server.h>
 
 auto config         = transport::ServerConfig{};
 config.port_        = 8080;
@@ -324,12 +324,12 @@ The layers stay public and usable on their own: [`SocketReadiness`](#socket-read
 A complete server: plain HTTP requests get a text response, WebSocket upgrades become an echo session, and pressing Enter shuts everything down cleanly.
 
 ```cpp
-#include <jspronet/AsyncSocket.h>
-#include <jspronet/HttpRequestReader.h>
-#include <jspronet/HttpResponse.h>
-#include <jspronet/SocketPlatform.h>
-#include <jspronet/SocketReadiness.h>
-#include <jspronet/WebSocketStream.h>
+#include <jspronet/core/AsyncSocket.h>
+#include <jspronet/http/HttpRequestReader.h>
+#include <jspronet/http/HttpResponse.h>
+#include <jspronet/core/SocketPlatform.h>
+#include <jspronet/core/SocketReadiness.h>
+#include <jspronet/websocket/WebSocketStream.h>
 
 #include <chrono>
 #include <exception>
@@ -491,15 +491,15 @@ Notes:
 ## Quick Card
 
 ```cpp
-#include <jspronet/AsyncSocket.h>
-#include <jspronet/HttpRequestParser.h>
-#include <jspronet/HttpRequestReader.h>
-#include <jspronet/HttpResponse.h>
-#include <jspronet/SocketPlatform.h>
-#include <jspronet/SocketReadiness.h>
-#include <jspronet/WebSocketHandshake.h>
-#include <jspronet/WebSocketProtocol.h>
-#include <jspronet/WebSocketStream.h>
+#include <jspronet/core/AsyncSocket.h>
+#include <jspronet/http/HttpRequestParser.h>
+#include <jspronet/http/HttpRequestReader.h>
+#include <jspronet/http/HttpResponse.h>
+#include <jspronet/core/SocketPlatform.h>
+#include <jspronet/core/SocketReadiness.h>
+#include <jspronet/websocket/WebSocketHandshake.h>
+#include <jspronet/websocket/WebSocketProtocol.h>
+#include <jspronet/websocket/WebSocketStream.h>
 
 #include <memory>
 #include <string>
@@ -592,7 +592,7 @@ std::string Offline(std::string_view received) {
 `SocketReadiness` runs one poller thread for every socket (`poll` on Linux, `WSAPoll` on Windows) and completes waits on the `Pool<true, N>` passed to its constructor.
 
 ```cpp
-#include <jspronet/SocketReadiness.h>
+#include <jspronet/core/SocketReadiness.h>
 
 #include <exception>
 #include <iostream>
@@ -619,7 +619,7 @@ WPromise<void> LogWhenReadable(transport::SocketReadiness& readiness, transport:
 - Wrap native handles in `SocketPlatform::Socket`: its destructor closes the handle, `Get()` borrows it, and `Release()` transfers ownership. It is movable but not copyable.
 
 ```cpp
-#include <jspronet/Acceptor.h>
+#include <jspronet/core/Acceptor.h>
 
 transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
 policy.max_connections_ = 5'000;
@@ -662,7 +662,7 @@ for (;;) {
 - Port `0` binds an ephemeral port. `SocketPlatform::Listen` does not report it; ask the operating system, or read `Server::Port()` when using the facade:
 
 ```cpp
-#include <jspronet/SocketPlatform.h>
+#include <jspronet/core/SocketPlatform.h>
 
 #include <cstdint>
 #include <stdexcept>
@@ -697,7 +697,7 @@ std::uint16_t BoundPort(transport::NativeSocket listener) {
 - `Stop()` cancels pending waits and makes later calls reject with `Socket is stopped`. The handle is closed when the last `std::shared_ptr` is released.
 
 ```cpp
-#include <jspronet/AsyncSocket.h>
+#include <jspronet/core/AsyncSocket.h>
 
 #include <memory>
 #include <string>
@@ -733,8 +733,8 @@ Promise<void> EchoBytes(std::shared_ptr<transport::AsyncSocket> socket) {
 - Each `Read` parses from the socket again and never sees an earlier request's `remaining_`. On keep-alive connections, either close when `remaining_` is not empty or parse it with `HttpRequestParser` first.
 
 ```cpp
-#include <jspronet/HttpRequestReader.h>
-#include <jspronet/HttpResponse.h>
+#include <jspronet/http/HttpRequestReader.h>
+#include <jspronet/http/HttpResponse.h>
 
 #include <memory>
 #include <optional>
@@ -789,7 +789,7 @@ auto read = transport::HttpRequestReader::Read(
 `HttpResponse` carries a `Status` enum (default `Status::OK`), `headers_`, `body_` and `include_content_length_` (default `true`). The named builders - `HttpResponse::Text`, `Json`, `Empty`, `Redirect` - fill the status, the content type and the length consistently; `status_text_` overrides the reason phrase and `status_code_` carries a vendor code.
 
 ```cpp
-#include <jspronet/HttpResponse.h>
+#include <jspronet/http/HttpResponse.h>
 
 #include <string>
 
@@ -839,8 +839,8 @@ and `NoContent()` returns `HTTP/1.1 204 No Content\r\n\r\n`.
 - The handshake ignores `Origin`, `Sec-WebSocket-Protocol` and `Sec-WebSocket-Extensions`. To refuse cross-site browser connections, check `Origin` before calling `Accept`.
 
 ```cpp
-#include <jspronet/HttpRequestReader.h>
-#include <jspronet/WebSocketStream.h>
+#include <jspronet/http/HttpRequestReader.h>
+#include <jspronet/websocket/WebSocketStream.h>
 
 #include <exception>
 #include <memory>
@@ -901,9 +901,9 @@ Promise<void> ServeChat(Chat& chat, std::shared_ptr<transport::AsyncSocket> sock
 `HttpRequestParser`, `WebSocketHandshake` and `WebSocketProtocol` turn bytes into values and values into bytes. The socket classes are built from them, and you can use them directly with another transport or in unit tests:
 
 ```cpp
-#include <jspronet/HttpRequestParser.h>
-#include <jspronet/WebSocketHandshake.h>
-#include <jspronet/WebSocketProtocol.h>
+#include <jspronet/http/HttpRequestParser.h>
+#include <jspronet/websocket/WebSocketHandshake.h>
+#include <jspronet/websocket/WebSocketProtocol.h>
 
 #include <iostream>
 #include <string_view>
@@ -957,7 +957,7 @@ reply frame: 12 bytes
 Everything above the socket - the HTTP reader, WebSocket framing, keep-alive and the `Server` facade - talks to an **`ITransport`**, not to a raw descriptor. That is the extension point: implement two methods and the whole stack runs over your byte stream.
 
 ```cpp
-#include <jspronet/Transport.h>
+#include <jspronet/core/Transport.h>
 
 class ITransport {
 public:
@@ -988,7 +988,7 @@ auto socket = transport::AsyncSocket::Wrap(my_transport, handle);
 `ITlsEngine` is the injection point, and it is one method plus two flags:
 
 ```cpp
-#include <jspronet/Tls.h>
+#include <jspronet/server/Tls.h>
 
 class ITlsEngine {
 public:
@@ -1168,7 +1168,7 @@ The remaining messages report internal failures: `HTTP parser made no progress` 
 The poller waits through an `IIoBackend`, chosen per poller. The reactor above it is identical either way, so switching is one argument:
 
 ```cpp
-#include <jspronet/IoBackend.h>
+#include <jspronet/core/IoBackend.h>
 
 // Portable: poll / WSAPoll. O(n) per call, everywhere.
 auto readiness = transport::SocketReadiness{dispatcher, metrics, transport::MakePollBackend()};
@@ -1255,7 +1255,7 @@ server->Pollers();                        // 4 - clamped to at least 1
 A server you cannot see into is not operable. The counters are **always maintained** (cheap atomics); a sink only decides where they go.
 
 ```cpp
-#include <jspronet/Observability.h>
+#include <jspronet/core/Observability.h>
 
 class MySink final : public transport::Metrics::Sink {
 public:
@@ -1325,8 +1325,8 @@ Measured on Release, 100 KiB of repetitive HTML, over six clean runs (a seventh 
 A server that embeds a web UI has to serve a bundle, and the obvious version of that is wrong in one specific, silent way: a production build emits a separate `.css`, browsers apply strict MIME checking to a stylesheet, and a `.css` answered as `text/html` is **refused** — so the app renders unstyled and the console blames a file that is fine. `StaticFiles.h` is that handler, written once:
 
 ```cpp
-#include <jspronet/Server.h>
-#include <jspronet/StaticFiles.h>
+#include <jspronet/server/Server.h>
+#include <jspronet/http/StaticFiles.h>
 
 // Usually a generated table: path -> bytes, so nothing is read from disk at run time.
 extern std::map<std::string, std::string, std::less<>> const& WEB_BUNDLE;

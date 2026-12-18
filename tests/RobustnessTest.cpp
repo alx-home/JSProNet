@@ -33,21 +33,21 @@ SOFTWARE.
  * - The slowloris pattern from CERT/OWASP: one byte at a time, under a deadline.
  */
 
-#include <jspronet/Acceptor.h>
-#include <jspronet/AsyncSocket.h>
-#include <jspronet/Error.h>
-#include <jspronet/HttpRequestParser.h>
-#include <jspronet/HttpRequestReader.h>
-#include <jspronet/IoBackend.h>
-#include <jspronet/Observability.h>
-#include <jspronet/Server.h>
-#include <jspronet/SocketPlatform.h>
-#include <jspronet/SocketReadiness.h>
-#include <jspronet/Tls.h>
-#include <jspronet/Transport.h>
-#include <jspronet/Types.h>
-#include <jspronet/WebSocketHandshake.h>
-#include <jspronet/WebSocketStream.h>
+#include <jspronet/core/Acceptor.h>
+#include <jspronet/core/AsyncSocket.h>
+#include <jspronet/core/Error.h>
+#include <jspronet/http/HttpRequestParser.h>
+#include <jspronet/http/HttpRequestReader.h>
+#include <jspronet/core/IoBackend.h>
+#include <jspronet/core/Observability.h>
+#include <jspronet/server/Server.h>
+#include <jspronet/core/SocketPlatform.h>
+#include <jspronet/core/SocketReadiness.h>
+#include <jspronet/server/Tls.h>
+#include <jspronet/core/Transport.h>
+#include <jspronet/core/Types.h>
+#include <jspronet/websocket/WebSocketHandshake.h>
+#include <jspronet/websocket/WebSocketStream.h>
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>

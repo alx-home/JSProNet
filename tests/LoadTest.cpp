@@ -44,13 +44,13 @@ SOFTWARE.
  * Exit code is 0 on success, 1 on an assertion failure, 2 on a usage error.
  */
 
-#include <jspronet/HttpResponse.h>
-#include <jspronet/Observability.h>
-#include <jspronet/Proactor.h>
-#include <jspronet/Server.h>
-#include <jspronet/SocketPlatform.h>
-#include <jspronet/Types.h>
-#include <jspronet/WebSocketStream.h>
+#include <jspronet/http/HttpResponse.h>
+#include <jspronet/core/Observability.h>
+#include <jspronet/core/Proactor.h>
+#include <jspronet/server/Server.h>
+#include <jspronet/core/SocketPlatform.h>
+#include <jspronet/core/Types.h>
+#include <jspronet/websocket/WebSocketStream.h>
 
 #include <algorithm>
 #include <array>

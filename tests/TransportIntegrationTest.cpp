@@ -22,10 +22,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
-#include <jspronet/SocketPlatform.h>
-#include <jspronet/AsyncSocket.h>
-#include <jspronet/HttpRequestReader.h>
-#include <jspronet/WebSocketStream.h>
+#include <jspronet/core/SocketPlatform.h>
+#include <jspronet/core/AsyncSocket.h>
+#include <jspronet/http/HttpRequestReader.h>
+#include <jspronet/websocket/WebSocketStream.h>
 
 #ifdef _WIN32
 #   include <ws2tcpip.h>
