@@ -77,6 +77,10 @@ PlainTransport::PlainTransport(
 }
 
 PlainTransport::~PlainTransport() {
+   if (!owns_socket_) {
+      return;
+   }
+
    // Cancel before closing. The poller still holds this descriptor in its registration set, and it
    // calls `epoll_ctl` on it from another thread, so closing first is a use-after-close that a
    // sanitizer reports as a race on the descriptor - and that a real run reports as the poller
@@ -93,6 +97,12 @@ PlainTransport::~PlainTransport() {
    }
 
    SocketPlatform::Close(socket_);
+}
+
+NativeSocket
+PlainTransport::Release() noexcept {
+   owns_socket_ = false;
+   return socket_;
 }
 
 void

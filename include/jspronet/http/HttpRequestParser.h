@@ -124,8 +124,11 @@ public:
     * @brief Construct a parser for one HTTP request.
     *
     * @param limits Size limits to enforce; defaults to `Limits::Default()`.
+    * @param stream_body When true, `Feed` pauses as soon as the header block is complete and again
+    *        after every body fragment; fragments are collected by `TakeBodyChunk` instead of being
+    *        retained whole. Used by request body streaming (`RequestStream`).
     */
-   explicit HttpRequestParser(Limits limits = Limits::Default());
+   explicit HttpRequestParser(Limits limits = Limits::Default(), bool stream_body = false);
    /** @brief Destroy the parser and its state. */
    ~HttpRequestParser();
    /** @brief Parsers cannot be copied. */
@@ -179,6 +182,17 @@ public:
     * @throws std::logic_error if the request is incomplete.
     */
    [[nodiscard]] HttpRequest const& Request() const;
+
+   /**
+    * @brief Take the body bytes collected since the last call (streaming mode only).
+    *
+    * In streaming mode the parser pauses after each body fragment and stores that fragment in the
+    * request body buffer; the reader empties it with this call before resuming. Non-streaming
+    * parsers never need it.
+    *
+    * @return Collected bytes, empty when none are pending.
+    */
+   [[nodiscard]] std::string TakeBodyChunk();
 
 private:
    class Impl;

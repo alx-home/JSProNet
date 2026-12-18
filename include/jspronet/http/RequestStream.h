@@ -1,0 +1,140 @@
+/*
+MIT License
+
+Copyright (c) 2026 Alexandre GARCIN
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#pragma once
+
+#include <jspronet/core/AsyncSocket.h>
+#include <jspronet/core/Config.h>
+#include <jspronet/http/HttpRequestParser.h>
+
+#include <promise/promise.h>
+
+#include <chrono>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace transport {
+
+/**
+ * @brief Streams the body of one HTTP/1.1 request chunk by chunk.
+ *
+ * Produced by `HttpRequestReader::ReadStream`: the request headers have been parsed (and any
+ * `Expect: 100-continue` exchange answered) while the body is still on the wire, so a handler can
+ * process an upload incrementally instead of buffering it up to `Limits::body_bytes_`. Chunked
+ * transfer coding is decoded by the parser; each `Read()` yields a non-empty fragment of the
+ * decoded body and `std::nullopt` once the body is complete. Body bytes remain bounded by
+ * `Limits::body_bytes_` in total, and `Timeouts::body_` bounds the read.
+ *
+ * A `RequestStream` is not thread-safe and allows one reader at a time. The stream is owned by the
+ * server for the duration of the handler call.
+ */
+class RequestStream : public std::enable_shared_from_this<RequestStream> {
+public:
+   ~RequestStream();
+
+   RequestStream(RequestStream const&)            = delete;
+   RequestStream& operator=(RequestStream const&) = delete;
+
+   /** @brief Parsed request metadata and headers; the body is not included. */
+   [[nodiscard]] HttpRequest const& Headers() const noexcept { return head_; }
+
+   /** @brief Request method. */
+   [[nodiscard]] Method Method() const noexcept { return head_.method_; }
+
+   /** @brief Request target, query string included. */
+   [[nodiscard]] std::string_view Target() const noexcept { return head_.target_; }
+
+   /** @brief Case-insensitive header lookup on the request head. */
+   [[nodiscard]] std::optional<std::string_view> Header(std::string_view name) const noexcept {
+      return head_.Get(name);
+   }
+
+   /** @brief Typed header lookup on the request head. */
+   [[nodiscard]] std::optional<std::string_view> Header(transport::Header name) const noexcept {
+      return head_.Get(name);
+   }
+
+   /** @brief Whether the whole body has been read. */
+   [[nodiscard]] bool Complete() const noexcept { return complete_; }
+
+   /** @brief Number of decoded body bytes already returned by `Read`. */
+   [[nodiscard]] std::size_t BytesRead() const noexcept { return bytes_read_; }
+
+   /**
+    * @brief Read the next fragment of the decoded body.
+    *
+    * @return A non-empty string, or `std::nullopt` once the body is complete.
+    *
+    * @throws TransportError with `ErrorCode::TOO_LARGE` when the body exceeds `Limits::body_bytes_`,
+    *         `ErrorCode::TIMEOUT` when the body deadline passes, or `ErrorCode::INVALID_HTTP` on a
+    *         malformed or truncated body.
+    */
+   [[nodiscard]] WPromise<std::optional<std::string>> Read();
+
+   /**
+    * @brief Read the remaining body into one string.
+    *
+    * @param max_bytes Largest body this call will accept; exceeding it rejects with
+    *        `ErrorCode::TOO_LARGE` without buffering the excess.
+    *
+    * @return The remaining decoded body.
+    */
+   [[nodiscard]] WPromise<std::string> ReadAll(std::size_t max_bytes = 1024 * 1024);
+
+private:
+   friend class HttpRequestReader;
+   friend class Server;
+
+   RequestStream(
+     std::shared_ptr<AsyncSocket> socket,
+     Limits                       limits,
+     std::optional<Timeouts>      timeouts
+   );
+
+   static Promise<void>
+   ReadHeadImpl(std::shared_ptr<RequestStream> self, std::function<bool(HttpRequest const&)> on_continue, std::string prefix);
+   static Promise<std::optional<std::string>> ReadImpl(std::shared_ptr<RequestStream> self);
+   static Promise<std::string> ReadAllImpl(std::shared_ptr<RequestStream> self, std::size_t max_bytes);
+
+   WPromise<void> ReadHead(std::function<bool(HttpRequest const&)> on_continue, std::string prefix);
+
+   void ArmReadDeadline();
+   void ClearReadDeadline() noexcept;
+   [[nodiscard]] std::string TakeRemaining();
+   [[nodiscard]] HttpRequest TakeUpgradeRequest();
+
+   std::shared_ptr<AsyncSocket>                         socket_;
+   HttpRequestParser                                    parser_;
+   HttpRequest                                          head_{};
+   std::optional<Timeouts>                              timeouts_;
+   std::optional<std::chrono::steady_clock::time_point> deadline_{};
+   std::string                                          pending_{};
+   std::size_t                                          bytes_read_{};
+   bool                                                 complete_{false};
+};
+
+}  // namespace transport

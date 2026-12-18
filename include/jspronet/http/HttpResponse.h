@@ -25,6 +25,7 @@ SOFTWARE.
 #pragma once
 
 #include <jspronet/core/Types.h>
+#include <jspronet/http/Cookie.h>
 
 #include <optional>
 #include <string>
@@ -192,6 +193,21 @@ struct HttpResponse {
    HttpResponse& AddHeader(std::string name, std::string value) {
       headers_.emplace_back(std::move(name), std::move(value));
       return *this;
+   }
+
+   /**
+    * @brief Append a `Set-Cookie` header for one cookie.
+    *
+    * Unlike `SetHeader`, this never replaces a previous cookie: a response may set several.
+    *
+    * @param cookie Cookie to serialize.
+    *
+    * @return This response, for chaining.
+    *
+    * @throws std::invalid_argument when the cookie name or value is not valid in a header.
+    */
+   HttpResponse& AddCookie(Cookie const& cookie) noexcept(false) {
+      return AddHeader("Set-Cookie", cookie.Serialize());
    }
 
    /**

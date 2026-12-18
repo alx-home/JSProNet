@@ -403,6 +403,50 @@ ConsumeChunk(
 
 }  // namespace
 
+WPromise<std::shared_ptr<RequestStream>>
+HttpRequestReader::ReadStream(
+  std::shared_ptr<AsyncSocket> socket,
+  ContinueHandler              on_continue,
+  std::string                  prefix,
+  Limits                       limits,
+  std::optional<Timeouts>      timeouts
+) {
+   auto task = [socket      = std::move(socket),
+                on_continue = std::move(on_continue),
+                prefix      = std::move(prefix),
+                limits,
+                timeouts]() mutable {
+      return ReadStreamImpl(
+        std::move(socket), std::move(on_continue), std::move(prefix), limits, timeouts
+      );
+   };
+
+   return WPromise<std::shared_ptr<RequestStream>>{std::move(task)};
+}
+
+Promise<std::shared_ptr<RequestStream>>
+HttpRequestReader::ReadStreamImpl(
+  std::shared_ptr<AsyncSocket> socket,
+  ContinueHandler              on_continue,
+  std::string                  prefix,
+  Limits                       limits,
+  std::optional<Timeouts>      timeouts
+) {
+   class RequestStreamEnabler : public RequestStream {
+   public:
+      RequestStreamEnabler(
+        std::shared_ptr<AsyncSocket> socket,
+        Limits                       limits,
+        std::optional<Timeouts>      timeouts
+      )
+         : RequestStream(std::move(socket), limits, timeouts) {}
+   };
+   auto stream = std::make_shared<RequestStreamEnabler>(std::move(socket), limits, timeouts);
+
+   co_await stream->ReadHead(std::move(on_continue), std::move(prefix));
+   co_return stream;
+}
+
 Promise<HttpRequest>
 HttpRequestReader::ReadImpl(
   std::shared_ptr<AsyncSocket> socket,

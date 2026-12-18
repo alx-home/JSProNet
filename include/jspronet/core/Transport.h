@@ -263,6 +263,24 @@ public:
    [[nodiscard]] NativeSocket Handle() const noexcept { return socket_; }
 
    /**
+    * @brief Give up ownership of the socket without closing it.
+    *
+    * Used by a TLS engine that adopted an accepted socket, failed its handshake and must hand the
+    * handle back to the server so the server can close it. The transport must not be used for I/O
+    * afterwards, and its destructor will no longer cancel or close the socket.
+    *
+    * @return The native socket handle, whose ownership transfers to the caller.
+    */
+   [[nodiscard]] NativeSocket Release() noexcept;
+
+   /**
+    * @brief Readiness poller this transport waits with.
+    *
+    * @return The poller passed at construction; it outlives this transport.
+    */
+   [[nodiscard]] SocketReadiness& Readiness() noexcept { return readiness_; }
+
+   /**
     * @brief Read available bytes into a string sized by `Limits::read_buffer_bytes_`.
     *
     * @return A promise resolved with the bytes read, or an empty string on end of stream.
@@ -333,6 +351,7 @@ private:
 
    SocketReadiness&  readiness_;
    NativeSocket      socket_;
+   bool              owns_socket_{true};
    Limits            limits_{};
    Timeouts          timeouts_{};
    std::mutex        mutex_{};

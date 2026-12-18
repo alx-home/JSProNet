@@ -27,6 +27,7 @@ SOFTWARE.
 #include <jspronet/core/AsyncSocket.h>
 #include <jspronet/http/HttpRequestParser.h>
 #include <jspronet/http/HttpResponse.h>
+#include <jspronet/http/RequestStream.h>
 
 #include <functional>
 #include <memory>
@@ -83,9 +84,41 @@ public:
      std::optional<Timeouts>      timeouts    = std::nullopt
    );
 
+   /**
+    * @brief Read only the request head and return a streaming reader for its body.
+    *
+    * The returned `RequestStream` holds the parsed headers and reads the body on demand through
+    * `RequestStream::Read`, so a large upload never has to be buffered in memory. An
+    * `Expect: 100-continue` request is answered before this resolves, exactly as for `Read`.
+    *
+    * @param socket Connection to read from.
+    * @param on_continue Optional `Expect` decision, see `Read`.
+    * @param prefix Bytes already received for this request.
+    * @param limits Size limits applied while parsing.
+    * @param timeouts Phase deadlines applied to the head and to body streaming.
+    *
+    * @return A promise resolved with the stream once the headers are complete.
+    */
+   [[nodiscard]] static WPromise<std::shared_ptr<RequestStream>> ReadStream(
+     std::shared_ptr<AsyncSocket> socket,
+     ContinueHandler              on_continue = {},
+     std::string                  prefix      = {},
+     Limits                       limits      = Limits::Default(),
+     std::optional<Timeouts>      timeouts    = std::nullopt
+   );
+
 private:
    /** @brief Keep the socket and incremental parser alive across read suspensions. */
    static Promise<HttpRequest> ReadImpl(
+     std::shared_ptr<AsyncSocket> socket,
+     ContinueHandler              on_continue,
+     std::string                  prefix,
+     Limits                       limits,
+     std::optional<Timeouts>      timeouts
+   );
+
+   /** @brief Body of `ReadStream`, split for the usual `WPromise` reason. */
+   static Promise<std::shared_ptr<RequestStream>> ReadStreamImpl(
      std::shared_ptr<AsyncSocket> socket,
      ContinueHandler              on_continue,
      std::string                  prefix,

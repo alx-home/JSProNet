@@ -89,7 +89,7 @@ This library brings that experience to C++ on top of [JSProCpp](https://github.c
 - **Promise‑native I/O** (every accept wait, read, write and upgrade is a `WPromise` you can `co_await` or chain)
 - **One call to serve** (`Server` owns the listener, the worker pool, keep-alive, deadlines, connection caps and graceful drain)
 - **One poller thread** (`SocketReadiness` waits on every socket with `poll` or `WSAPoll`; your `Pool` runs the continuations)
-- **Small dependencies** ([llhttp](https://github.com/nodejs/llhttp) for HTTP/1.1, [wslay](https://github.com/tatsuhiro-t/wslay) for WebSocket frames, the operating system for SHA‑1 — no Boost, no OpenSSL)
+- **Small dependencies** ([llhttp](https://github.com/nodejs/llhttp) for HTTP/1.1, [wslay](https://github.com/tatsuhiro-t/wslay) for WebSocket frames, the operating system for SHA‑1 — no Boost; OpenSSL is only linked when the optional TLS backend is enabled, and Windows uses the built-in Schannel provider)
 - **Bounded by default** (runtime-configurable header, body and message size limits, per-phase deadlines, 2 MiB of WebSocket output backpressure)
 - **Typed surface** (`Status`, `Method` and `Header` enums instead of status lines and string comparisons; `ErrorCode` errors you can switch on)
 - **Customizable by design** (an `ITransport` seam: TLS, a test double, or an in-memory pipe is a class you write, not a build flag)
@@ -108,6 +108,11 @@ The promise layer costs little because it does little: a wait that can be satisf
 | Capability | What you get |
 | --- | --- |
 | **One-call server** | **`Server`**: listener, worker pool, keep-alive, limits, deadlines, connection caps and `Drain()` in one object |
+| Request body streaming | `Server::OnRequest(StreamingRequestHandler)` + `RequestStream`: read fixed-length or chunked uploads chunk by chunk instead of buffering them whole |
+| Routing and query strings | `Router`: method + `/users/:id` / wildcard patterns, path parameters, `405` with `Allow`; `ParseQuery`/`QueryValue` and `Request::Query` percent-decode parameters |
+| Cookies and sessions | `Cookie`/`ParseCookies`/`FindCookie`, `HttpResponse::AddCookie`; `SessionStore` with random 256-bit IDs, expiry, `HttpOnly`/`SameSite` cookies and in-memory data |
+| Built-in TLS backends | `OpenSslTlsEngine` / `OpenSslClientTlsEngine` built when `JSPRONET_TLS` finds OpenSSL; on Windows `SchannelTlsEngine` / `SchannelClientTlsEngine` built with the native Windows Schannel backend (`JSPRONET_SCHANNEL`); all support SNI/ALPN/hostname verification; `NullTlsEngine` stays the default |
+| JSON | Not bundled: parse and serialize bodies with [alx-home/json](https://github.com/alx-home/json), a C++20 typed JSON library with reflection |
 | Promise-based sockets | `AsyncSocket::Read`, `Write`, `Stop`, with one read and one write in flight |
 | Shared readiness poller | `SocketReadiness::Wait(socket, Event::READ, deadline)`, `Cancel`, `Stop` |
 | Accept loop | `Acceptor`: backlog draining, `EMFILE` back-off, connection ceiling with 503 shedding |
@@ -125,7 +130,7 @@ The promise layer costs little because it does little: a wait that can be satisf
 | WebSocket client | **`WebSocketClient`** / `WebSocketStream::Connect`: `ws://`/`wss://` upgrade, masked client frames, text and binary |
 | HTTP conformance | `HEAD` returns `GET` headers with no body on both protocols; `Expect: 100-continue`; `Date`; request smuggling rejected |
 | I/O backends | `IIoBackend`: portable `poll`/`WSAPoll`, or `epoll` on Linux |
-| TLS seam | `ServerConfig::tls_` (`ITlsEngine`) and `HttpClientConfig::tls_` (`IClientTlsEngine`): null engines by default (no crypto linked), yours to negotiate TLS |
+| TLS seam | `ServerConfig::tls_` (`ITlsEngine`) and `HttpClientConfig::tls_` (`IClientTlsEngine`): null engines by default (no TLS library linked); optional OpenSSL backend, or your own engine |
 | Runtime limits | `Limits`, `Timeouts`, `ConnectionPolicy` - all configurable, no rebuild |
 | Benchmarks | `transport_benchmark`: wall-clock **and** CPU time per operation, per-core throughput |
 | Platforms | Windows (Winsock 2, `WSAPoll`, BCrypt) and Linux (`poll`, OpenSSL libcrypto); server listens on IPv4, client dials IPv4/IPv6 |
@@ -137,6 +142,7 @@ The promise layer costs little because it does little: a wait that can be satisf
 - [Install instructions](#install-instructions)
 - [Quick start](#quick-start)
 - [`Server`: the one-call facade](#server-the-one-call-facade)
+- [Routing, streaming, cookies, sessions and TLS](#routing-streaming-cookies-sessions-and-tls)
 - [Client (HTTP/1.1, WebSocket and HTTP/2)](#client-http11-websocket-and-http2)
 - [Basic usage](#basic-usage)
 - [Quick Card](#quick-card)
@@ -184,7 +190,7 @@ Every asynchronous call returns a JSProCpp `WPromise`, and completions run on th
 - `C++23` compiler: GCC 14+ or Clang 20 on Linux, MSVC or clang-cl on Windows (the CI toolchains). GCC 13 and Clang 18 cannot build it. Clang-cl must also be compatible with the installed MSVC STL; CI uses LLVM 22.1.7.
 - `CMake 3.20+`.
 - Windows or Linux. Other POSIX systems are untested.
-- On Linux, OpenSSL's crypto library and headers (`libssl-dev` on Debian and Ubuntu) for the handshake's SHA-1. Windows uses the built-in BCrypt API.
+- On Linux, OpenSSL's crypto library and headers (`libssl-dev` on Debian and Ubuntu) for the handshake's SHA-1. Windows uses the built-in BCrypt API; the Windows Schannel TLS backend uses only the system `secur32` and `crypt32` libraries.
 - `Git` access if CMake needs to fetch **JSProCpp**, **llhttp**, **wslay** or, for the tests, **Catch2**.
 
 ## Install instructions
@@ -1053,7 +1059,7 @@ auto server  = transport::Server::Create(config);
 
 `Wrap` returns a **`WPromise` handle**, not a bare `Promise`: an interface cannot let a caller `co_await` a coroutine body, so the body stays inside the engine.
 
-The library deliberately ships no TLS backend. Shipping one would mean choosing a crypto library for every user, and a partially verified TLS stack is worse than none: terminate TLS at a reverse proxy, or implement `Wrap` against the library you already trust and test it there.
+The default build links no third-party TLS library: on Linux, when OpenSSL is available and `JSPRONET_TLS` is on (the default), the optional `OpenSslTlsEngine` / `OpenSslClientTlsEngine` backend implements this seam; on Windows, `JSPRONET_SCHANNEL` (on by default) builds `SchannelTlsEngine` / `SchannelClientTlsEngine` on the operating system's Schannel provider - see [Built-in TLS](#built-in-tls-openssl-and-schannel). Otherwise terminate TLS at a reverse proxy, or implement `Wrap` against the library you already trust and test it there. The seam remains the place for mbedTLS, wolfSSL or a custom stack.
 
 #### Writing the transport behind the engine
 
@@ -1187,7 +1193,7 @@ The remaining messages report internal failures: `HTTP parser made no progress` 
 
 ## Client (HTTP/1.1, WebSocket and HTTP/2)
 
-The client layer is built on the same `SocketReadiness`, `ITransport` and `WPromise` primitives as the server. Cleartext `http://` and `ws://` work with no TLS backend; `https://` and `wss://` go through the `IClientTlsEngine` seam, and the default `NullClientTlsEngine` refuses secure URLs with `ErrorCode::TLS` rather than falling back to plaintext. The client dials IPv4 and IPv6 addresses and runs DNS resolution off the completion pool.
+The client layer is built on the same `SocketReadiness`, `ITransport` and `WPromise` primitives as the server. Cleartext `http://` and `ws://` work with no TLS backend; `https://` and `wss://` go through the `IClientTlsEngine` seam, and the default `NullClientTlsEngine` refuses secure URLs with `ErrorCode::TLS` rather than falling back to plaintext. `OpenSslClientTlsEngine` is the built-in OpenSSL implementation when `JSPRONET_TLS` finds OpenSSL, and `SchannelClientTlsEngine` is the built-in Windows Schannel implementation. The client dials IPv4 and IPv6 addresses and runs DNS resolution off the completion pool.
 
 ```cpp
 #include <jspronet/client/HttpClient.h>
@@ -1220,14 +1226,126 @@ auto message = co_await stream->Read();
 - **Compression**: the client advertises `gzip`/`br` only when the corresponding decoder is compiled in, and transparently decodes `Content-Encoding` on responses.
 - **Errors**: client failures use `TransportError` codes including `INVALID_URL`, `DNS`, `CONNECT`, `TLS`, `TIMEOUT`, `TOO_LARGE`, `TOO_MANY_REDIRECTS`, `INVALID_UPGRADE`, `HTTP2`, `UNSUPPORTED` and `STOPPED`.
 
+## Routing, streaming, cookies, sessions and TLS
+
+These optional layers sit on top of the raw `Server` facade; the transport remains available unchanged.
+
+### Routing and query strings
+
+`Router` matches the method and path part of the target (the query string is ignored during routing). Literal segments, `:name` parameters (captured percent-decoded in `RouteParams`) and a final `*` wildcard are supported. `HEAD` falls back to a `GET` route, and a path that exists for another method answers `405` with an `Allow` header.
+
+```cpp
+#include <jspronet/http/Router.h>
+
+transport::Router router;
+router.Get("/users/:id", [](transport::Server::Request const& request, transport::RouteParams const& params) {
+   auto const verbose = request.Query("verbose").value_or("no");   // decoded query parameter
+   return transport::HttpResponse::Json(
+     transport::Status::OK,
+     R"({"id":")" + std::string{*params.Get("id")} + R"(","verbose":")" + verbose + R"("})"
+   );
+});
+server->OnRequest(router.Handler());
+```
+
+`ParseQuery` / `QueryValue` and `PercentDecode` are also usable directly (`Request::Path()`, `Request::QueryString()`, `Request::Query(name)` expose the same view of the current target). Query parameter values decode `+` as a space and `%XX` escapes; malformed escapes are kept verbatim.
+
+### Request body streaming
+
+Register a `StreamingRequestHandler` with `Server::OnRequest` (an overload of the buffered `RequestHandler`): only the request head is parsed before the handler runs, and the handler reads the body incrementally from `RequestStream`. Fixed-length and chunked bodies are decoded; `Expect: 100-continue` is answered before the handler runs. Total body bytes still obey `Limits::body_bytes_`, and `Timeouts::body_` bounds the reads. If the handler answers without consuming the whole body, the connection is closed after the response (`Connection: close`).
+
+```cpp
+#include <jspronet/http/RequestStream.h>
+
+server->OnRequest([](transport::Server::Request const& request, transport::RequestStream& body) {
+   return WPromise<transport::HttpResponse>{
+     [&body, path = std::string{request.Path()}]() -> Promise<transport::HttpResponse> {
+        std::uint64_t total = 0;
+        while (auto chunk = co_await body.Read()) {   // chunk is std::string
+           total += chunk->size();                    // process or hash it here
+        }
+        co_return transport::HttpResponse::Json(
+          transport::Status::OK, R"({"bytes":)" + std::to_string(total) + "}"
+        );
+     }
+   };
+});
+```
+
+`RequestStream::ReadAll(max_bytes)` is a convenience for small bodies that throws `TOO_LARGE` beyond its cap. Streaming applies to HTTP/1.1 requests; HTTP/2 streams keep the buffered handler path.
+
+### Cookies and sessions
+
+`Cookie` serializes a `Set-Cookie` value with `Path`, `Domain`, `Max-Age`, `Secure`, `HttpOnly` and `SameSite` (`Strict`, `Lax`, `None`); `HttpResponse::AddCookie` appends it without replacing earlier cookies. `ParseCookies` / `FindCookie` read the `Cookie` request header, and `Server::Request::Cookie(name)` is a shortcut for it.
+
+`SessionStore` keeps thread-safe in-memory sessions keyed by a random 256-bit identifier (`BCryptGenRandom` on Windows, `RAND_bytes` on POSIX) carried in an `HttpOnly` cookie with a sliding expiry; `Open` creates a session and sets the cookie when absent, `Save` persists changes, `Destroy` deletes it and expires the cookie. Sessions live in process memory only - use a shared store or a reverse proxy for multi-process deployments.
+
+```cpp
+#include <jspronet/server/Session.h>
+
+transport::SessionStore sessions{transport::SessionConfig{.cookie_name_ = "sid"}};
+server->OnRequest([&sessions](transport::Server::Request const& request) {
+   auto response = transport::HttpResponse::Text(transport::Status::OK, "");
+   auto session  = sessions.Open(request.Cookie("sid").value_or(""), response);
+   if (!session->Get("user")) {
+      session->Set("user", "alice");
+      sessions.Save(*session);
+   }
+   response.body_ = std::string{session->Get("user").value_or("")};
+   return response;
+});
+```
+
+### Built-in TLS (OpenSSL and Schannel)
+
+When OpenSSL with `libssl` is available (the default on Linux; auto-detected on Windows), `JSPRONET_TLS=ON` enables `OpenSslTlsEngine` and `OpenSslClientTlsEngine`. On Windows, `JSPRONET_SCHANNEL=ON` (the default) enables `SchannelTlsEngine` and `SchannelClientTlsEngine` backed by the native Windows Schannel provider, with no third-party TLS library to ship. `NullTlsEngine` stays the default, so nothing changes until you set `ServerConfig::tls_` / `HttpClientConfig::tls_`. The server engines require TLS 1.2+, load a certificate chain and key (PEM for OpenSSL, PKCS#12 for Schannel), and wrap each accepted connection into the same `ITransport` used by plain TCP, so HTTP/1.1 and WebSocket work over TLS unchanged. The client engines verify the certificate chain and hostname, send SNI, offer ALPN and return the negotiated protocol. The OpenSSL and Schannel server transports are driven by the readiness poller; completion-port decoration is not supported. Without the corresponding backend the classes exist as stubs that reject with `ErrorCode::UNSUPPORTED`.
+
+```cpp
+#include <jspronet/server/OpenSslTls.h>
+#include <jspronet/client/OpenSslClientTls.h>
+
+transport::ServerConfig config{};
+config.port_ = 8443;
+config.tls_  = transport::MakeOpenSslTlsEngine(
+  transport::OpenSslServerConfig{.certificate_chain_file_ = "server.crt", .private_key_file_ = "server.key"}
+);
+
+transport::HttpClientConfig client_config{};
+client_config.tls_ = transport::MakeOpenSslClientTlsEngine(
+  transport::OpenSslClientConfig{.ca_file_ = "ca.crt"}   // empty uses the system trust store
+);
+```
+
+On Windows the same seams are implemented by Schannel using a PKCS#12 certificate for the server and Schannel's own chain/hostname verification for the client:
+
+```cpp
+#include <jspronet/server/SchannelTls.h>
+#include <jspronet/client/SchannelClientTls.h>
+
+transport::ServerConfig config{};
+config.port_ = 8443;
+config.tls_  = transport::MakeSchannelTlsEngine(
+  transport::SchannelServerConfig{.pfx_file_ = "server.pfx", .pfx_password_ = "secret"}
+);
+
+transport::HttpClientConfig client_config{};
+client_config.tls_ = transport::MakeSchannelClientTlsEngine(
+  transport::SchannelClientConfig{.ca_file_ = "ca.crt"}   // empty uses the Windows system roots
+);
+```
+
+### JSON
+
+`JSProNet` does not bundle a JSON parser or serializer. Parse and serialize request and response bodies with [alx-home/json](https://github.com/alx-home/json), the companion typed JSON library for C++20 with compile-time reflection (`js::Parse` / `js::Stringify` over `PROTOTYPE` structs), then pass the result to `HttpResponse::Json` or read it from a request body.
+
 ## Scope and non-goals
 
-`JSProNet` is a transport, not a web framework:
+`JSProNet` is a transport library that also ships the convenience layers above:
 
 - Clients cover HTTP/1.1, WebSocket (`ws`/`wss`) and, with `JSPRONET_HTTP2`, HTTP/2. HTTP/3 is not implemented; `Upgrade: h2c` is not supported (cleartext HTTP/2 uses prior knowledge), and WebSocket over HTTP/2 (RFC 8441) is not supported.
-- HTTP/1.1 and cleartext HTTP/2 (`h2c`, [opt-in](#http2)); no HTTP/3. No TLS backend is shipped or linked; a TLS transport is something you implement against `ITransport`/`ITlsEngine` (server) or `IClientTlsEngine` (client), or terminate at a reverse proxy.
-- No routing, URL decoding, query parsing or cookies: `target_` and `headers_` are raw. [`StaticFiles`](#static-files) is the one opinionated handler, and it does no more than look a path up in a map.
-- Request bodies are retained up to `Limits::body_bytes_` (1 MiB by default) and delivered whole; they are not streamed, so a very large upload should use the lower layers. The same whole-message model applies to client requests and responses.
+- HTTP/1.1 and cleartext HTTP/2 (`h2c`, [opt-in](#http2)); no HTTP/3. The optional OpenSSL (Linux) and Schannel (Windows) backends secure HTTP/1.1 and WebSocket; HTTP/2 over TLS is not negotiated, and without either backend no TLS engine is linked (implement `ITlsEngine`/`IClientTlsEngine` yourself or terminate at a reverse proxy).
+- `Router`, query parsing, cookies and in-memory sessions are provided as opt-in layers; `target_` and `headers_` remain raw on `HttpRequest`. There is no template engine, form/multipart body parser, signed-cookie layer or persistent session backend. JSON is not bundled: use [alx-home/json](https://github.com/alx-home/json).
+- Buffered request bodies are retained up to `Limits::body_bytes_` (1 MiB by default) and delivered whole; use `Server::OnRequest(StreamingRequestHandler)` (HTTP/1.1) to read a body incrementally. Client requests and responses are whole-message.
 - Keep-alive is managed by `Server` (idle timeout, `Connection: close` in both directions) and by `HttpClient` for pooled client connections. When using `HttpRequestReader` directly, the application decides when to close a connection and whether to read another request.
 - WebSocket has no application pings, no extensions such as permessage-deflate, no subprotocol negotiation, and no close frame on `Stop()`. Text and binary messages are both supported in both directions.
 - The server is IPv4 only and always bound to all interfaces; the client dials IPv4 and IPv6.

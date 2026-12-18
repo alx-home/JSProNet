@@ -48,6 +48,8 @@ SOFTWARE.
 
 namespace transport {
 
+class RequestStream;
+
 /** @brief How a request was answered, for logging and metrics hooks. */
 struct ExchangeResult {
    /** @brief Status actually sent. */
@@ -286,6 +288,30 @@ public:
          return request_.Get(name);
       }
 
+      /** @brief Path part of the request target, without the query string. */
+      [[nodiscard]] std::string_view Path() const noexcept;
+
+      /** @brief Raw query string of the request target, without the leading `?`. */
+      [[nodiscard]] std::string_view QueryString() const noexcept;
+
+      /**
+       * @brief Look up the first value of a named query parameter.
+       *
+       * @param name Decoded parameter name.
+       *
+       * @return The decoded value, or `std::nullopt` when the parameter is absent.
+       */
+      [[nodiscard]] std::optional<std::string> Query(std::string_view name) const;
+
+      /**
+       * @brief Look up a cookie sent by the client.
+       *
+       * @param name Cookie name.
+       *
+       * @return The cookie value, or `std::nullopt` when absent.
+       */
+      [[nodiscard]] std::optional<std::string> Cookie(std::string_view name) const;
+
       /** @brief Declared body size, or zero when there is none. */
       [[nodiscard]] std::size_t BodySize() const noexcept { return body_bytes_; }
 
@@ -307,6 +333,16 @@ public:
 
    /** @brief Handler for a plain HTTP exchange. */
    using RequestHandler = std::function<HttpResponse(Request const&)>;
+
+   /**
+    * @brief Handler for a streaming HTTP exchange.
+    *
+    * The request headers are available in the `Request`, and the body is read incrementally from
+    * the `RequestStream` instead of being buffered whole first. The handler owns the body reads:
+    * if it answers without consuming the whole body, the connection is closed after the response.
+    */
+   using StreamingRequestHandler =
+     std::function<WPromise<HttpResponse>(Request const&, RequestStream&)>;
 
    /**
     * @brief Handler deciding whether an `Expect: 100-continue` upload is wanted.
@@ -359,6 +395,19 @@ public:
     * @return This server, for chaining.
     */
    Server& OnRequest(RequestHandler handler);
+
+   /**
+    * @brief Install a streaming HTTP handler.
+    *
+    * Selects the request body streaming path: only the request head is read before dispatch and
+    * the handler reads the body through the `RequestStream`. Takes precedence over `OnRequest`
+    * when both are installed. HTTP/2 requests keep the buffered handler path.
+    *
+    * @param handler Called for every non-upgrade HTTP/1.1 request.
+    *
+    * @return This server, for chaining.
+    */
+   Server& OnRequest(StreamingRequestHandler handler);
 
    /**
     * @brief Install the upgrade handler.
@@ -621,6 +670,24 @@ private:
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
      HttpRequest const&           request
+   ) noexcept(false);
+
+   /** @brief Write a response, honouring keep-alive, compression, metrics and the access log. */
+   static WPromise<bool> WriteResponse(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     HttpRequest const&           request,
+     HttpResponse                 response,
+     bool                         body_available
+   ) noexcept(false);
+
+   /** @brief Coroutine body of `WriteResponse`. */
+   static Promise<bool> WriteResponseBody(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     HttpRequest const&           request,
+     HttpResponse                 response,
+     bool                         body_available
    ) noexcept(false);
 
    /** @brief Server state, shared so a detached session cannot outlive it. */

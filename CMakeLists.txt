@@ -273,14 +273,25 @@ src/core/Transport.cpp
 src/core/TransportIocp.cpp
 src/server/Server.cpp
 src/server/Tls.cpp
+src/server/OpenSslTls.cpp
+src/client/OpenSslClientTls.cpp
+src/tls/OpenSslTransport.cpp
+src/server/SchannelTls.cpp
+src/client/SchannelClientTls.cpp
+src/tls/SchannelTransport.cpp
 src/http/Compression.cpp
+src/http/Cookie.cpp
 src/http/Http2.cpp
 src/http/HttpRequestParser.cpp
 src/http/HttpRequestReader.cpp
 src/http/HttpRequestSerializer.cpp
 src/http/HttpResponse.cpp
 src/http/HttpResponseParser.cpp
+src/http/Query.cpp
+src/http/RequestStream.cpp
+src/http/Router.cpp
 src/http/StaticFiles.cpp
+src/server/Session.cpp
 src/websocket/WebSocketHandshake.cpp
 src/websocket/WebSocketProtocol.cpp
 src/websocket/WebSocketStream.cpp
@@ -322,12 +333,45 @@ if(JSPRONET_HTTP2)
 else()
     target_compile_definitions(JSProNet PUBLIC JSPRONET_HAS_HTTP2=0)
 endif()
+option(JSPRONET_TLS "Build the OpenSSL TLS backend when OpenSSL (Crypto and SSL) is available" ON)
+option(JSPRONET_SCHANNEL "Build the native Windows Schannel TLS backend on Windows" ON)
+set(JSPRONET_TLS_ENABLED OFF)
 if(WIN32)
     target_compile_definitions(JSProNet PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
     target_link_libraries(JSProNet PRIVATE ws2_32 bcrypt)
+    if(JSPRONET_TLS)
+        find_package(OpenSSL QUIET COMPONENTS Crypto SSL)
+        if(OpenSSL_FOUND AND TARGET OpenSSL::SSL)
+            set(JSPRONET_TLS_ENABLED ON)
+        endif()
+    endif()
+    if(JSPRONET_TLS_ENABLED)
+        target_link_libraries(JSProNet PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+    if(JSPRONET_SCHANNEL)
+        target_compile_definitions(JSProNet PUBLIC JSPRONET_HAS_SCHANNEL=1)
+        target_link_libraries(JSProNet PRIVATE secur32 crypt32)
+        message(STATUS "JSProNet: Windows Schannel TLS backend enabled")
+    else()
+        target_compile_definitions(JSProNet PUBLIC JSPRONET_HAS_SCHANNEL=0)
+    endif()
 else()
+    target_compile_definitions(JSProNet PUBLIC JSPRONET_HAS_SCHANNEL=0)
     find_package(OpenSSL REQUIRED COMPONENTS Crypto)
     target_link_libraries(JSProNet PRIVATE OpenSSL::Crypto)
+    if(JSPRONET_TLS)
+        find_package(OpenSSL QUIET COMPONENTS SSL)
+        if(TARGET OpenSSL::SSL)
+            set(JSPRONET_TLS_ENABLED ON)
+            target_link_libraries(JSProNet PRIVATE OpenSSL::SSL)
+        endif()
+    endif()
+endif()
+if(JSPRONET_TLS_ENABLED)
+    target_compile_definitions(JSProNet PUBLIC JSPRONET_HAS_TLS=1)
+    message(STATUS "JSProNet: OpenSSL TLS backend enabled")
+else()
+    target_compile_definitions(JSProNet PUBLIC JSPRONET_HAS_TLS=0)
 endif()
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
@@ -367,6 +411,7 @@ if(JSPRONET_BUILD_TESTS)
     transport_test(transport_integration_test TransportIntegrationTest)
     transport_test(compression_test CompressionTest)
     transport_test(static_files_test StaticFilesTest)
+    transport_test(features_test FeaturesTest)
     transport_test(client_unit_test ClientUnitTest)
     transport_test(transport_behavior_test TransportBehaviorTest)
     transport_test(http_client_test HttpClientTest)

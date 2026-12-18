@@ -24,10 +24,14 @@ SOFTWARE.
 
 #include <jspronet/server/Server.h>
 
+#include <jspronet/http/Cookie.h>
+#include <jspronet/http/Query.h>
+
 #include <jspronet/core/Acceptor.h>
 #include <jspronet/core/Error.h>
 #include <jspronet/http/Http2.h>
 #include <jspronet/http/HttpRequestReader.h>
+#include <jspronet/http/RequestStream.h>
 #include <jspronet/core/SocketPlatform.h>
 #include <jspronet/core/SocketReadiness.h>
 #include <jspronet/core/Transport.h>
@@ -320,9 +324,10 @@ struct Server::State {
    ServerConfig config_;
 
    /** @brief Handlers, likewise owned by the state rather than by the `Server` handle. */
-   Server::RequestHandler on_request_{};
-   Server::UpgradeHandler on_upgrade_{};
-   Server::ExpectHandler  on_expect_{};
+   Server::RequestHandler          on_request_{};
+   Server::StreamingRequestHandler on_stream_request_{};
+   Server::UpgradeHandler          on_upgrade_{};
+   Server::ExpectHandler           on_expect_{};
 
    /**
     * @brief Handler pools, chosen from a bounded set of sizes.
@@ -526,6 +531,44 @@ Server::Request::Request(
    , transport_{std::move(transport)}
    , body_bytes_{body_bytes} {}
 
+std::string_view
+Server::Request::Path() const noexcept {
+   auto const end = request_.target_.find_first_of("?#");
+   if (end == std::string::npos) {
+      return request_.target_;
+   }
+
+   return std::string_view{request_.target_}.substr(0, end);
+}
+
+std::string_view
+Server::Request::QueryString() const noexcept {
+   auto const start = request_.target_.find('?');
+   if (start == std::string::npos) {
+      return {};
+   }
+
+   auto const end = request_.target_.find('#', start + 1);
+   return std::string_view{request_.target_}.substr(
+     start + 1, end == std::string::npos ? std::string::npos : end - start - 1
+   );
+}
+
+std::optional<std::string>
+Server::Request::Query(std::string_view name) const {
+   return QueryValue(QueryString(), name);
+}
+
+std::optional<std::string>
+Server::Request::Cookie(std::string_view name) const {
+   auto const header = request_.Get(Header::COOKIE);
+   if (!header) {
+      return std::nullopt;
+   }
+
+   return FindCookie(*header, name);
+}
+
 WPromise<std::string>
 Server::Request::ReadBody() noexcept(false) {
    // The parser retains the body (bounded by `Limits::body_bytes_`), so hand it over once. A second
@@ -598,6 +641,12 @@ Server::~Server() {
 Server&
 Server::OnRequest(RequestHandler handler) {
    state_->on_request_ = std::move(handler);
+   return *this;
+}
+
+Server&
+Server::OnRequest(StreamingRequestHandler handler) {
+   state_->on_stream_request_ = std::move(handler);
    return *this;
 }
 
@@ -841,6 +890,74 @@ Server::ExchangeBody(
       co_return ExchangeOutcome{};
    }
 
+   if (state->on_stream_request_) {
+      std::shared_ptr<RequestStream> stream{};
+      std::optional<TransportError>  failure{};
+
+      try {
+         stream = co_await HttpRequestReader::ReadStream(
+           socket,
+           state->on_expect_,
+           std::move(pending),
+           state->config_.limits_,
+           state->config_.timeouts_
+         );
+         ValidateHost(stream->Headers(), state->config_.allowed_hosts_);
+      } catch (TransportError const& error) {
+         failure = error;
+      }
+
+      if (failure) {
+         co_await Refuse(socket, *failure);
+         co_return ExchangeOutcome{};
+      }
+
+      auto const& head = stream->Headers();
+      if (head.upgrade_ && state->on_upgrade_) {
+         std::optional<TransportError> refusal{};
+         try {
+            ValidateOrigin(head, state->config_);
+         } catch (TransportError const& error) {
+            refusal = error;
+         }
+
+         if (refusal) {
+            co_await socket->Write(
+              HttpResponse::Text(Status::FORBIDDEN, refusal->what()).Serialize()
+            );
+            co_return ExchangeOutcome{};
+         }
+
+         Request const wrapped{stream->TakeUpgradeRequest(), nullptr, 0};
+         co_await state->on_upgrade_(wrapped, socket);
+         co_return ExchangeOutcome{};
+      }
+
+      auto const    request_copy = stream->Headers();
+      Request const wrapped{request_copy, nullptr, 0};
+
+      std::optional<TransportError> handler_failure{};
+      HttpResponse                  response{};
+      try {
+         response = co_await state->on_stream_request_(wrapped, *stream);
+      } catch (TransportError const& error) {
+         handler_failure = error;
+      }
+
+      if (handler_failure) {
+         auto const status = StatusFor(handler_failure->Code()).value_or(Status::BAD_REQUEST);
+         response          = HttpResponse::Text(status, handler_failure->what());
+      }
+
+      bool const body_complete = stream->Complete();
+      bool const keep_alive =
+        co_await WriteResponse(state, socket, request_copy, std::move(response), body_complete);
+      co_return ExchangeOutcome{
+        .keep_alive_ = keep_alive,
+        .leftover_   = stream->TakeRemaining(),
+      };
+   }
+
    auto request = co_await ReadOrRefuse(state, socket, std::move(pending));
    if (!request) {
       co_return ExchangeOutcome{};
@@ -962,6 +1079,32 @@ Server::RespondBody(
    auto response = state->on_request_ ? state->on_request_(Request{request, nullptr, 0})
                                       : HttpResponse::Text(Status::NOT_FOUND, "Not Found");
 
+   co_return co_await WriteResponse(state, socket, request, std::move(response), true);
+}
+
+WPromise<bool>
+Server::WriteResponse(
+  std::shared_ptr<State>       state,
+  std::shared_ptr<AsyncSocket> socket,
+  HttpRequest const&           request,
+  HttpResponse                 response,
+  bool                         body_available
+) noexcept(false) {
+   auto task = [state, socket, &request, response = std::move(response), body_available]() mutable {
+      return WriteResponseBody(state, socket, request, std::move(response), body_available);
+   };
+
+   return WPromise<bool>{std::move(task)};
+}
+
+Promise<bool>
+Server::WriteResponseBody(
+  std::shared_ptr<State>       state,
+  std::shared_ptr<AsyncSocket> socket,
+  HttpRequest const&           request,
+  HttpResponse                 response,
+  bool                         body_available
+) noexcept(false) {
    // Applied before the keep-alive decision, so the log and `Content-Length` report the size that
    // actually goes out. An absent `Accept-Encoding` negotiates identity but still adds `Vary`,
    // which is what stops a shared cache handing a compressed body to a client that cannot decode
@@ -969,7 +1112,7 @@ Server::RespondBody(
    auto const accept = request.Get(Header::ACCEPT_ENCODING);
    ApplyCompression(response, accept.value_or(std::string_view{}), state->config_.compression_);
 
-   bool const keep_alive = request.WantsKeepAlive() && state->config_.keep_alive_;
+   bool const keep_alive = body_available && request.WantsKeepAlive() && state->config_.keep_alive_;
    bool const closing    = state->stopping_.load();
    if (!keep_alive || closing) {
       response.SetHeader("Connection", "close");
@@ -1123,29 +1266,47 @@ Server::StartSessionBody(
   std::uint32_t          peer
 ) noexcept(false) {
    // The transport decides what the connection actually is. With a completion port the socket is
-   // associated with it and every read and write is posted; otherwise a plain readiness-driven
-   // transport is built by the TLS engine.
-   //
-   // TLS then decorates whichever transport won, rather than replacing it: that is what lets it
-   // compose with both I/O models instead of forcing the poller.
+   // associated with it and every read and write is posted; the TLS engine then decorates that
+   // transport rather than replacing it. Without a completion port the TLS engine builds the
+   // transport itself (plain TCP for `NullTlsEngine`, handshake and encryption for a real engine),
+   // so it must not be wrapped a second time.
    auto transport = std::shared_ptr<ITransport>{};
+   bool proactor  = false;
 #if JSPRONET_HAS_IOCP
-   if (state->proactor_) {
-      transport = MakeIocpTransport(
-        state->proactor_, handle, state->config_.limits_, state->config_.timeouts_
-      );
-   } else
+   proactor = state->proactor_ != nullptr;
 #endif
-   {
-      transport = co_await state->config_.tls_->Wrap(
-        state->NextPoller(), handle, state->config_.limits_, state->config_.timeouts_
-      );
-   }
 
-   if (state->config_.tls_->Secured()) {
-      transport = co_await state->config_.tls_->Wrap(
-        std::move(transport), state->config_.limits_, state->config_.timeouts_
-      );
+   try {
+#if JSPRONET_HAS_IOCP
+      if (proactor) {
+         transport = MakeIocpTransport(
+           state->proactor_, handle, state->config_.limits_, state->config_.timeouts_
+         );
+
+         if (state->config_.tls_->Secured()) {
+            transport = co_await state->config_.tls_->Wrap(
+              std::move(transport), state->config_.limits_, state->config_.timeouts_
+            );
+         }
+      } else
+#endif
+      {
+         transport = co_await state->config_.tls_->Wrap(
+           state->NextPoller(), handle, state->config_.limits_, state->config_.timeouts_
+         );
+      }
+   } catch (std::exception const&) {
+      // A failed TLS handshake is one bad connection, not a reason to stop accepting. The engine
+      // leaves the accepted handle to its caller on failure; close it here and give the slot back.
+      if (!proactor) {
+         SocketPlatform::Close(handle);
+      }
+
+      if (!over_limit) {
+         state->acceptor_.Released(peer);
+      }
+
+      co_return;
    }
 
    auto socket = AsyncSocket::Wrap(transport, handle);

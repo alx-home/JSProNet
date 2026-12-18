@@ -40,8 +40,9 @@ public:
     *
     * @param limits Size limits applied to this request.
     */
-   explicit Impl(Limits limits)
-      : limits_{std::move(limits)} {
+   explicit Impl(Limits limits, bool stream_body)
+      : limits_{std::move(limits)}
+      , stream_body_{stream_body} {
       llhttp_settings_init(&settings_);
       settings_.on_url                   = Url;
       settings_.on_header_field          = HeaderField;
@@ -70,6 +71,10 @@ public:
       std::size_t consumed = 0;
       while (consumed < input.size() && !complete_) {
          consumed += FeedChunk(input.subspan(consumed));
+
+         if (paused_for_headers_ || paused_for_body_) {
+            break;
+         }
       }
 
       return consumed;
@@ -103,6 +108,9 @@ public:
 
       return request_;
    }
+
+   /** @brief Take the body bytes collected since the last call. */
+   std::string TakeBodyChunk() { return std::exchange(request_.body_, std::string{}); }
 
 private:
    /**
@@ -147,7 +155,9 @@ private:
          header_bytes_ += used;
       }
 
-      if (result == HPE_PAUSED || result == HPE_PAUSED_UPGRADE) {
+      if (result == HPE_PAUSED_UPGRADE || result == HPE_PAUSED_H2_UPGRADE) {
+         complete_ = true;
+      } else if (result == HPE_PAUSED && !paused_for_headers_ && !paused_for_body_) {
          complete_ = true;
       }
    }
@@ -177,6 +187,12 @@ private:
     * @throws std::runtime_error if the request is malformed, oversized, or a callback failed.
     */
    std::size_t FeedChunk(std::span<char const> remainder) {
+      if (paused_for_headers_ || paused_for_body_) {
+         paused_for_headers_ = false;
+         paused_for_body_    = false;
+         llhttp_resume(&parser_);
+      }
+
       auto const chunk  = ClampChunk(remainder);
       auto const result = llhttp_execute(&parser_, chunk.data(), chunk.size());
       auto const used   = ConsumedBytes(result, chunk);
@@ -334,6 +350,11 @@ private:
 
          self.headers_complete_ = true;
 
+         if (self.stream_body_ && parser->upgrade == 0) {
+            self.paused_for_headers_ = true;
+            return static_cast<int>(HPE_PAUSED);
+         }
+
          return 0;
       } catch (...) {
          self.callback_error_ = std::current_exception();
@@ -377,7 +398,10 @@ private:
     *
     * @return llhttp pause status.
     */
-   static int MessageComplete([[maybe_unused]] llhttp_t* parser) noexcept { return HPE_PAUSED; }
+   static int MessageComplete([[maybe_unused]] llhttp_t* parser) noexcept {
+      static_cast<Impl*>(parser->data)->complete_ = true;
+      return static_cast<int>(HPE_PAUSED);
+   }
 
    llhttp_settings_t  settings_{};
    llhttp_t           parser_{};
@@ -391,10 +415,13 @@ private:
    std::size_t        trailer_bytes_{};
    bool               headers_complete_{};
    bool               complete_{};
+   bool               stream_body_{};
+   bool               paused_for_headers_{};
+   bool               paused_for_body_{};
 };
 
-HttpRequestParser::HttpRequestParser(Limits limits)
-   : impl_(std::make_unique<Impl>(std::move(limits))) {}
+HttpRequestParser::HttpRequestParser(Limits limits, bool stream_body)
+   : impl_(std::make_unique<Impl>(std::move(limits), stream_body)) {}
 
 HttpRequestParser::~HttpRequestParser() = default;
 
@@ -421,6 +448,11 @@ HttpRequestParser::Headers() const {
 HttpRequest const&
 HttpRequestParser::Request() const {
    return impl_->Request();
+}
+
+std::string
+HttpRequestParser::TakeBodyChunk() {
+   return impl_->TakeBodyChunk();
 }
 
 bool
