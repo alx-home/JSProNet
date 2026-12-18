@@ -40,6 +40,7 @@ SOFTWARE.
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -55,6 +56,57 @@ struct Endpoint {
 
 using Endpoints = std::vector<Endpoint>;
 
+Endpoints
+ReadEndpoints(addrinfo* result, std::uint16_t port) {
+   Endpoints endpoints{};
+   for (auto* current = result; current != nullptr; current = current->ai_next) {
+      if (current->ai_addr == nullptr || current->ai_addrlen > sizeof(sockaddr_storage)) {
+         continue;
+      }
+
+      Endpoint endpoint{};
+      std::memcpy(&endpoint.address_, current->ai_addr, current->ai_addrlen);
+      endpoint.length_ = static_cast<int>(current->ai_addrlen);
+      if (current->ai_family == AF_INET) {
+         reinterpret_cast<sockaddr_in*>(&endpoint.address_)->sin_port = htons(port);
+      } else if (current->ai_family == AF_INET6) {
+         reinterpret_cast<sockaddr_in6*>(&endpoint.address_)->sin6_port = htons(port);
+      } else {
+         continue;
+      }
+      endpoints.push_back(endpoint);
+   }
+   return endpoints;
+}
+
+Endpoints
+ResolveBlocking(std::string const& host, std::string const& service, std::uint16_t port) {
+   addrinfo hints{};
+   hints.ai_family   = AF_UNSPEC;
+   hints.ai_socktype = SOCK_STREAM;
+   hints.ai_protocol = IPPROTO_TCP;
+
+   addrinfo* result = nullptr;
+   int const status = getaddrinfo(host.c_str(), service.c_str(), &hints, &result);
+   if (status != 0 || result == nullptr) {
+#ifdef _WIN32
+      auto const message = "getaddrinfo failed: " + std::to_string(status);
+#else
+      auto const message = std::string{"getaddrinfo failed: "} + gai_strerror(status);
+#endif
+
+      throw TransportError{ErrorCode::DNS, message};
+   }
+
+   auto endpoints = ReadEndpoints(result, port);
+   freeaddrinfo(result);
+
+   if (endpoints.empty()) {
+      throw TransportError{ErrorCode::DNS, "No usable address for host"};
+   }
+   return endpoints;
+}
+
 WPromise<Endpoints>
 ResolveAsync(std::string host, std::uint16_t port) {
    auto [promise, resolve, reject] = Promise<Endpoints>::Create();
@@ -64,48 +116,7 @@ ResolveAsync(std::string host, std::uint16_t port) {
    try {
       std::thread{[host_value, port_value, port, resolve, reject] {
          try {
-            addrinfo hints{};
-            hints.ai_family   = AF_UNSPEC;
-            hints.ai_socktype = SOCK_STREAM;
-            hints.ai_protocol = IPPROTO_TCP;
-
-            addrinfo* result = nullptr;
-            int const status =
-              getaddrinfo(host_value->c_str(), port_value->c_str(), &hints, &result);
-            if (status != 0 || result == nullptr) {
-#ifdef _WIN32
-               auto const message = "getaddrinfo failed: " + std::to_string(status);
-#else
-               auto const message = std::string{"getaddrinfo failed: "} + gai_strerror(status);
-#endif
-               throw TransportError{ErrorCode::DNS, message};
-            }
-
-            Endpoints endpoints{};
-            for (auto* current = result; current != nullptr; current = current->ai_next) {
-               if (current->ai_addr == nullptr || current->ai_addrlen > sizeof(sockaddr_storage)) {
-                  continue;
-               }
-
-               Endpoint endpoint{};
-               std::memcpy(&endpoint.address_, current->ai_addr, current->ai_addrlen);
-               endpoint.length_ = static_cast<int>(current->ai_addrlen);
-               if (current->ai_family == AF_INET) {
-                  reinterpret_cast<sockaddr_in*>(&endpoint.address_)->sin_port = htons(port);
-               } else if (current->ai_family == AF_INET6) {
-                  reinterpret_cast<sockaddr_in6*>(&endpoint.address_)->sin6_port = htons(port);
-               } else {
-                  continue;
-               }
-               endpoints.push_back(endpoint);
-            }
-            freeaddrinfo(result);
-
-            if (endpoints.empty()) {
-               throw TransportError{ErrorCode::DNS, "No usable address for host"};
-            }
-
-            (*resolve)(std::move(endpoints));
+            (*resolve)(ResolveBlocking(*host_value, *port_value, port));
          } catch (...) {
             (*reject)(std::current_exception());
          }
@@ -143,6 +154,117 @@ SocketError(NativeSocket socket) noexcept {
    return error;
 }
 
+/** @brief Outcome of waiting for one non-blocking connect attempt to finish. */
+enum class ConnectWait {
+   READY,
+   FAILED,
+};
+
+Promise<ConnectWait>
+WaitForConnectImpl(
+  SocketReadiness& readiness,
+  NativeSocket     handle,
+  Duration         timeout,
+  int&             last_error
+) {
+   try {
+      auto const deadline = timeout > Duration::zero()
+                              ? readiness.Now() + timeout
+                              : std::chrono::steady_clock::time_point::max();
+      co_await readiness.Wait(handle, SocketReadiness::Event::WRITE, deadline);
+   } catch (TransportError const& failure) {
+      last_error = SocketPlatform::LastError();
+      // The wait is over, but the poller's current snapshot may still list the descriptor and
+      // touch it from its thread. Retire that snapshot before the socket is closed - the same
+      // contract `PlainTransport` honours before closing its descriptor.
+      readiness.Cancel(handle);
+
+      if (failure.Code() == ErrorCode::TIMEOUT) {
+         throw TransportError{ErrorCode::TIMEOUT, "TCP connect exceeded its deadline"};
+      }
+
+      co_return ConnectWait::FAILED;
+   } catch (...) {
+      readiness.Cancel(handle);
+      throw;
+   }
+
+   // The connect wait is finished: detach the descriptor from the poller so the socket can be
+   // closed on a failure path, or handed to its new owner on success, without a concurrent poll
+   // touching it.
+   readiness.Cancel(handle);
+   co_return ConnectWait::READY;
+}
+
+WPromise<ConnectWait>
+WaitForConnect(SocketReadiness& readiness, NativeSocket handle, Duration timeout, int& last_error) {
+   return WPromise<ConnectWait>{[&readiness, handle, timeout, &last_error]() {
+      return WaitForConnectImpl(readiness, handle, timeout, last_error);
+   }};
+}
+
+Promise<std::optional<NativeSocket>>
+ConnectEndpointImpl(
+  SocketReadiness& readiness,
+  Endpoint const&  endpoint,
+  Duration         timeout,
+  int&             last_error
+) {
+   auto const             family = reinterpret_cast<sockaddr const*>(&endpoint.address_)->sa_family;
+   SocketPlatform::Socket socket{
+     static_cast<NativeSocket>(::socket(family, SOCK_STREAM, IPPROTO_TCP))
+   };
+   if (!SocketPlatform::Valid(socket.Get())) {
+      last_error = SocketPlatform::LastError();
+      co_return std::nullopt;
+   }
+
+   try {
+      SocketPlatform::Nonblocking(socket.Get());
+   } catch (...) {
+      last_error = SocketPlatform::LastError();
+      co_return std::nullopt;
+   }
+
+   auto const status = ::connect(
+     socket.Get(), reinterpret_cast<sockaddr const*>(&endpoint.address_), endpoint.length_
+   );
+   if (status == 0) {
+      co_return std::optional<NativeSocket>{socket.Release()};
+   }
+
+   int const error = SocketPlatform::LastError();
+   if (!ConnectInProgress(error)) {
+      last_error = error;
+      co_return std::nullopt;
+   }
+
+   if (
+     co_await WaitForConnect(readiness, socket.Get(), timeout, last_error) == ConnectWait::FAILED
+   ) {
+      co_return std::nullopt;
+   }
+
+   last_error = SocketError(socket.Get());
+   if (last_error != 0) {
+      co_return std::nullopt;
+   }
+
+   co_return std::optional<NativeSocket>{socket.Release()};
+}
+
+WPromise<std::optional<NativeSocket>>
+ConnectEndpoint(
+  SocketReadiness& readiness,
+  Endpoint const&  endpoint,
+  Duration         timeout,
+  int&             last_error
+) {
+   return WPromise<std::optional<NativeSocket>>{[&readiness, &endpoint, timeout, &last_error]() {
+      return ConnectEndpointImpl(readiness, endpoint, timeout, last_error);
+   }};
+}
+
 }  // namespace
 
 WPromise<NativeSocket>
@@ -168,68 +290,10 @@ TcpConnector::ConnectImpl(
 
    int last_error = 0;
    for (auto const& endpoint : endpoints) {
-      auto const family = reinterpret_cast<sockaddr const*>(&endpoint.address_)->sa_family;
-      SocketPlatform::Socket socket{
-        static_cast<NativeSocket>(::socket(family, SOCK_STREAM, IPPROTO_TCP))
-      };
-      if (!SocketPlatform::Valid(socket.Get())) {
-         last_error = SocketPlatform::LastError();
-         continue;
+      auto connected = co_await ConnectEndpoint(*readiness, endpoint, timeout, last_error);
+      if (connected) {
+         co_return *connected;
       }
-
-      try {
-         SocketPlatform::Nonblocking(socket.Get());
-      } catch (...) {
-         last_error = SocketPlatform::LastError();
-         continue;
-      }
-
-      auto const status = ::connect(
-        socket.Get(), reinterpret_cast<sockaddr const*>(&endpoint.address_), endpoint.length_
-      );
-      if (status == 0) {
-         co_return socket.Release();
-      }
-
-      int error = SocketPlatform::LastError();
-      if (!ConnectInProgress(error)) {
-         last_error = error;
-         continue;
-      }
-
-      try {
-         auto const deadline = timeout > Duration::zero()
-                                 ? readiness->Now() + timeout
-                                 : std::chrono::steady_clock::time_point::max();
-         co_await readiness->Wait(socket.Get(), SocketReadiness::Event::WRITE, deadline);
-      } catch (TransportError const& failure) {
-         last_error = SocketPlatform::LastError();
-         // The wait is over, but the poller's current snapshot may still list the descriptor and
-         // touch it from its thread. Retire that snapshot before the socket is closed below - the
-         // same contract `PlainTransport` honours before closing its descriptor.
-         readiness->Cancel(socket.Get());
-
-         if (failure.Code() == ErrorCode::TIMEOUT) {
-            throw TransportError{ErrorCode::TIMEOUT, "TCP connect exceeded its deadline"};
-         }
-
-         continue;
-      } catch (...) {
-         readiness->Cancel(socket.Get());
-         throw;
-      }
-
-      // Ready or not, the connect wait is finished: detach the descriptor from the poller so the
-      // socket can be closed on any failure path, or handed to its new owner on success, without a
-      // concurrent poll mutating or closing it.
-      readiness->Cancel(socket.Get());
-
-      error = SocketError(socket.Get());
-      if (error == 0) {
-         co_return socket.Release();
-      }
-
-      last_error = error;
    }
 
    throw TransportError{

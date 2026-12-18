@@ -55,7 +55,9 @@ public:
 
    /** @brief Client upgrade request and the random key needed to validate its response. */
    struct ClientRequest {
+      /** @brief Random Base64 key sent in `Sec-WebSocket-Key`; `ExpectedAccept` needs it. */
       std::string key_{};
+      /** @brief Complete HTTP/1.1 upgrade request bytes. */
       std::string request_{};
    };
 
@@ -125,6 +127,13 @@ private:
    static void RequireCompleteUpgrade(Upgrade const& upgrade);
    /** @brief Build the HTTP 101 response for a validated key. */
    [[nodiscard]] static std::string AcceptResponse(std::string_view key);
+   /** @brief Reject a client Host or target that would break the request line or headers. */
+   static void RequireClientTarget(std::string_view host, std::string_view target);
+   /** @brief Whether an extra header is one the handshake already owns. */
+   [[nodiscard]] static bool ReservedClientHeader(std::string_view name);
+   /** @brief Validate and append one extra client header to the upgrade request. */
+   static void
+   AppendClientHeader(std::string& request, std::string_view name, std::string_view value);
 
    /** @brief Compare two ASCII strings ignoring case. */
    [[nodiscard]] static bool EqualAscii(std::string_view left, std::string_view right);

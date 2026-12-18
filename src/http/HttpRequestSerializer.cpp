@@ -44,10 +44,14 @@ HasHeader(HttpRequest const& request, std::string_view name) {
    });
 }
 
-}  // namespace
+bool
+IsMethodChar(char value) noexcept {
+   return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z')
+          || (value >= '0' && value <= '9') || value == '-' || value == '_';
+}
 
-std::string
-SerializeHttpRequest(HttpRequest const& request, bool include_content_length) noexcept(false) {
+std::string_view
+MethodToken(HttpRequest const& request) {
    auto method = MethodName(request.method_);
    if (method.empty() && request.method_ == Method::UNKNOWN) {
       method = request.method_raw_;
@@ -56,39 +60,68 @@ SerializeHttpRequest(HttpRequest const& request, bool include_content_length) no
       throw std::invalid_argument("HTTP request method is empty");
    }
    for (char const value : method) {
-      if (!((value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z')
-            || (value >= '0' && value <= '9') || value == '-' || value == '_')) {
+      if (!IsMethodChar(value)) {
          throw std::invalid_argument("Invalid HTTP request method");
       }
    }
 
-   if (request.target_.empty()) {
+   return method;
+}
+
+void
+RequireValidTarget(std::string_view target) {
+   if (target.empty()) {
       throw std::invalid_argument("HTTP request target is empty");
    }
-   if (request.target_.front() != '/' && request.target_ != "*") {
+
+   if (target.front() != '/' && target != "*") {
       throw std::invalid_argument("HTTP request target must be origin-form");
    }
-   for (char const value : request.target_) {
+
+   for (char const value : target) {
       if (static_cast<unsigned char>(value) <= 0x20 || value == 0x7f) {
          throw std::invalid_argument("Invalid HTTP request target");
       }
    }
+}
 
-   std::size_t size = method.size() + 1 + request.target_.size() + 1 + 8 + 2;
+bool
+ValidHeader(std::string_view name, std::string_view value) noexcept {
+   return !name.empty() && name.find_first_of(":\r\n") == std::string_view::npos
+          && value.find_first_of("\r\n") == std::string_view::npos;
+}
+
+std::size_t
+HeaderSize(HttpRequest const& request) {
+   std::size_t size = 0;
    for (auto const& [name, value] : request.headers_) {
-      if (
-        name.empty() || name.find_first_of(":\r\n") != std::string::npos
-        || value.find_first_of("\r\n") != std::string::npos
-      ) {
+      if (!ValidHeader(name, value)) {
          throw std::invalid_argument("Invalid HTTP request header");
       }
       size += name.size() + 2 + value.size() + 2;
    }
 
-   auto const add_length =
-     include_content_length && !HasHeader(request, "content-length")
-     && !HasHeader(request, "transfer-encoding")
-     && (BodyMethod(request.method_) || !request.body_.empty());
+   return size;
+}
+
+bool
+NeedsContentLength(HttpRequest const& request, bool include_content_length) {
+   return include_content_length && !HasHeader(request, "content-length")
+          && !HasHeader(request, "transfer-encoding")
+          && (BodyMethod(request.method_) || !request.body_.empty());
+}
+
+}  // namespace
+
+std::string
+SerializeHttpRequest(HttpRequest const& request, bool include_content_length) noexcept(false) {
+   auto const method = MethodToken(request);
+   RequireValidTarget(request.target_);
+
+   std::size_t size = method.size() + 1 + request.target_.size() + 1 + 8 + 2;
+   size += HeaderSize(request);
+
+   auto const add_length  = NeedsContentLength(request, include_content_length);
    auto const length_text = std::to_string(request.body_.size());
    if (add_length) {
       size += std::string_view{"Content-Length: "}.size() + length_text.size() + 2;

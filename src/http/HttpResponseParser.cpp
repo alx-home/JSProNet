@@ -34,226 +34,10 @@ SOFTWARE.
 
 namespace transport {
 
-class HttpResponseParser::Impl {
-public:
-   Impl(Limits limits, bool head_request)
-      : limits_{std::move(limits)}
-      , head_request_{head_request} {
-      llhttp_settings_init(&settings_);
-      settings_.on_status                = StatusText;
-      settings_.on_header_field          = HeaderField;
-      settings_.on_header_value          = HeaderValue;
-      settings_.on_header_value_complete = HeaderComplete;
-      settings_.on_headers_complete      = HeadersComplete;
-      settings_.on_body                  = Body;
-      settings_.on_message_complete      = MessageComplete;
+namespace {
 
-      llhttp_init(&parser_, HTTP_RESPONSE, &settings_);
-      parser_.data = this;
-   }
-
-   std::size_t Feed(std::span<char const> input) {
-      if (complete_) {
-         throw std::logic_error("HTTP response is already complete");
-      }
-
-      auto const result = llhttp_execute(&parser_, input.data(), input.size());
-      auto const used = result == HPE_OK
-                          ? input.size()
-                          : static_cast<std::size_t>(llhttp_get_error_pos(&parser_) - input.data());
-
-      AccountResult(result);
-      if (callback_error_) {
-         std::rethrow_exception(callback_error_);
-      }
-      ThrowOnError(result);
-
-      return std::min(used, input.size());
-   }
-
-   void Finish() {
-      if (complete_) {
-         return;
-      }
-
-      auto const result = llhttp_finish(&parser_);
-      AccountResult(result);
-      if (callback_error_) {
-         std::rethrow_exception(callback_error_);
-      }
-      ThrowOnError(result);
-      if (!complete_) {
-         throw TransportError{ErrorCode::INVALID_HTTP, "Incomplete HTTP response"};
-      }
-   }
-
-   bool Complete() const { return complete_; }
-
-   bool HeaderBlockComplete() const { return headers_complete_ && !complete_; }
-
-   HttpResponseMessage const& Headers() const {
-      if (!headers_complete_) {
-         throw std::logic_error("HTTP response headers are incomplete");
-      }
-      return response_;
-   }
-
-   HttpResponseMessage const& Response() const {
-      if (!complete_) {
-         throw std::logic_error("HTTP response is incomplete");
-      }
-      return response_;
-   }
-
-private:
-   void AccountResult(llhttp_errno result) {
-      if (result == HPE_PAUSED || result == HPE_PAUSED_UPGRADE) {
-         complete_ = true;
-      }
-   }
-
-   static void ThrowOnError(llhttp_errno result) {
-      if (result == HPE_OK || result == HPE_PAUSED || result == HPE_PAUSED_UPGRADE) {
-         return;
-      }
-
-      throw TransportError{ErrorCode::INVALID_HTTP, llhttp_errno_name(result)};
-   }
-
-   void AppendHeader(std::string& destination, std::span<char const> fragment) {
-      auto const limit = headers_complete_ ? limits_.trailer_bytes_ : limits_.header_bytes_;
-      auto&      count = headers_complete_ ? trailer_bytes_ : header_bytes_;
-      if (fragment.size() > limit - count) {
-         throw TransportError{
-           ErrorCode::TOO_LARGE,
-           headers_complete_ ? "HTTP response trailers exceed the size limit"
-                             : "HTTP response headers exceed the size limit"
-         };
-      }
-
-      count += fragment.size();
-      destination.append(fragment.begin(), fragment.end());
-   }
-
-   static int StatusText(llhttp_t* parser, char const* data, std::size_t length) noexcept {
-      auto& self = *static_cast<Impl*>(parser->data);
-      try {
-         self.response_.status_text_.append(data, length);
-         return 0;
-      } catch (...) {
-         self.callback_error_ = std::current_exception();
-         return -1;
-      }
-   }
-
-   static int HeaderField(llhttp_t* parser, char const* data, std::size_t length) noexcept {
-      auto& self = *static_cast<Impl*>(parser->data);
-      try {
-         self.AppendHeader(self.field_, std::span{data, length});
-         return 0;
-      } catch (...) {
-         self.callback_error_ = std::current_exception();
-         return -1;
-      }
-   }
-
-   static int HeaderValue(llhttp_t* parser, char const* data, std::size_t length) noexcept {
-      auto& self = *static_cast<Impl*>(parser->data);
-      try {
-         self.AppendHeader(self.value_, std::span{data, length});
-         return 0;
-      } catch (...) {
-         self.callback_error_ = std::current_exception();
-         return -1;
-      }
-   }
-
-   static int HeaderComplete(llhttp_t* parser) noexcept {
-      auto& self = *static_cast<Impl*>(parser->data);
-      try {
-         self.response_.headers_.emplace_back(std::move(self.field_), std::move(self.value_));
-         self.field_.clear();
-         self.value_.clear();
-         return 0;
-      } catch (...) {
-         self.callback_error_ = std::current_exception();
-         return -1;
-      }
-   }
-
-   static int HeadersComplete(llhttp_t* parser) noexcept {
-      auto& self = *static_cast<Impl*>(parser->data);
-      try {
-         auto const code = static_cast<std::uint16_t>(parser->status_code);
-         if (code < 100 || code > 999) {
-            throw TransportError{ErrorCode::INVALID_HTTP, "Invalid HTTP status code"};
-         }
-
-         self.response_.status_code_ = code;
-         self.response_.status_      = FromCode(code);
-         self.response_.major_       = parser->http_major;
-         self.response_.minor_       = parser->http_minor;
-         self.response_.upgrade_     = parser->upgrade != 0 || code == 101;
-
-         bool const bodyless = self.head_request_ || code == 204 || code == 304 || code < 200;
-         if (
-           !bodyless && (parser->flags & F_CONTENT_LENGTH) != 0
-           && parser->content_length > self.limits_.body_bytes_
-         ) {
-            throw TransportError{ErrorCode::TOO_LARGE, "HTTP response body exceeds the size limit"};
-         }
-
-         self.headers_complete_ = true;
-         if (code == 101) {
-            return 2;
-         }
-         if (bodyless) {
-            return 1;
-         }
-         return 0;
-      } catch (...) {
-         self.callback_error_ = std::current_exception();
-         return -1;
-      }
-   }
-
-   static int Body(llhttp_t* parser, char const* data, std::size_t length) noexcept {
-      auto& self = *static_cast<Impl*>(parser->data);
-      if (length > self.limits_.body_bytes_ - self.body_bytes_) {
-         try {
-            throw TransportError{ErrorCode::TOO_LARGE, "HTTP response body exceeds the size limit"};
-         } catch (...) {
-            self.callback_error_ = std::current_exception();
-         }
-         return -1;
-      }
-
-      self.body_bytes_ += length;
-      self.response_.body_.append(data, length);
-      return 0;
-   }
-
-   static int MessageComplete(llhttp_t* parser) noexcept {
-      auto& self = *static_cast<Impl*>(parser->data);
-      try {
-         auto const code = self.response_.status_code_;
-         if (code >= 100 && code < 200 && code != 101) {
-            self.response_ = HttpResponseMessage{};
-            self.field_.clear();
-            self.value_.clear();
-            self.headers_complete_ = false;
-            self.body_bytes_       = 0;
-            return 0;
-         }
-
-         self.complete_ = true;
-         return HPE_PAUSED;
-      } catch (...) {
-         self.callback_error_ = std::current_exception();
-         return -1;
-      }
-   }
-
+/** @brief Mutable state shared by the llhttp callbacks of one response parser. */
+struct ParserState {
    llhttp_settings_t   settings_{};
    llhttp_t            parser_{};
    HttpResponseMessage response_{};
@@ -267,6 +51,254 @@ private:
    bool                headers_complete_{};
    bool                complete_{};
    bool                head_request_{};
+};
+
+/**
+ * @brief Run a callback body, turning any exception into a callback error for `Feed`/`Finish`.
+ *
+ * llhttp callbacks cannot throw, so the exception is stored and rethrown once llhttp returns.
+ */
+template <typename ACTION>
+int
+Guarded(llhttp_t* parser, ACTION&& action) noexcept {
+   auto& state = *static_cast<ParserState*>(parser->data);
+   try {
+      return action(state);
+   } catch (...) {
+      state.callback_error_ = std::current_exception();
+      return -1;
+   }
+}
+
+void
+AccountResult(ParserState& state, llhttp_errno result) noexcept {
+   if (result == HPE_PAUSED || result == HPE_PAUSED_UPGRADE) {
+      state.complete_ = true;
+   }
+}
+
+void
+ThrowOnError(llhttp_errno result) {
+   if (result == HPE_OK || result == HPE_PAUSED || result == HPE_PAUSED_UPGRADE) {
+      return;
+   }
+
+   throw TransportError{ErrorCode::INVALID_HTTP, llhttp_errno_name(result)};
+}
+
+void
+AppendHeader(ParserState& state, std::string& destination, std::span<char const> fragment) {
+   auto const limit =
+     state.headers_complete_ ? state.limits_.trailer_bytes_ : state.limits_.header_bytes_;
+   auto& count = state.headers_complete_ ? state.trailer_bytes_ : state.header_bytes_;
+   if (fragment.size() > limit - count) {
+      throw TransportError{
+        ErrorCode::TOO_LARGE,
+        state.headers_complete_ ? "HTTP response trailers exceed the size limit"
+                                : "HTTP response headers exceed the size limit"
+      };
+   }
+
+   count += fragment.size();
+   destination.append(fragment.begin(), fragment.end());
+}
+
+int
+StatusText(llhttp_t* parser, char const* data, std::size_t length) noexcept {
+   return Guarded(parser, [&](ParserState& state) {
+      state.response_.status_text_.append(data, length);
+      return 0;
+   });
+}
+
+int
+HeaderField(llhttp_t* parser, char const* data, std::size_t length) noexcept {
+   return Guarded(parser, [&](ParserState& state) {
+      AppendHeader(state, state.field_, std::span{data, length});
+      return 0;
+   });
+}
+
+int
+HeaderValue(llhttp_t* parser, char const* data, std::size_t length) noexcept {
+   return Guarded(parser, [&](ParserState& state) {
+      AppendHeader(state, state.value_, std::span{data, length});
+      return 0;
+   });
+}
+
+int
+HeaderComplete(llhttp_t* parser) noexcept {
+   return Guarded(parser, [](ParserState& state) {
+      state.response_.headers_.emplace_back(std::move(state.field_), std::move(state.value_));
+      state.field_.clear();
+      state.value_.clear();
+
+      return 0;
+   });
+}
+
+bool
+BodylessResponse(ParserState const& state, std::uint16_t code) noexcept {
+   return state.head_request_ || code == 204 || code == 304 || code < 200;
+}
+
+void
+RequireBodyWithinLimit(ParserState const& state, llhttp_t const& parser, std::uint16_t code) {
+   if (
+     !BodylessResponse(state, code) && (parser.flags & F_CONTENT_LENGTH) != 0
+     && parser.content_length > state.limits_.body_bytes_
+   ) {
+      throw TransportError{ErrorCode::TOO_LARGE, "HTTP response body exceeds the size limit"};
+   }
+}
+
+void
+StoreStatus(ParserState& state, llhttp_t const& parser, std::uint16_t code) {
+   state.response_.status_code_ = code;
+   state.response_.status_      = FromCode(code);
+   state.response_.major_       = parser.http_major;
+   state.response_.minor_       = parser.http_minor;
+   state.response_.upgrade_     = parser.upgrade != 0 || code == 101;
+}
+
+int
+HeadersComplete(llhttp_t* parser) noexcept {
+   return Guarded(parser, [parser](ParserState& state) {
+      auto const code = static_cast<std::uint16_t>(parser->status_code);
+      if (code < 100 || code > 999) {
+         throw TransportError{ErrorCode::INVALID_HTTP, "Invalid HTTP status code"};
+      }
+
+      StoreStatus(state, *parser, code);
+      RequireBodyWithinLimit(state, *parser, code);
+
+      state.headers_complete_ = true;
+      if (code == 101) {
+         return 2;
+      }
+
+      return BodylessResponse(state, code) ? 1 : 0;
+   });
+}
+
+int
+Body(llhttp_t* parser, char const* data, std::size_t length) noexcept {
+   return Guarded(parser, [&](ParserState& state) {
+      if (length > state.limits_.body_bytes_ - state.body_bytes_) {
+         throw TransportError{ErrorCode::TOO_LARGE, "HTTP response body exceeds the size limit"};
+      }
+
+      state.body_bytes_ += length;
+      state.response_.body_.append(data, length);
+      return 0;
+   });
+}
+
+int
+MessageComplete(llhttp_t* parser) noexcept {
+   return Guarded(parser, [](ParserState& state) {
+      auto const code = state.response_.status_code_;
+      if (code >= 100 && code < 200 && code != 101) {
+         state.response_ = HttpResponseMessage{};
+         state.field_.clear();
+         state.value_.clear();
+         state.headers_complete_ = false;
+         state.body_bytes_       = 0;
+         return 0;
+      }
+
+      state.complete_ = true;
+      return static_cast<int>(HPE_PAUSED);
+   });
+}
+
+std::size_t
+FeedResponse(ParserState& state, std::span<char const> input) {
+   if (state.complete_) {
+      throw std::logic_error("HTTP response is already complete");
+   }
+
+   auto const result = llhttp_execute(&state.parser_, input.data(), input.size());
+   auto const used =
+     result == HPE_OK
+       ? input.size()
+       : static_cast<std::size_t>(llhttp_get_error_pos(&state.parser_) - input.data());
+
+   AccountResult(state, result);
+   if (state.callback_error_) {
+      std::rethrow_exception(state.callback_error_);
+   }
+   ThrowOnError(result);
+
+   return std::min(used, input.size());
+}
+
+void
+FinishResponse(ParserState& state) {
+   if (state.complete_) {
+      return;
+   }
+
+   auto const result = llhttp_finish(&state.parser_);
+   AccountResult(state, result);
+   if (state.callback_error_) {
+      std::rethrow_exception(state.callback_error_);
+   }
+
+   ThrowOnError(result);
+
+   if (!state.complete_) {
+      throw TransportError{ErrorCode::INVALID_HTTP, "Incomplete HTTP response"};
+   }
+}
+
+}  // namespace
+
+class HttpResponseParser::Impl {
+public:
+   Impl(Limits limits, bool head_request) {
+      state_.limits_       = std::move(limits);
+      state_.head_request_ = head_request;
+      llhttp_settings_init(&state_.settings_);
+      state_.settings_.on_status                = StatusText;
+      state_.settings_.on_header_field          = HeaderField;
+      state_.settings_.on_header_value          = HeaderValue;
+      state_.settings_.on_header_value_complete = HeaderComplete;
+      state_.settings_.on_headers_complete      = HeadersComplete;
+      state_.settings_.on_body                  = Body;
+      state_.settings_.on_message_complete      = MessageComplete;
+
+      llhttp_init(&state_.parser_, HTTP_RESPONSE, &state_.settings_);
+      state_.parser_.data = &state_;
+   }
+
+   std::size_t Feed(std::span<char const> input) { return FeedResponse(state_, input); }
+
+   void Finish() { FinishResponse(state_); }
+
+   bool Complete() const { return state_.complete_; }
+
+   bool HeaderBlockComplete() const { return state_.headers_complete_ && !state_.complete_; }
+
+   HttpResponseMessage const& Headers() const {
+      if (!state_.headers_complete_) {
+         throw std::logic_error("HTTP response headers are incomplete");
+      }
+
+      return state_.response_;
+   }
+
+   HttpResponseMessage const& Response() const {
+      if (!state_.complete_) {
+         throw std::logic_error("HTTP response is incomplete");
+      }
+
+      return state_.response_;
+   }
+
+private:
+   ParserState state_{};
 };
 
 bool

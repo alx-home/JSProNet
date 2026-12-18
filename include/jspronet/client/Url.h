@@ -32,9 +32,13 @@ namespace transport {
 
 /** @brief URL scheme understood by the client library. */
 enum class UrlScheme : std::uint8_t {
+   /** @brief `http`, cleartext HTTP/1.1 or prior-knowledge h2c. */
    HTTP,
+   /** @brief `https`, HTTP over TLS. */
    HTTPS,
+   /** @brief `ws`, cleartext WebSocket. */
    WS,
+   /** @brief `wss`, WebSocket over TLS. */
    WSS,
 };
 

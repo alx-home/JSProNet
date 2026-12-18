@@ -40,7 +40,9 @@ SOFTWARE.
 #include <deque>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -124,6 +126,176 @@ AvailableAcceptEncoding() {
    return result;
 }
 
+bool
+IsCredentialHeader(std::string_view name) noexcept {
+   return EqualsAsciiNoCase(name, "authorization") || EqualsAsciiNoCase(name, "cookie");
+}
+
+bool
+IsFramingHeader(std::string_view name) noexcept {
+   return EqualsAsciiNoCase(name, "transfer-encoding") || EqualsAsciiNoCase(name, "content-length");
+}
+
+void
+AddEffectiveHeader(
+  std::vector<std::pair<std::string, std::string>>& headers,
+  std::string                                       name,
+  std::string                                       value,
+  bool                                              strip_credentials
+) {
+   if ((strip_credentials && IsCredentialHeader(name)) || IsFramingHeader(name)) {
+      return;
+   }
+
+   SetHeader(headers, std::move(name), std::move(value));
+}
+
+std::string_view
+TrimWhitespace(std::string_view value) noexcept {
+   while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+      value.remove_prefix(1);
+   }
+
+   while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
+      value.remove_suffix(1);
+   }
+
+   return value;
+}
+
+std::optional<Encoding>
+CodingFromName(std::string_view value) noexcept {
+   if (EqualsAsciiNoCase(value, "gzip") || EqualsAsciiNoCase(value, "x-gzip")) {
+      return Encoding::GZIP;
+   }
+
+   if (EqualsAsciiNoCase(value, "br")) {
+      return Encoding::BROTLI;
+   }
+
+   return std::nullopt;
+}
+
+bool
+RequestsClose(HttpRequest const& raw) noexcept {
+   for (auto const& [name, value] : raw.headers_) {
+      if (EqualsAsciiNoCase(name, "connection") && TokenPresent(value, "close")) {
+         return true;
+      }
+   }
+
+   return false;
+}
+
+Promise<HttpResponseMessage>
+ReadHttp1MessageImpl(
+  AsyncSocket&    socket,
+  Limits const&   limits,
+  Timeouts const& timeouts,
+  bool            head_request,
+  bool&           had_leftover
+) {
+   had_leftover = false;
+   HttpResponseParser parser{limits, head_request};
+   if (timeouts.request_ > Duration::zero()) {
+      socket.SetReadDeadline(timeouts.request_);
+   }
+
+   try {
+      for (;;) {
+         auto input = co_await socket.Read();
+         if (input.empty()) {
+            parser.Finish();
+            break;
+         }
+
+         auto const consumed = parser.Feed(input);
+         if (parser.Complete()) {
+            had_leftover = consumed < input.size();
+            break;
+         }
+      }
+
+      socket.SetReadDeadline(Duration::zero());
+   } catch (...) {
+      socket.SetReadDeadline(Duration::zero());
+      throw;
+   }
+
+   if (!parser.Complete()) {
+      throw TransportError{ErrorCode::INVALID_HTTP, "Incomplete HTTP response"};
+   }
+
+   co_return parser.Response();
+}
+
+WPromise<HttpResponseMessage>
+ReadHttp1Message(
+  AsyncSocket&    socket,
+  Limits const&   limits,
+  Timeouts const& timeouts,
+  bool            head_request,
+  bool&           had_leftover
+) {
+   return WPromise<HttpResponseMessage>{
+     [&socket, &limits, &timeouts, head_request, &had_leftover]() {
+        return ReadHttp1MessageImpl(socket, limits, timeouts, head_request, had_leftover);
+     }
+   };
+}
+
+bool
+RedirectsToGet(std::uint16_t status, Method method) noexcept {
+   if (status == 303 && method != Method::HEAD) {
+      return true;
+   }
+
+   return (status == 301 || status == 302) && method == Method::POST;
+}
+
+bool
+HasLocation(HttpClientResponse const& response) noexcept {
+   auto const location = response.Get(Header::LOCATION);
+   return location && !location->empty();
+}
+
+Url
+RedirectTarget(HttpClientRequest const& request, HttpClientResponse const& response) {
+   auto const next = Url::Resolve(request.url_, *response.Get(Header::LOCATION));
+   if (next.scheme_ != UrlScheme::HTTP && next.scheme_ != UrlScheme::HTTPS) {
+      throw TransportError{ErrorCode::INVALID_URL, "Redirect to unsupported scheme"};
+   }
+
+   return next;
+}
+
+void
+ApplyRedirect(
+  HttpClientRequest& request,
+  Url const&         next,
+  std::uint16_t      status,
+  bool&              strip_credentials
+) {
+   auto const previous_origin = request.url_.Origin();
+   if (RedirectsToGet(status, request.method_)) {
+      request.method_raw_.clear();
+      request.method_ = Method::GET;
+      request.body_.clear();
+      EraseHeader(request.headers_, "content-length");
+      EraseHeader(request.headers_, "transfer-encoding");
+      EraseHeader(request.headers_, "content-type");
+   }
+
+   if (next.Origin() != previous_origin) {
+      strip_credentials = true;
+      EraseHeader(request.headers_, "authorization");
+      EraseHeader(request.headers_, "cookie");
+   }
+
+   EraseHeader(request.headers_, "host");
+   request.url_ = next;
+}
+
 }  // namespace
 
 class HttpClient::Impl : public std::enable_shared_from_this<HttpClient::Impl> {
@@ -155,51 +327,7 @@ public:
       }};
    }
 
-   void Stop() noexcept {
-      if (stopped_.exchange(true, std::memory_order_acq_rel)) {
-         return;
-      }
-
-      std::vector<std::shared_ptr<AsyncSocket>> sockets{};
-#if JSPRONET_HAS_HTTP2
-      std::vector<std::shared_ptr<Http2ClientConnection>> h2s{};
-#endif
-      {
-         std::scoped_lock lock{mutex_};
-         for (auto& [origin, queue] : idle_h1_) {
-            for (auto& connection : queue) {
-               if (connection && connection->socket_) {
-                  sockets.push_back(connection->socket_);
-               }
-            }
-         }
-         idle_h1_.clear();
-#if JSPRONET_HAS_HTTP2
-         for (auto& [origin, connections] : h2_) {
-            for (auto& connection : connections) {
-               if (connection) {
-                  h2s.push_back(connection);
-               }
-            }
-         }
-         h2_.clear();
-#endif
-         sockets.insert(sockets.end(), sockets_.begin(), sockets_.end());
-         sockets_.clear();
-      }
-
-#if JSPRONET_HAS_HTTP2
-      for (auto& connection : h2s) {
-         connection->Close();
-      }
-      for (auto& connection : h2s) {
-         connection->WaitClosed();
-      }
-#endif
-      for (auto& socket : sockets) {
-         socket->Stop();
-      }
-   }
+   void Stop() noexcept;
 
    bool Stopped() const noexcept { return stopped_.load(std::memory_order_acquire); }
 
@@ -207,74 +335,9 @@ private:
    std::string OriginKey(Url const& url) const { return url.Origin(); }
 
    std::vector<std::pair<std::string, std::string>>
-   EffectiveHeaders(HttpClientRequest const& request, bool strip_credentials) const {
-      std::vector<std::pair<std::string, std::string>> headers{};
-      auto const add = [&](std::string name, std::string value) {
-         if (
-           strip_credentials
-           && (EqualsAsciiNoCase(name, "authorization") || EqualsAsciiNoCase(name, "cookie"))
-         ) {
-            return;
-         }
-         if (
-           EqualsAsciiNoCase(name, "transfer-encoding") || EqualsAsciiNoCase(name, "content-length")
-         ) {
-            return;
-         }
-         SetHeader(headers, std::move(name), std::move(value));
-      };
+   EffectiveHeaders(HttpClientRequest const& request, bool strip_credentials) const;
 
-      for (auto const& [name, value] : config_.default_headers_) {
-         add(name, value);
-      }
-      for (auto const& [name, value] : request.headers_) {
-         add(name, value);
-      }
-
-      if (!HasHeader(headers, "host")) {
-         SetHeader(headers, "Host", request.url_.HostHeader());
-      }
-
-      if (config_.enable_compression_ && !HasHeader(headers, "accept-encoding")) {
-         auto const encodings = AvailableAcceptEncoding();
-         if (!encodings.empty()) {
-            SetHeader(headers, "Accept-Encoding", encodings);
-         }
-      }
-
-      return headers;
-   }
-
-   void ApplyDecoding(HttpClientResponse& response) const {
-      if (!config_.enable_compression_ || response.body_.empty()) {
-         return;
-      }
-      auto const encoding = response.Get(Header::CONTENT_ENCODING);
-      if (!encoding) {
-         return;
-      }
-
-      auto value = *encoding;
-      while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
-         value.remove_prefix(1);
-      }
-      while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
-         value.remove_suffix(1);
-      }
-
-      Encoding coding{};
-      if (EqualsAsciiNoCase(value, "gzip") || EqualsAsciiNoCase(value, "x-gzip")) {
-         coding = Encoding::GZIP;
-      } else if (EqualsAsciiNoCase(value, "br")) {
-         coding = Encoding::BROTLI;
-      } else {
-         return;
-      }
-
-      response.body_ = DecodeBody(coding, response.body_);
-      EraseHeader(response.headers_, "content-encoding");
-      EraseHeader(response.headers_, "content-length");
-   }
+   void ApplyDecoding(HttpClientResponse& response) const;
 
    WPromise<Dialed> Dial(Url url, std::vector<std::string> alpn) {
       return WPromise<Dialed>{
@@ -284,56 +347,7 @@ private:
       };
    }
 
-   Promise<Dialed> DialImpl(Url url, std::vector<std::string> alpn) {
-      if (Stopped()) {
-         throw TransportError{ErrorCode::STOPPED, "HTTP client is stopped"};
-      }
-      if (url.Secure() && (!config_.tls_ || !config_.tls_->Secured())) {
-         throw TransportError{ErrorCode::TLS, "https requires a client TLS engine"};
-      }
-
-      auto handle =
-        co_await TcpConnector::Connect(readiness_, url.host_, url.port_, config_.connect_timeout_);
-
-      std::shared_ptr<ITransport> transport =
-        PlainTransport::Adopt(readiness_, handle, config_.limits_, config_.timeouts_);
-
-      std::string selected{};
-      try {
-         if (url.Secure()) {
-            ClientTlsParams params{
-              .server_name_    = url.host_,
-              .alpn_protocols_ = std::move(alpn),
-            };
-            auto secured = co_await config_.tls_->Wrap(
-              std::move(params), std::move(transport), config_.limits_, config_.timeouts_
-            );
-            if (!secured.transport_) {
-               throw TransportError{ErrorCode::TLS, "Client TLS engine returned no transport"};
-            }
-            transport = std::move(secured.transport_);
-            selected  = std::move(secured.negotiated_alpn_);
-         } else {
-            selected = "http/1.1";
-         }
-      } catch (...) {
-         if (transport) {
-            transport->Stop();
-         }
-         throw;
-      }
-
-      auto socket = AsyncSocket::Wrap(std::move(transport), handle);
-      {
-         std::scoped_lock lock{mutex_};
-         if (stopped_.load(std::memory_order_acquire)) {
-            socket->Stop();
-            throw TransportError{ErrorCode::STOPPED, "HTTP client is stopped"};
-         }
-         sockets_.push_back(socket);
-      }
-      co_return Dialed{std::move(socket), std::move(selected)};
-   }
+   Promise<Dialed> DialImpl(Url url, std::vector<std::string> alpn);
 
    std::shared_ptr<Http1Connection> TakeIdleH1(std::string const& origin) {
       std::scoped_lock lock{mutex_};
@@ -346,24 +360,7 @@ private:
       return connection;
    }
 
-   void ReturnIdleH1(std::string const& origin, std::shared_ptr<Http1Connection> connection) {
-      bool close = false;
-      {
-         std::scoped_lock lock{mutex_};
-         auto&            queue = idle_h1_[origin];
-         if (
-           stopped_.load(std::memory_order_acquire)
-           || queue.size() >= config_.max_connections_per_origin_
-         ) {
-            close = true;
-         } else {
-            queue.push_back(std::move(connection));
-         }
-      }
-      if (close && connection && connection->socket_) {
-         connection->socket_->Stop();
-      }
-   }
+   void ReturnIdleH1(std::string const& origin, std::shared_ptr<Http1Connection> connection);
 
    std::shared_ptr<promise::Mutex> OriginMutex(std::string const& origin) {
       std::scoped_lock lock{mutex_};
@@ -375,20 +372,7 @@ private:
    }
 
 #if JSPRONET_HAS_HTTP2
-   std::shared_ptr<Http2ClientConnection> FindOpenH2(std::string const& origin) {
-      std::scoped_lock lock{mutex_};
-      auto const       it = h2_.find(origin);
-      if (it == h2_.end()) {
-         return nullptr;
-      }
-      for (auto& connection : it->second) {
-         if (connection && !connection->Closed()) {
-            return connection;
-         }
-      }
-      h2_.erase(it);
-      return nullptr;
-   }
+   std::shared_ptr<Http2ClientConnection> FindOpenH2(std::string const& origin);
 
    void AddH2(std::string const& origin, std::shared_ptr<Http2ClientConnection> connection) {
       bool close = false;
@@ -509,27 +493,7 @@ private:
      bool                                   strip_credentials,
      std::shared_ptr<Http2ClientConnection> connection,
      std::string                            origin
-   ) {
-      auto h2_request = BuildH2Request(request, strip_credentials);
-      for (int attempt = 0; attempt < 2; ++attempt) {
-         std::exception_ptr failure{};
-         bool               retry = false;
-         try {
-            auto reply = co_await connection->Request(h2_request);
-            co_return FromH2(std::move(reply), url);
-         } catch (...) {
-            failure = std::current_exception();
-            retry   = attempt == 0 && connection->Closed() && !Stopped();
-         }
-         if (!retry) {
-            std::rethrow_exception(failure);
-         }
-         auto fresh = co_await DialH2(url);
-         connection = fresh;
-         AddH2(origin, fresh);
-      }
-      throw TransportError{ErrorCode::HTTP2, "HTTP/2 request failed"};
-   }
+   );
 #endif
 
    WPromise<H1Result> ExchangeHttp1(
@@ -561,41 +525,20 @@ private:
       raw.headers_    = EffectiveHeaders(request, strip_credentials);
       raw.body_       = request.body_;
 
-      bool request_close = false;
-      for (auto const& [name, value] : raw.headers_) {
-         if (EqualsAsciiNoCase(name, "connection") && TokenPresent(value, "close")) {
-            request_close = true;
-         }
-      }
-
-      auto const wire = SerializeHttpRequest(raw);
+      bool const request_close = RequestsClose(raw);
+      auto const wire          = SerializeHttpRequest(raw);
       try {
          co_await connection->socket_->Write(wire);
 
-         HttpResponseParser parser{config_.limits_, request.method_ == Method::HEAD};
-         if (config_.timeouts_.request_ > Duration::zero()) {
-            connection->socket_->SetReadDeadline(config_.timeouts_.request_);
-         }
+         bool       had_leftover = false;
+         auto const message      = co_await ReadHttp1Message(
+           *connection->socket_,
+           config_.limits_,
+           config_.timeouts_,
+           request.method_ == Method::HEAD,
+           had_leftover
+         );
 
-         std::string leftover{};
-         for (;;) {
-            auto input = co_await connection->socket_->Read();
-            if (input.empty()) {
-               parser.Finish();
-               break;
-            }
-            auto const consumed = parser.Feed(input);
-            if (parser.Complete()) {
-               leftover = input.substr(consumed);
-               break;
-            }
-         }
-         connection->socket_->SetReadDeadline(Duration::zero());
-         if (!parser.Complete()) {
-            throw TransportError{ErrorCode::INVALID_HTTP, "Incomplete HTTP response"};
-         }
-
-         auto const&        message = parser.Response();
          HttpClientResponse response{};
          response.status_code_ = message.status_code_;
          response.status_      = message.status_;
@@ -607,10 +550,9 @@ private:
          ApplyDecoding(response);
 
          bool const keep_alive =
-           message.WantsKeepAlive() && !request_close && leftover.empty() && !Stopped();
+           message.WantsKeepAlive() && !request_close && !had_leftover && !Stopped();
          co_return H1Result{std::move(response), keep_alive};
       } catch (...) {
-         connection->socket_->SetReadDeadline(Duration::zero());
          connection->socket_->Stop();
          throw;
       }
@@ -649,37 +591,7 @@ private:
      bool                             strip_credentials,
      bool                             reused,
      std::string                      origin
-   ) {
-      std::exception_ptr failure{};
-      try {
-         auto result = co_await ExchangeHttp1(connection, request, strip_credentials);
-         if (
-           reused && result.response_.status_code_ == 408 && Idempotent(request.method_)
-           && !Stopped()
-         ) {
-            // A server that answered a reused idle connection with 408 has usually already
-            // discarded it; retry the idempotent request on a fresh connection.
-            connection->socket_->Stop();
-            co_return co_await SendHttp1(
-              std::move(url), std::move(request), strip_credentials, false
-            );
-         }
-         if (result.keep_alive_) {
-            ReturnIdleH1(origin, connection);
-         } else {
-            connection->socket_->Stop();
-         }
-         co_return std::move(result.response_);
-      } catch (...) {
-         connection->socket_->Stop();
-         failure = std::current_exception();
-      }
-
-      if (reused && Idempotent(request.method_) && !Stopped()) {
-         co_return co_await SendHttp1(std::move(url), std::move(request), strip_credentials, false);
-      }
-      std::rethrow_exception(failure);
-   }
+   );
 
    WPromise<HttpClientResponse>
    SendHttp1(Url url, HttpClientRequest request, bool strip_credentials, bool allow_idle) {
@@ -724,141 +636,9 @@ private:
    }
 
    Promise<HttpClientResponse>
-   SendSingleImpl(Url url, HttpClientRequest request, bool strip_credentials) {
-      if (Stopped()) {
-         throw TransportError{ErrorCode::STOPPED, "HTTP client is stopped"};
-      }
-      if (url.scheme_ != UrlScheme::HTTP && url.scheme_ != UrlScheme::HTTPS) {
-         throw TransportError{ErrorCode::INVALID_URL, "HttpClient requires http or https URL"};
-      }
+   SendSingleImpl(Url url, HttpClientRequest request, bool strip_credentials);
 
-      auto const origin   = OriginKey(url);
-      bool const prior_h2 = request.prior_knowledge_http2_ || config_.prior_knowledge_http2_;
-
-#if JSPRONET_HAS_HTTP2
-      if (prior_h2) {
-         auto connection = co_await GetOrCreateH2Prior(url, origin);
-         co_return co_await SendHttp2WithRetry(
-           url, std::move(request), strip_credentials, std::move(connection), origin
-         );
-      }
-
-      if (url.Secure() && config_.enable_http2_) {
-         auto origin_mutex = OriginMutex(origin);
-         co_await origin_mutex->Lock();
-
-         std::shared_ptr<Http2ClientConnection> h2{};
-         std::shared_ptr<Http1Connection>       h1{};
-         bool                                   h1_reused = false;
-         std::exception_ptr                     failure{};
-         try {
-            h2 = FindOpenH2(origin);
-            if (!h2) {
-               h1 = TakeIdleH1(origin);
-               if (h1) {
-                  h1_reused = true;
-               } else {
-                  auto dialed = co_await Dial(url, {"h2", "http/1.1"});
-                  if (dialed.alpn_ == "h2") {
-                     h2 = Http2ClientConnection::Create(
-                       std::move(dialed.socket_), config_.limits_, config_.timeouts_
-                     );
-                     AddH2(origin, h2);
-                  } else {
-                     h1          = std::make_shared<Http1Connection>();
-                     h1->socket_ = std::move(dialed.socket_);
-                  }
-               }
-            }
-         } catch (...) {
-            failure = std::current_exception();
-         }
-         origin_mutex->UnLock();
-         if (failure) {
-            std::rethrow_exception(failure);
-         }
-
-         if (h2) {
-            co_return co_await SendHttp2WithRetry(
-              url, std::move(request), strip_credentials, std::move(h2), origin
-            );
-         }
-         co_return co_await SendHttp1OnExisting(
-           std::move(h1), url, std::move(request), strip_credentials, h1_reused, origin
-         );
-      }
-#else
-      if (prior_h2) {
-         throw TransportError{ErrorCode::UNSUPPORTED, "HTTP/2 client is not enabled in this build"};
-      }
-#endif
-
-      co_return co_await SendHttp1(url, std::move(request), strip_credentials, true);
-   }
-
-   Promise<HttpClientResponse> SendRequestImpl(HttpClientRequest request) {
-      bool        strip_credentials = false;
-      std::size_t redirects         = 0;
-
-      for (;;) {
-         auto response = co_await SendSingle(request.url_, request, strip_credentials);
-
-         if (!config_.follow_redirects_ || !IsRedirect(response.status_code_)) {
-            response.redirect_count_ = redirects;
-            response.final_url_      = request.url_;
-            co_return response;
-         }
-
-         auto const location = response.Get(Header::LOCATION);
-         if (!location || location->empty()) {
-            response.redirect_count_ = redirects;
-            response.final_url_      = request.url_;
-            co_return response;
-         }
-
-         if (redirects >= config_.max_redirects_) {
-            throw TransportError{ErrorCode::TOO_MANY_REDIRECTS, "HTTP redirect limit exceeded"};
-         }
-
-         auto next = Url::Resolve(request.url_, *location);
-         if (next.scheme_ != UrlScheme::HTTP && next.scheme_ != UrlScheme::HTTPS) {
-            throw TransportError{ErrorCode::INVALID_URL, "Redirect to unsupported scheme"};
-         }
-
-         auto const  previous_origin = request.url_.Origin();
-         Method      next_method     = request.method_;
-         std::string next_body       = request.body_;
-         bool        drop_body       = false;
-
-         if (
-           (response.status_code_ == 303 && request.method_ != Method::HEAD)
-           || ((response.status_code_ == 301 || response.status_code_ == 302) && request.method_ == Method::POST)
-         ) {
-            next_method = Method::GET;
-            next_body.clear();
-            drop_body = true;
-         }
-
-         if (next.Origin() != previous_origin) {
-            strip_credentials = true;
-            EraseHeader(request.headers_, "authorization");
-            EraseHeader(request.headers_, "cookie");
-         }
-
-         if (drop_body) {
-            request.method_raw_.clear();
-            EraseHeader(request.headers_, "content-length");
-            EraseHeader(request.headers_, "transfer-encoding");
-            EraseHeader(request.headers_, "content-type");
-         }
-         EraseHeader(request.headers_, "host");
-
-         request.url_    = next;
-         request.method_ = next_method;
-         request.body_   = std::move(next_body);
-         ++redirects;
-      }
-   }
+   Promise<HttpClientResponse> SendRequestImpl(HttpClientRequest request);
 
    SocketReadiness&                                                    readiness_;
    HttpClientConfig                                                    config_;
@@ -871,6 +651,382 @@ private:
    std::map<std::string, std::vector<std::shared_ptr<Http2ClientConnection>>> h2_{};
 #endif
 };
+
+void
+HttpClient::Impl::Stop() noexcept {
+   if (stopped_.exchange(true, std::memory_order_acq_rel)) {
+      return;
+   }
+
+   std::vector<std::shared_ptr<AsyncSocket>> sockets{};
+#if JSPRONET_HAS_HTTP2
+   std::vector<std::shared_ptr<Http2ClientConnection>> h2s{};
+#endif
+   {
+      std::scoped_lock lock{mutex_};
+      for (auto& [origin, queue] : idle_h1_) {
+         for (auto& connection : queue) {
+            if (connection && connection->socket_) {
+               sockets.push_back(connection->socket_);
+            }
+         }
+      }
+
+      idle_h1_.clear();
+
+#if JSPRONET_HAS_HTTP2
+      for (auto& [origin, connections] : h2_) {
+         for (auto& connection : connections) {
+            if (connection) {
+               h2s.push_back(connection);
+            }
+         }
+      }
+      h2_.clear();
+#endif
+
+      sockets.insert(sockets.end(), sockets_.begin(), sockets_.end());
+      sockets_.clear();
+   }
+
+#if JSPRONET_HAS_HTTP2
+   for (auto& connection : h2s) {
+      connection->Close();
+   }
+
+   for (auto& connection : h2s) {
+      connection->WaitClosed();
+   }
+
+#endif
+   for (auto& socket : sockets) {
+      socket->Stop();
+   }
+}
+
+auto
+HttpClient::Impl::EffectiveHeaders(HttpClientRequest const& request, bool strip_credentials) const
+  -> std::vector<std::pair<std::string, std::string>> {
+   std::vector<std::pair<std::string, std::string>> headers{};
+   for (auto const& [name, value] : config_.default_headers_) {
+      AddEffectiveHeader(headers, name, value, strip_credentials);
+   }
+
+   for (auto const& [name, value] : request.headers_) {
+      AddEffectiveHeader(headers, name, value, strip_credentials);
+   }
+
+   if (!HasHeader(headers, "host")) {
+      SetHeader(headers, "Host", request.url_.HostHeader());
+   }
+
+   if (config_.enable_compression_ && !HasHeader(headers, "accept-encoding")) {
+      auto const encodings = AvailableAcceptEncoding();
+      if (!encodings.empty()) {
+         SetHeader(headers, "Accept-Encoding", encodings);
+      }
+   }
+
+   return headers;
+}
+
+void
+HttpClient::Impl::ApplyDecoding(HttpClientResponse& response) const {
+   auto const encoding = response.Get(Header::CONTENT_ENCODING);
+   if (!config_.enable_compression_ || response.body_.empty() || !encoding) {
+      return;
+   }
+
+   auto const coding = CodingFromName(TrimWhitespace(*encoding));
+   if (!coding) {
+      return;
+   }
+
+   response.body_ = DecodeBody(*coding, response.body_);
+   EraseHeader(response.headers_, "content-encoding");
+   EraseHeader(response.headers_, "content-length");
+}
+
+auto
+HttpClient::Impl::DialImpl(Url url, std::vector<std::string> alpn) -> Promise<Dialed> {
+   if (Stopped()) {
+      throw TransportError{ErrorCode::STOPPED, "HTTP client is stopped"};
+   }
+
+   if (url.Secure() && (!config_.tls_ || !config_.tls_->Secured())) {
+      throw TransportError{ErrorCode::TLS, "https requires a client TLS engine"};
+   }
+
+   auto handle =
+     co_await TcpConnector::Connect(readiness_, url.host_, url.port_, config_.connect_timeout_);
+
+   std::shared_ptr<ITransport> transport =
+     PlainTransport::Adopt(readiness_, handle, config_.limits_, config_.timeouts_);
+
+   std::string selected{};
+   try {
+      if (url.Secure()) {
+         ClientTlsParams params{
+           .server_name_    = url.host_,
+           .alpn_protocols_ = std::move(alpn),
+         };
+
+         auto secured = co_await config_.tls_->Wrap(
+           std::move(params), std::move(transport), config_.limits_, config_.timeouts_
+         );
+
+         if (!secured.transport_) {
+            throw TransportError{ErrorCode::TLS, "Client TLS engine returned no transport"};
+         }
+
+         transport = std::move(secured.transport_);
+         selected  = std::move(secured.negotiated_alpn_);
+      } else {
+         selected = "http/1.1";
+      }
+   } catch (...) {
+      if (transport) {
+         transport->Stop();
+      }
+
+      throw;
+   }
+
+   auto socket = AsyncSocket::Wrap(std::move(transport), handle);
+   {
+      std::scoped_lock lock{mutex_};
+      if (stopped_.load(std::memory_order_acquire)) {
+         socket->Stop();
+         throw TransportError{ErrorCode::STOPPED, "HTTP client is stopped"};
+      }
+
+      sockets_.push_back(socket);
+   }
+
+   co_return Dialed{.socket_ = std::move(socket), .alpn_ = std::move(selected)};
+}
+
+void
+HttpClient::Impl::ReturnIdleH1(
+  std::string const&               origin,
+  std::shared_ptr<Http1Connection> connection
+) {
+   bool close = false;
+   {
+      std::scoped_lock lock{mutex_};
+      auto&            queue = idle_h1_[origin];
+
+      if (
+        stopped_.load(std::memory_order_acquire)
+        || queue.size() >= config_.max_connections_per_origin_
+      ) {
+         close = true;
+      } else {
+         queue.push_back(std::move(connection));
+      }
+   }
+
+   if (close && connection && connection->socket_) {
+      connection->socket_->Stop();
+   }
+}
+
+#if JSPRONET_HAS_HTTP2
+auto
+HttpClient::Impl::FindOpenH2(std::string const& origin) -> std::shared_ptr<Http2ClientConnection> {
+   std::scoped_lock lock{mutex_};
+   auto const       it = h2_.find(origin);
+   if (it == h2_.end()) {
+      return nullptr;
+   }
+
+   for (auto& connection : it->second) {
+      if (connection && !connection->Closed()) {
+         return connection;
+      }
+   }
+
+   h2_.erase(it);
+   return nullptr;
+}
+
+auto
+HttpClient::Impl::SendHttp2WithRetryImpl(
+  Url                                    url,
+  HttpClientRequest                      request,
+  bool                                   strip_credentials,
+  std::shared_ptr<Http2ClientConnection> connection,
+  std::string                            origin
+) -> Promise<HttpClientResponse> {
+   auto h2_request = BuildH2Request(request, strip_credentials);
+
+   for (int attempt = 0; attempt < 2; ++attempt) {
+      std::exception_ptr failure{};
+      bool               retry = false;
+
+      try {
+         auto reply = co_await connection->Request(h2_request);
+         co_return FromH2(std::move(reply), url);
+      } catch (...) {
+         failure = std::current_exception();
+         retry   = attempt == 0 && connection->Closed() && !Stopped();
+      }
+
+      if (!retry) {
+         std::rethrow_exception(failure);
+      }
+
+      auto fresh = co_await DialH2(url);
+      connection = fresh;
+      AddH2(origin, fresh);
+   }
+
+   throw TransportError{ErrorCode::HTTP2, "HTTP/2 request failed"};
+}
+#endif
+
+Promise<HttpClientResponse>
+HttpClient::Impl::SendHttp1OnExistingImpl(
+  std::shared_ptr<Http1Connection> connection,
+  Url                              url,
+  HttpClientRequest                request,
+  bool                             strip_credentials,
+  bool                             reused,
+  std::string                      origin
+) {
+   std::exception_ptr failure{};
+   try {
+      auto result = co_await ExchangeHttp1(connection, request, strip_credentials);
+      if (
+        reused && result.response_.status_code_ == 408 && Idempotent(request.method_) && !Stopped()
+      ) {
+         // A server that answered a reused idle connection with 408 has usually already
+         // discarded it; retry the idempotent request on a fresh connection.
+         connection->socket_->Stop();
+         co_return co_await SendHttp1(std::move(url), std::move(request), strip_credentials, false);
+      }
+
+      if (result.keep_alive_) {
+         ReturnIdleH1(origin, connection);
+      } else {
+         connection->socket_->Stop();
+      }
+
+      co_return std::move(result.response_);
+   } catch (...) {
+      connection->socket_->Stop();
+      failure = std::current_exception();
+   }
+
+   if (reused && Idempotent(request.method_) && !Stopped()) {
+      co_return co_await SendHttp1(std::move(url), std::move(request), strip_credentials, false);
+   }
+
+   std::rethrow_exception(failure);
+}
+
+Promise<HttpClientResponse>
+HttpClient::Impl::SendSingleImpl(Url url, HttpClientRequest request, bool strip_credentials) {
+   if (Stopped()) {
+      throw TransportError{ErrorCode::STOPPED, "HTTP client is stopped"};
+   }
+   if (url.scheme_ != UrlScheme::HTTP && url.scheme_ != UrlScheme::HTTPS) {
+      throw TransportError{ErrorCode::INVALID_URL, "HttpClient requires http or https URL"};
+   }
+
+   auto const origin   = OriginKey(url);
+   bool const prior_h2 = request.prior_knowledge_http2_ || config_.prior_knowledge_http2_;
+
+#if JSPRONET_HAS_HTTP2
+   if (prior_h2) {
+      auto connection = co_await GetOrCreateH2Prior(url, origin);
+      co_return co_await SendHttp2WithRetry(
+        url, std::move(request), strip_credentials, std::move(connection), origin
+      );
+   }
+
+   if (url.Secure() && config_.enable_http2_) {
+      auto origin_mutex = OriginMutex(origin);
+      co_await origin_mutex->Lock();
+
+      std::shared_ptr<Http2ClientConnection> h2{};
+      std::shared_ptr<Http1Connection>       h1{};
+      bool                                   h1_reused = false;
+      std::exception_ptr                     failure{};
+      try {
+         h2 = FindOpenH2(origin);
+         if (!h2) {
+            h1 = TakeIdleH1(origin);
+            if (h1) {
+               h1_reused = true;
+            } else {
+               auto dialed = co_await Dial(url, {"h2", "http/1.1"});
+               if (dialed.alpn_ == "h2") {
+                  h2 = Http2ClientConnection::Create(
+                    std::move(dialed.socket_), config_.limits_, config_.timeouts_
+                  );
+                  AddH2(origin, h2);
+               } else {
+                  h1          = std::make_shared<Http1Connection>();
+                  h1->socket_ = std::move(dialed.socket_);
+               }
+            }
+         }
+      } catch (...) {
+         failure = std::current_exception();
+      }
+      origin_mutex->UnLock();
+      if (failure) {
+         std::rethrow_exception(failure);
+      }
+
+      if (h2) {
+         co_return co_await SendHttp2WithRetry(
+           url, std::move(request), strip_credentials, std::move(h2), origin
+         );
+      }
+      co_return co_await SendHttp1OnExisting(
+        std::move(h1), url, std::move(request), strip_credentials, h1_reused, origin
+      );
+   }
+#else
+   if (prior_h2) {
+      throw TransportError{ErrorCode::UNSUPPORTED, "HTTP/2 client is not enabled in this build"};
+   }
+#endif
+
+   co_return co_await SendHttp1(url, std::move(request), strip_credentials, true);
+}
+
+Promise<HttpClientResponse>
+HttpClient::Impl::SendRequestImpl(HttpClientRequest request) {
+   bool        strip_credentials = false;
+   std::size_t redirects         = 0;
+
+   for (;;) {
+      auto response = co_await SendSingle(request.url_, request, strip_credentials);
+
+      if (!config_.follow_redirects_ || !IsRedirect(response.status_code_)) {
+         response.redirect_count_ = redirects;
+         response.final_url_      = request.url_;
+         co_return response;
+      }
+
+      if (!HasLocation(response)) {
+         response.redirect_count_ = redirects;
+         response.final_url_      = request.url_;
+         co_return response;
+      }
+
+      if (redirects >= config_.max_redirects_) {
+         throw TransportError{ErrorCode::TOO_MANY_REDIRECTS, "HTTP redirect limit exceeded"};
+      }
+
+      auto const next = RedirectTarget(request, response);
+      ApplyRedirect(request, next, response.status_code_, strip_credentials);
+      ++redirects;
+   }
+}
 
 HttpClient::HttpClient(SocketReadiness& readiness, HttpClientConfig config)
    : impl_(std::make_shared<Impl>(readiness, std::move(config))) {}

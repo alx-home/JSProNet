@@ -39,7 +39,9 @@ class WebSocketProtocol {
 public:
    /** @brief Role of the endpoint: clients mask outgoing frames and expect unmasked input. */
    enum class Role : std::uint8_t {
+      /** @brief Server endpoint: sends unmasked frames and requires masked input. */
       SERVER,
+      /** @brief Client endpoint: masks outgoing frames and requires unmasked input. */
       CLIENT,
    };
 

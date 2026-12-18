@@ -54,12 +54,20 @@ EqualNoCase(std::string_view left, std::string_view right) noexcept {
 
 bool
 ValidHostChar(char value) noexcept {
-   if ((value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z')
-       || (value >= '0' && value <= '9')) {
+   if (
+     (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z')
+     || (value >= '0' && value <= '9')
+   ) {
       return true;
    }
 
    return value == '-' || value == '.' || value == '_';
+}
+
+bool
+IsHexDigit(char value) noexcept {
+   return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f')
+          || (value >= 'A' && value <= 'F');
 }
 
 bool
@@ -72,8 +80,10 @@ ValidIpv6(std::string_view host) noexcept {
    for (char const value : host) {
       if (value == ':') {
          ++colons;
-      } else if (!((value >= '0' && value <= '9') || (value >= 'a' && value <= 'f')
-                   || (value >= 'A' && value <= 'F') || value == '.')) {
+         continue;
+      }
+
+      if (value != '.' && !IsHexDigit(value)) {
          return false;
       }
    }
@@ -84,6 +94,117 @@ ValidIpv6(std::string_view host) noexcept {
 [[noreturn]] void
 Invalid(std::string_view detail) {
    throw TransportError{ErrorCode::INVALID_URL, detail};
+}
+
+UrlScheme
+ParseScheme(std::string_view scheme_text) {
+   if (EqualNoCase(scheme_text, "http")) {
+      return UrlScheme::HTTP;
+   }
+
+   if (EqualNoCase(scheme_text, "https")) {
+      return UrlScheme::HTTPS;
+   }
+
+   if (EqualNoCase(scheme_text, "ws")) {
+      return UrlScheme::WS;
+   }
+
+   if (EqualNoCase(scheme_text, "wss")) {
+      return UrlScheme::WSS;
+   }
+
+   Invalid("Unsupported URL scheme");
+}
+
+std::string_view
+BracketedHost(Url& result, std::string_view authority) {
+   auto const close = authority.find(']');
+   if (close == std::string_view::npos) {
+      Invalid("URL has an unterminated IPv6 literal");
+   }
+
+   auto const host = authority.substr(1, close - 1);
+   if (!ValidIpv6(host)) {
+      Invalid("URL has an invalid IPv6 literal");
+   }
+
+   result.host_ = std::string{host};
+
+   auto const rest = authority.substr(close + 1);
+   if (rest.empty()) {
+      return {};
+   }
+
+   if (rest.front() != ':') {
+      Invalid("URL has unexpected text after IPv6 literal");
+   }
+
+   return rest.substr(1);
+}
+
+std::string_view
+NamedHost(Url& result, std::string_view authority) {
+   auto const colon = authority.rfind(':');
+   auto const host  = colon == std::string_view::npos ? authority : authority.substr(0, colon);
+   if (host.empty()) {
+      Invalid("URL host is empty");
+   }
+
+   for (char const value : host) {
+      if (!ValidHostChar(value)) {
+         Invalid("URL host contains invalid characters");
+      }
+   }
+
+   result.host_ = std::string{host};
+   if (colon == std::string_view::npos) {
+      return {};
+   }
+
+   return authority.substr(colon + 1);
+}
+
+std::string_view
+AuthorityPort(Url& result, std::string_view authority) {
+   return authority.front() == '[' ? BracketedHost(result, authority)
+                                   : NamedHost(result, authority);
+}
+
+std::uint16_t
+ParsePort(std::string_view port_text) {
+   std::uint32_t port = 0;
+   auto const [end, error] =
+     std::from_chars(port_text.data(), port_text.data() + port_text.size(), port);
+   if (
+     error != std::errc{} || end != port_text.data() + port_text.size() || port == 0 || port > 65535
+   ) {
+      Invalid("URL port is invalid");
+   }
+
+   return static_cast<std::uint16_t>(port);
+}
+
+std::string
+ParseTarget(std::string_view text, std::size_t authority_end) {
+   auto const target =
+     authority_end == std::string_view::npos ? std::string_view{} : text.substr(authority_end);
+   std::string result{};
+   if (target.empty()) {
+      result = "/";
+   } else if (target.front() == '?') {
+      result.assign("/").append(target);
+   } else {
+      result.assign(target);
+   }
+
+   for (char const value : result) {
+      if (static_cast<unsigned char>(value) <= 0x20 || value == 0x7f) {
+         Invalid("URL target contains control or space characters");
+      }
+   }
+
+   return result;
 }
 
 }  // namespace
@@ -122,19 +243,9 @@ Url::Parse(std::string_view text) {
       Invalid("URL requires a scheme");
    }
 
-   auto const scheme_text = text.substr(0, scheme_end);
-   UrlScheme scheme{};
-   if (EqualNoCase(scheme_text, "http")) {
-      scheme = UrlScheme::HTTP;
-   } else if (EqualNoCase(scheme_text, "https")) {
-      scheme = UrlScheme::HTTPS;
-   } else if (EqualNoCase(scheme_text, "ws")) {
-      scheme = UrlScheme::WS;
-   } else if (EqualNoCase(scheme_text, "wss")) {
-      scheme = UrlScheme::WSS;
-   } else {
-      Invalid("Unsupported URL scheme");
-   }
+   Url result{};
+   result.scheme_ = ParseScheme(text.substr(0, scheme_end));
+   result.port_   = DefaultPort(result.scheme_);
 
    text.remove_prefix(scheme_end + 3);
    auto const fragment = text.find('#');
@@ -143,7 +254,7 @@ Url::Parse(std::string_view text) {
    }
 
    auto const authority_end = text.find_first_of("/?");
-   auto const authority = text.substr(0, authority_end);
+   auto const authority     = text.substr(0, authority_end);
    if (authority.empty()) {
       Invalid("URL host is empty");
    }
@@ -151,76 +262,14 @@ Url::Parse(std::string_view text) {
       Invalid("URL userinfo is not supported");
    }
 
-   Url result{};
-   result.scheme_ = scheme;
-   result.port_   = DefaultPort(scheme);
-
-   std::string_view port_text{};
-   if (authority.front() == '[') {
-      auto const close = authority.find(']');
-      if (close == std::string_view::npos) {
-         Invalid("URL has an unterminated IPv6 literal");
-      }
-
-      auto const host = authority.substr(1, close - 1);
-      if (!ValidIpv6(host)) {
-         Invalid("URL has an invalid IPv6 literal");
-      }
-      result.host_ = std::string{host};
-
-      auto const rest = authority.substr(close + 1);
-      if (!rest.empty()) {
-         if (rest.front() != ':') {
-            Invalid("URL has unexpected text after IPv6 literal");
-         }
-         port_text = rest.substr(1);
-      }
-   } else {
-      auto const colon = authority.rfind(':');
-      auto const host  = colon == std::string_view::npos ? authority : authority.substr(0, colon);
-      if (host.empty()) {
-         Invalid("URL host is empty");
-      }
-      for (char const value : host) {
-         if (!ValidHostChar(value)) {
-            Invalid("URL host contains invalid characters");
-         }
-      }
-      result.host_ = std::string{host};
-      if (colon != std::string_view::npos) {
-         port_text = authority.substr(colon + 1);
-      }
-   }
-
+   auto const port_text = AuthorityPort(result, authority);
    if (!port_text.empty()) {
-      std::uint32_t port = 0;
-      auto const [end, error] =
-        std::from_chars(port_text.data(), port_text.data() + port_text.size(), port);
-      if (error != std::errc{} || end != port_text.data() + port_text.size() || port == 0
-          || port > 65535) {
-         Invalid("URL port is invalid");
-      }
-      result.port_ = static_cast<std::uint16_t>(port);
+      result.port_ = ParsePort(port_text);
    } else if (authority.ends_with(":")) {
       Invalid("URL port is empty");
    }
 
-   auto const target =
-     authority_end == std::string_view::npos ? std::string_view{} : text.substr(authority_end);
-   if (target.empty()) {
-      result.target_ = "/";
-   } else if (target.front() == '?') {
-      result.target_.assign("/").append(target);
-   } else {
-      result.target_.assign(target);
-   }
-
-   for (char const value : result.target_) {
-      if (static_cast<unsigned char>(value) <= 0x20 || value == 0x7f) {
-         Invalid("URL target contains control or space characters");
-      }
-   }
-
+   result.target_ = ParseTarget(text, authority_end);
    return result;
 }
 
@@ -234,7 +283,7 @@ Url::Resolve(Url const& base, std::string_view location) {
       return Parse(std::string{UrlSchemeName(base.scheme_)} + ":" + std::string{location});
    }
 
-   Url result = base;
+   Url        result   = base;
    auto const fragment = location.find('#');
    if (fragment != std::string_view::npos) {
       location = location.substr(0, fragment);
@@ -258,7 +307,7 @@ Url::Resolve(Url const& base, std::string_view location) {
 
    auto const query = base.target_.find('?');
    auto const path  = query == std::string::npos ? std::string_view{base.target_}
-                                                  : std::string_view{base.target_}.substr(0, query);
+                                                 : std::string_view{base.target_}.substr(0, query);
    auto const slash = path.rfind('/');
    result.target_.assign(path.substr(0, slash == std::string_view::npos ? 0 : slash + 1));
    result.target_.append(location);

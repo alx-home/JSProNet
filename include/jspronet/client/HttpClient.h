@@ -135,6 +135,7 @@ public:
     * @param config Pooling, TLS, redirect and limit configuration.
     */
    explicit HttpClient(SocketReadiness& readiness, HttpClientConfig config = {});
+   /** @brief Stop the client and release every pooled and active connection. */
    ~HttpClient();
 
    HttpClient(HttpClient const&)            = delete;
