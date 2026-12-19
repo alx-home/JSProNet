@@ -457,6 +457,7 @@ if(JSPRONET_BUILD_TESTS)
     transport_test(compression_test CompressionTest)
     transport_test(static_files_test StaticFilesTest)
     transport_test(features_test FeaturesTest)
+    transport_test(gap_test CoveragePathsTest)
     if(JSPRONET_TLS_ENABLED AND TARGET OpenSSL::SSL AND TARGET OpenSSL::Crypto)
         # The OpenSSL TLS test includes OpenSSL headers directly, and JSProNet links OpenSSL
         # privately, so the test target has to carry the include directories itself.

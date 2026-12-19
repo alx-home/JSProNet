@@ -954,6 +954,193 @@ Server::ExchangeImpl(
    return WPromise<ExchangeOutcome>{std::move(task)};
 }
 
+WPromise<void>
+Server::RefuseOverload(std::shared_ptr<AsyncSocket> socket) noexcept(false) {
+   auto task = [socket]() {
+      return RefuseOverloadBody(socket);
+   };
+
+   return WPromise<void>{std::move(task)};
+}
+
+Promise<void>
+Server::RefuseOverloadBody(std::shared_ptr<AsyncSocket> socket) noexcept(false) {
+   auto const response =
+     HttpResponse::Text(Status::SERVICE_UNAVAILABLE, "Too many connections").Serialize();
+
+   co_await socket->Write(response);
+
+   // The request that triggered this connection is still unread in the receive buffer: the 503 is
+   // sent without parsing it. Closing a socket with unread received bytes makes the OS send RST
+   // instead of FIN, and an RST can discard the 503 before the peer reads it - the shed client then
+   // sees a connection reset rather than the refusal. Consume what is already there, bounded by a
+   // short deadline, so the close is orderly. The HTTP/2 GOAWAY path drains for the same reason.
+   try {
+      socket->SetReadDeadline(std::chrono::milliseconds{50});
+
+      while (!(co_await socket->Read()).empty()) {
+      }
+   } catch (std::exception const&) {
+      // A timeout means the peer had nothing more to send; either way the close can proceed.
+   }
+
+   socket->SetReadDeadline(Duration::zero());
+}
+
+WPromise<Server::ExchangeOutcome>
+Server::ExchangeStreaming(
+  std::shared_ptr<State>       state,
+  std::shared_ptr<AsyncSocket> socket,
+  std::string                  pending
+) noexcept(false) {
+   auto task = [state, socket, pending = std::move(pending)]() mutable {
+      return ExchangeStreamingBody(state, socket, std::move(pending));
+   };
+
+   return WPromise<ExchangeOutcome>{std::move(task)};
+}
+
+Promise<Server::ExchangeOutcome>
+Server::ExchangeStreamingBody(
+  std::shared_ptr<State>       state,
+  std::shared_ptr<AsyncSocket> socket,
+  std::string                  pending
+) noexcept(false) {
+   std::shared_ptr<RequestStream> stream{};
+   std::optional<TransportError>  failure{};
+
+   try {
+      stream = co_await HttpRequestReader::ReadStream(
+        socket,
+        state->on_expect_,
+        std::move(pending),
+        state->config_.limits_,
+        state->config_.timeouts_
+      );
+      ValidateHost(stream->Headers(), state->config_.allowed_hosts_);
+   } catch (TransportError const& error) {
+      failure = error;
+   }
+
+   if (failure) {
+      co_await Refuse(socket, *failure);
+      co_return ExchangeOutcome{};
+   }
+
+   if (auto upgraded = co_await TryUpgradeStreaming(state, socket, stream)) {
+      co_return std::move(*upgraded);
+   }
+
+   auto const    request_copy = stream->Headers();
+   Request const wrapped{request_copy, nullptr, 0};
+
+   std::optional<TransportError> handler_failure{};
+   HttpResponse                  response{};
+   try {
+      response = co_await state->on_stream_request_(wrapped, *stream);
+   } catch (TransportError const& error) {
+      handler_failure = error;
+   }
+
+   if (handler_failure) {
+      auto const status = StatusFor(handler_failure->Code()).value_or(Status::BAD_REQUEST);
+      response          = HttpResponse::Text(status, handler_failure->what());
+   }
+
+   bool const body_complete = stream->Complete();
+   bool const keep_alive =
+     co_await WriteResponse(state, socket, request_copy, std::move(response), body_complete);
+   co_return ExchangeOutcome{
+     .keep_alive_ = keep_alive,
+     .leftover_   = stream->TakeRemaining(),
+   };
+}
+
+WPromise<std::optional<Server::ExchangeOutcome>>
+Server::TryUpgradeStreaming(
+  std::shared_ptr<State>         state,
+  std::shared_ptr<AsyncSocket>   socket,
+  std::shared_ptr<RequestStream> stream
+) noexcept(false) {
+   auto task = [state, socket, stream]() {
+      return TryUpgradeStreamingBody(state, socket, stream);
+   };
+
+   return WPromise<std::optional<ExchangeOutcome>>{std::move(task)};
+}
+
+Promise<std::optional<Server::ExchangeOutcome>>
+Server::TryUpgradeStreamingBody(
+  std::shared_ptr<State>         state,
+  std::shared_ptr<AsyncSocket>   socket,
+  std::shared_ptr<RequestStream> stream
+) noexcept(false) {
+   auto const& head = stream->Headers();
+   if (!head.upgrade_ || !state->on_upgrade_) {
+      co_return std::nullopt;
+   }
+
+   std::optional<TransportError> refusal{};
+   try {
+      ValidateOrigin(head, state->config_);
+   } catch (TransportError const& error) {
+      refusal = error;
+   }
+
+   if (refusal) {
+      co_await socket->Write(HttpResponse::Text(Status::FORBIDDEN, refusal->what()).Serialize());
+      co_return std::optional<ExchangeOutcome>{ExchangeOutcome{}};
+   }
+
+   Request const wrapped{stream->TakeUpgradeRequest(), nullptr, 0};
+   co_await state->on_upgrade_(wrapped, socket);
+   co_return std::optional<ExchangeOutcome>{ExchangeOutcome{}};
+}
+
+WPromise<Server::ExchangeOutcome>
+Server::ExchangeUpgrade(
+  std::shared_ptr<State>       state,
+  std::shared_ptr<AsyncSocket> socket,
+  HttpRequest const&           request
+) noexcept(false) {
+   auto task = [state, socket, &request]() {
+      return ExchangeUpgradeBody(state, socket, request);
+   };
+
+   return WPromise<ExchangeOutcome>{std::move(task)};
+}
+
+Promise<Server::ExchangeOutcome>
+Server::ExchangeUpgradeBody(
+  std::shared_ptr<State>       state,
+  std::shared_ptr<AsyncSocket> socket,
+  HttpRequest const&           request
+) noexcept(false) {
+   // An upgrade takes over the connection: the handler owns it until its promise settles. The
+   // server deliberately does not read the stream - `WebSocketStream` allows one reader, and
+   // consuming a message here would take it from the application.
+   //
+   // The Origin check runs here rather than in the handler so it cannot be forgotten: a page on any
+   // site can open a WebSocket to a local port, and the handshake is not subject to CORS.
+   // `co_await` is illegal inside a catch handler, so the refusal is recorded and written after the
+   // handler has unwound - the same shape as `ReadOrRefuse`.
+   std::optional<TransportError> refusal{};
+   try {
+      ValidateOrigin(request, state->config_);
+   } catch (TransportError const& error) {
+      refusal = error;
+   }
+
+   if (refusal) {
+      co_await socket->Write(HttpResponse::Text(Status::FORBIDDEN, refusal->what()).Serialize());
+      co_return ExchangeOutcome{};
+   }
+
+   Request const wrapped{request, nullptr, 0};
+   co_await state->on_upgrade_(wrapped, socket);
+   co_return ExchangeOutcome{};
+}
+
 Promise<Server::ExchangeOutcome>
 Server::ExchangeBody(
   std::shared_ptr<State>       state,
@@ -962,97 +1149,12 @@ Server::ExchangeBody(
   std::string                  pending
 ) noexcept(false) {
    if (over_limit) {
-      auto const response =
-        HttpResponse::Text(Status::SERVICE_UNAVAILABLE, "Too many connections").Serialize();
-
-      co_await socket->Write(response);
-
-      // The request that triggered this connection is still unread in the receive buffer: the 503
-      // is sent without parsing it. Closing a socket with unread received bytes makes the OS send
-      // RST instead of FIN, and an RST can discard the 503 before the peer reads it - the shed
-      // client then sees a connection reset rather than the refusal. Consume what is already there,
-      // bounded by a short deadline, so the close is orderly. The HTTP/2 GOAWAY path drains for the
-      // same reason.
-      try {
-         socket->SetReadDeadline(std::chrono::milliseconds{50});
-
-         while (!(co_await socket->Read()).empty()) {
-         }
-      } catch (std::exception const&) {
-         // A timeout means the peer had nothing more to send; either way the close can proceed.
-      }
-
-      socket->SetReadDeadline(Duration::zero());
-
+      co_await RefuseOverload(socket);
       co_return ExchangeOutcome{};
    }
 
    if (state->on_stream_request_) {
-      std::shared_ptr<RequestStream> stream{};
-      std::optional<TransportError>  failure{};
-
-      try {
-         stream = co_await HttpRequestReader::ReadStream(
-           socket,
-           state->on_expect_,
-           std::move(pending),
-           state->config_.limits_,
-           state->config_.timeouts_
-         );
-         ValidateHost(stream->Headers(), state->config_.allowed_hosts_);
-      } catch (TransportError const& error) {
-         failure = error;
-      }
-
-      if (failure) {
-         co_await Refuse(socket, *failure);
-         co_return ExchangeOutcome{};
-      }
-
-      auto const& head = stream->Headers();
-      if (head.upgrade_ && state->on_upgrade_) {
-         std::optional<TransportError> refusal{};
-         try {
-            ValidateOrigin(head, state->config_);
-         } catch (TransportError const& error) {
-            refusal = error;
-         }
-
-         if (refusal) {
-            co_await socket->Write(
-              HttpResponse::Text(Status::FORBIDDEN, refusal->what()).Serialize()
-            );
-            co_return ExchangeOutcome{};
-         }
-
-         Request const wrapped{stream->TakeUpgradeRequest(), nullptr, 0};
-         co_await state->on_upgrade_(wrapped, socket);
-         co_return ExchangeOutcome{};
-      }
-
-      auto const    request_copy = stream->Headers();
-      Request const wrapped{request_copy, nullptr, 0};
-
-      std::optional<TransportError> handler_failure{};
-      HttpResponse                  response{};
-      try {
-         response = co_await state->on_stream_request_(wrapped, *stream);
-      } catch (TransportError const& error) {
-         handler_failure = error;
-      }
-
-      if (handler_failure) {
-         auto const status = StatusFor(handler_failure->Code()).value_or(Status::BAD_REQUEST);
-         response          = HttpResponse::Text(status, handler_failure->what());
-      }
-
-      bool const body_complete = stream->Complete();
-      bool const keep_alive =
-        co_await WriteResponse(state, socket, request_copy, std::move(response), body_complete);
-      co_return ExchangeOutcome{
-        .keep_alive_ = keep_alive,
-        .leftover_   = stream->TakeRemaining(),
-      };
+      co_return co_await ExchangeStreaming(state, socket, std::move(pending));
    }
 
    auto request = co_await ReadOrRefuse(state, socket, std::move(pending));
@@ -1060,30 +1162,8 @@ Server::ExchangeBody(
       co_return ExchangeOutcome{};
    }
 
-   // An upgrade takes over the connection: the handler owns it until its promise settles. The
-   // server deliberately does not read the stream - `WebSocketStream` allows one reader, and
-   // consuming a message here would take it from the application.
    if (request->upgrade_ && state->on_upgrade_) {
-      // The Origin check runs here rather than in the handler so it cannot be forgotten: a page on
-      // any site can open a WebSocket to a local port, and the handshake is not subject to CORS.
-      //
-      // `co_await` is illegal inside a catch handler, so the refusal is recorded and written after
-      // the handler has unwound - the same shape as `ReadOrRefuse`.
-      std::optional<TransportError> refusal{};
-      try {
-         ValidateOrigin(*request, state->config_);
-      } catch (TransportError const& error) {
-         refusal = error;
-      }
-
-      if (refusal) {
-         co_await socket->Write(HttpResponse::Text(Status::FORBIDDEN, refusal->what()).Serialize());
-         co_return ExchangeOutcome{};
-      }
-
-      Request const wrapped{*request, nullptr, 0};
-      co_await state->on_upgrade_(wrapped, socket);
-      co_return ExchangeOutcome{};
+      co_return co_await ExchangeUpgrade(state, socket, *request);
    }
 
    auto const keep_alive = co_await Respond(state, socket, *request);

@@ -42,7 +42,7 @@ using socket_iovec = WSABUF;
 using socket_iovec = iovec;
 #endif
 
-#include <iostream>
+#include <stdexcept>
 #include <system_error>
 #include <cstdint>
 
@@ -220,36 +220,100 @@ SocketPlatform::Listen(std::uint16_t port) {
    return Listen(port, "0.0.0.0");
 }
 
-NativeSocket
-SocketPlatform::Listen(std::uint16_t port, std::string_view address) {
-   auto const       text   = std::string{address};
-   int              family = AF_INET;
-   int              length = 0;
-   sockaddr_storage endpoint{};
-   bool             v6_wildcard = false;
+namespace {
 
-   in_addr  ipv4{};
-   in6_addr ipv6{};
+/** @brief Listen address literal resolved to a socket address and its socket parameters. */
+struct ListenEndpoint {
+   /** @brief Address family to create the listener socket with. */
+   int family_{AF_INET};
+   /** @brief Length of the resolved address, as `bind` expects it. */
+   int length_{0};
+   /** @brief Resolved address with the requested port already set. */
+   sockaddr_storage address_{};
+   /** @brief Whether the address is the IPv6 wildcard, which accepts IPv4-mapped peers too. */
+   bool wildcard_v6_{false};
+};
+
+/**
+ * @brief Resolve an IPv4 or IPv6 literal for a listener.
+ *
+ * @param port Port to listen on, in host byte order.
+ * @param address IPv4 dotted quad or IPv6 literal.
+ *
+ * @return The resolved endpoint.
+ *
+ * @throws std::invalid_argument if @p address is not an IP literal.
+ */
+ListenEndpoint
+ResolveListenEndpoint(std::uint16_t port, std::string_view address) {
+   auto const     text = std::string{address};
+   ListenEndpoint endpoint{};
+
+   in_addr ipv4{};
    if (inet_pton(AF_INET, text.c_str(), &ipv4) == 1) {
-      auto* const entry = reinterpret_cast<sockaddr_in*>(&endpoint);
+      auto* const entry = reinterpret_cast<sockaddr_in*>(&endpoint.address_);
       entry->sin_family = AF_INET;
       entry->sin_addr   = ipv4;
       entry->sin_port   = htons(port);
-      family            = AF_INET;
-      length            = static_cast<int>(sizeof(sockaddr_in));
-   } else if (inet_pton(AF_INET6, text.c_str(), &ipv6) == 1) {
-      auto* const entry  = reinterpret_cast<sockaddr_in6*>(&endpoint);
+
+      endpoint.family_ = AF_INET;
+      endpoint.length_ = static_cast<int>(sizeof(sockaddr_in));
+      return endpoint;
+   }
+
+   in6_addr ipv6{};
+   if (inet_pton(AF_INET6, text.c_str(), &ipv6) == 1) {
+      auto* const entry  = reinterpret_cast<sockaddr_in6*>(&endpoint.address_);
       entry->sin6_family = AF_INET6;
       entry->sin6_addr   = ipv6;
       entry->sin6_port   = htons(port);
-      family             = AF_INET6;
-      length             = static_cast<int>(sizeof(sockaddr_in6));
-      v6_wildcard        = IN6_IS_ADDR_UNSPECIFIED(&ipv6) != 0;
-   } else {
-      throw std::invalid_argument("Invalid listen address '" + text + "'");
+
+      endpoint.family_      = AF_INET6;
+      endpoint.length_      = static_cast<int>(sizeof(sockaddr_in6));
+      endpoint.wildcard_v6_ = IN6_IS_ADDR_UNSPECIFIED(&ipv6) != 0;
+      return endpoint;
    }
 
-   Socket listener{static_cast<NativeSocket>(socket(family, SOCK_STREAM, IPPROTO_TCP))};
+   throw std::invalid_argument("Invalid listen address '" + text + "'");
+}
+
+/**
+ * @brief Make an IPv6 listener dual-stack for the wildcard, single-stack for a specific address.
+ *
+ * @param socket Listener socket.
+ * @param wildcard_v6 Whether the listener bound the IPv6 wildcard address.
+ *
+ * @throws std::system_error if the option fails for a reason other than the wildcard lacking
+ *         `IPV6_V6ONLY` support.
+ */
+void
+ConfigureIpv6Only(NativeSocket socket, bool wildcard_v6) {
+#ifdef _WIN32
+   DWORD const v6_only = wildcard_v6 ? 0u : 1u;
+   auto const  result  = setsockopt(
+     socket, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<char const*>(&v6_only), sizeof(v6_only)
+   );
+   int const error       = SocketPlatform::LastError();
+   int const unsupported = WSAENOPROTOOPT;
+#else
+   int const  v6_only = wildcard_v6 ? 0 : 1;
+   auto const result  = setsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY, &v6_only, sizeof(v6_only));
+   int const  error   = SocketPlatform::LastError();
+   int const  unsupported = ENOPROTOOPT;
+#endif
+
+   if (result != 0 && (!wildcard_v6 || error != unsupported)) {
+      throw std::system_error(error, std::system_category(), "TCP listener IPv6-only option");
+   }
+}
+
+}  // namespace
+
+NativeSocket
+SocketPlatform::Listen(std::uint16_t port, std::string_view address) {
+   auto endpoint = ResolveListenEndpoint(port, address);
+
+   Socket listener{static_cast<NativeSocket>(socket(endpoint.family_, SOCK_STREAM, IPPROTO_TCP))};
    if (!Valid(listener.Get())) {
       throw std::system_error(LastError(), std::system_category(), "TCP listener socket");
    }
@@ -263,33 +327,13 @@ SocketPlatform::Listen(std::uint16_t port, std::string_view address) {
    }
 #endif
 
-   if (family == AF_INET6) {
-#ifdef _WIN32
-      DWORD const v6_only = v6_wildcard ? 0u : 1u;
-      auto const  result  = setsockopt(
-        listener.Get(),
-        IPPROTO_IPV6,
-        IPV6_V6ONLY,
-        reinterpret_cast<char const*>(&v6_only),
-        sizeof(v6_only)
-      );
-
-      int const error = LastError();
-      if (result != 0 && (!v6_wildcard || error != WSAENOPROTOOPT)) {
-         throw std::system_error(error, std::system_category(), "TCP listener IPv6-only option");
-      }
-#else
-      int const  v6_only = v6_wildcard ? 0 : 1;
-      auto const result =
-        setsockopt(listener.Get(), IPPROTO_IPV6, IPV6_V6ONLY, &v6_only, sizeof(v6_only));
-      int const error = LastError();
-      if (result != 0 && (!v6_wildcard || error != ENOPROTOOPT)) {
-         throw std::system_error(error, std::system_category(), "TCP listener IPv6-only option");
-      }
-#endif
+   if (endpoint.family_ == AF_INET6) {
+      ConfigureIpv6Only(listener.Get(), endpoint.wildcard_v6_);
    }
 
-   if (bind(listener.Get(), reinterpret_cast<sockaddr*>(&endpoint), length) != 0) {
+   if (
+     bind(listener.Get(), reinterpret_cast<sockaddr*>(&endpoint.address_), endpoint.length_) != 0
+   ) {
       throw std::system_error(LastError(), std::system_category(), "TCP listener bind");
    }
 

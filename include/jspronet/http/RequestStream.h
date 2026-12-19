@@ -54,11 +54,16 @@ namespace transport {
  */
 class RequestStream : public std::enable_shared_from_this<RequestStream> {
 public:
+   /** @brief Default cap of `ReadAll`, one mebibyte. */
+   static constexpr std::size_t DEFAULT_READ_ALL_BYTES = 1024 * 1024;
+
+   /** @brief Streams cannot be copied. */
+   RequestStream(RequestStream const&) = delete;
+   /** @brief Streams cannot be copy-assigned. */
+   RequestStream& operator=(RequestStream const&) = delete;
+
    /** @brief Release the stream and its parser. */
    ~RequestStream();
-
-   RequestStream(RequestStream const&)            = delete;
-   RequestStream& operator=(RequestStream const&) = delete;
 
    /** @brief Parsed request metadata and headers; the body is not included. */
    [[nodiscard]] HttpRequest const& Headers() const noexcept { return head_; }
@@ -104,7 +109,7 @@ public:
     *
     * @return The remaining decoded body.
     */
-   [[nodiscard]] WPromise<std::string> ReadAll(std::size_t max_bytes = 1024 * 1024);
+   [[nodiscard]] WPromise<std::string> ReadAll(std::size_t max_bytes = DEFAULT_READ_ALL_BYTES);
 
 private:
    friend class HttpRequestReader;

@@ -697,6 +697,116 @@ private:
    ) noexcept(false);
 
    /**
+    * @brief Answer a connection shed by the connection policy with 503 and close it cleanly.
+    *
+    * @param socket Connection to refuse.
+    *
+    * @return A promise handle resolved once the refusal has been written.
+    */
+   static WPromise<void> RefuseOverload(std::shared_ptr<AsyncSocket> socket) noexcept(false);
+
+   /**
+    * @brief Body of `RefuseOverload`, split for the same reason as `ExchangeBody`.
+    *
+    * @param socket Connection to refuse.
+    *
+    * @return A promise resolved once the refusal has been written.
+    */
+   static Promise<void> RefuseOverloadBody(std::shared_ptr<AsyncSocket> socket) noexcept(false);
+
+   /**
+    * @brief Exchange one request whose body is streamed to the handler.
+    *
+    * @param state Server state.
+    * @param socket Connection to serve.
+    * @param pending Bytes left over from the previous request.
+    *
+    * @return A promise handle resolved with the outcome of the exchange.
+    */
+   static WPromise<ExchangeOutcome> ExchangeStreaming(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     std::string                  pending
+   ) noexcept(false);
+
+   /**
+    * @brief Body of `ExchangeStreaming`, split for the same reason as `ExchangeBody`.
+    *
+    * @param state Server state.
+    * @param socket Connection to serve.
+    * @param pending Bytes left over from the previous request.
+    *
+    * @return The outcome of the exchange.
+    */
+   static Promise<ExchangeOutcome> ExchangeStreamingBody(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     std::string                  pending
+   ) noexcept(false);
+
+   /**
+    * @brief Run the upgrade handler when a streamed request asks for a WebSocket upgrade.
+    *
+    * @param state Server state.
+    * @param socket Connection to serve.
+    * @param stream Streamed request whose head has been parsed.
+    *
+    * @return A promise handle resolved with an outcome once the upgrade ran, or `std::nullopt`
+    *         when the request is not an accepted upgrade and the normal flow must continue.
+    */
+   static WPromise<std::optional<ExchangeOutcome>> TryUpgradeStreaming(
+     std::shared_ptr<State>         state,
+     std::shared_ptr<AsyncSocket>   socket,
+     std::shared_ptr<RequestStream> stream
+   ) noexcept(false);
+
+   /**
+    * @brief Body of `TryUpgradeStreaming`, split for the same reason as `ExchangeBody`.
+    *
+    * @param state Server state.
+    * @param socket Connection to serve.
+    * @param stream Streamed request whose head has been parsed.
+    *
+    * @return The upgrade outcome, or `std::nullopt` when the normal flow must continue.
+    */
+   static Promise<std::optional<ExchangeOutcome>> TryUpgradeStreamingBody(
+     std::shared_ptr<State>         state,
+     std::shared_ptr<AsyncSocket>   socket,
+     std::shared_ptr<RequestStream> stream
+   ) noexcept(false);
+
+   /**
+    * @brief Answer a buffered request that asks for a WebSocket upgrade.
+    *
+    * @param state Server state.
+    * @param socket Connection to serve.
+    * @param request Request to check; the caller keeps it alive until the promise settles.
+    *
+    * @return A promise handle resolved once the upgrade handler returned or the upgrade was
+    *         refused.
+    */
+   static WPromise<ExchangeOutcome> ExchangeUpgrade(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     HttpRequest const&           request
+   ) noexcept(false);
+
+   /**
+    * @brief Body of `ExchangeUpgrade`, split for the same reason as `ExchangeBody`.
+    *
+    * @param state Server state.
+    * @param socket Connection to serve.
+    * @param request Request to check.
+    *
+    * @return The outcome of the exchange.
+    */
+   static Promise<ExchangeOutcome> ExchangeUpgradeBody(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     HttpRequest const&           request
+   ) noexcept(false);
+
+   /**
     * @brief Read one request, writing the failure response if the peer cannot be read.
     *
     * @param state Server state.
