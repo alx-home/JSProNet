@@ -107,7 +107,7 @@ ResolveBlocking(std::string const& host, std::string const& service, std::uint16
    return endpoints;
 }
 
-WPromise<Endpoints>
+Promise<Endpoints>
 ResolveAsync(std::string host, std::uint16_t port) {
    auto [promise, resolve, reject] = Promise<Endpoints>::Create();
    auto host_value                 = std::make_shared<std::string>(std::move(host));
@@ -196,9 +196,9 @@ WaitForConnectImpl(
    co_return ConnectWait::READY;
 }
 
-WPromise<ConnectWait>
+Promise<ConnectWait>
 WaitForConnect(SocketReadiness& readiness, NativeSocket handle, Duration timeout, int& last_error) {
-   return WPromise<ConnectWait>{[&readiness, handle, timeout, &last_error]() {
+   return Promise<ConnectWait>{[&readiness, handle, timeout, &last_error]() {
       return WaitForConnectImpl(readiness, handle, timeout, last_error);
    }};
 }
@@ -253,28 +253,28 @@ ConnectEndpointImpl(
    co_return std::optional<NativeSocket>{socket.Release()};
 }
 
-WPromise<std::optional<NativeSocket>>
+Promise<std::optional<NativeSocket>>
 ConnectEndpoint(
   SocketReadiness& readiness,
   Endpoint const&  endpoint,
   Duration         timeout,
   int&             last_error
 ) {
-   return WPromise<std::optional<NativeSocket>>{[&readiness, &endpoint, timeout, &last_error]() {
+   return Promise<std::optional<NativeSocket>>{[&readiness, &endpoint, timeout, &last_error]() {
       return ConnectEndpointImpl(readiness, endpoint, timeout, last_error);
    }};
 }
 
 }  // namespace
 
-WPromise<NativeSocket>
+Promise<NativeSocket>
 TcpConnector::Connect(
   SocketReadiness& readiness,
   std::string      host,
   std::uint16_t    port,
   Duration         timeout
 ) {
-   return WPromise<NativeSocket>{[&readiness, host = std::move(host), port, timeout]() mutable {
+   return Promise<NativeSocket>{[&readiness, host = std::move(host), port, timeout]() mutable {
       return ConnectImpl(&readiness, std::move(host), port, timeout);
    }};
 }

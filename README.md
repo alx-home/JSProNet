@@ -65,7 +65,7 @@ int main() {
 
    // WebSocket on the same port: echo every message back.
    server->OnUpgrade([](transport::Server::Request const& request, std::shared_ptr<transport::AsyncSocket> socket) {
-      return WPromise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
+      return Promise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
          auto stream = co_await transport::WebSocketStream::Accept(socket, raw);
          while (auto message = co_await stream->Read()) {
             co_await stream->WriteText(*message);
@@ -86,7 +86,7 @@ JavaScript servers, on the other hand, read like a story: await a request, write
 
 This library brings that experience to C++ on top of [JSProCpp](https://github.com/alx-home/JSProCpp) promises:
 
-- **Promise‑native I/O** (every accept wait, read, write and upgrade is a `WPromise` you can `co_await` or chain)
+- **Promise‑native I/O** (every accept wait, read, write and upgrade is a `Promise` you can `co_await` or chain)
 - **One call to serve** (`Server` owns the listener, the worker pool, keep-alive, deadlines, connection caps and graceful drain)
 - **One poller thread** (`SocketReadiness` waits on every socket with `poll` or `WSAPoll`; your `Pool` runs the continuations)
 - **Small dependencies** ([llhttp](https://github.com/nodejs/llhttp) for HTTP/1.1, [wslay](https://github.com/tatsuhiro-t/wslay) for WebSocket frames, the operating system for SHA‑1 — no Boost; OpenSSL is only linked when the optional TLS backend is enabled, and Windows uses the built-in Schannel provider)
@@ -169,7 +169,7 @@ The promise layer costs little because it does little: a wait that can be satisf
 
 ## Thread safety
 
-Every asynchronous call returns a JSProCpp `WPromise`, and completions run on the `Pool` given to `SocketReadiness`.
+Every asynchronous call returns a JSProCpp `Promise`, and completions run on the `Pool` given to `SocketReadiness`.
 
 | Type | Thread safety |
 | --- | --- |
@@ -312,7 +312,7 @@ server->OnExpect([](transport::HttpRequest const& headers) {
 // serves until the session ends.
 server->OnUpgrade([](transport::Server::Request const& request,
                      std::shared_ptr<transport::AsyncSocket> socket) {
-	return WPromise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
+	return Promise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
 		auto stream = co_await transport::WebSocketStream::Accept(socket, raw);
 		while (auto message = co_await stream->Read()) {
 			co_await stream->WriteText(*message);
@@ -409,7 +409,7 @@ public:
 			sockets_.push_back(socket);
 		}
 
-		WPromise<void>{[socket] { return Serve(socket); }}
+		Promise<void>{[socket] { return Serve(socket); }}
 			.Catch([](std::exception_ptr const& error) {
 				try {
 					std::rethrow_exception(error);
@@ -473,7 +473,7 @@ Promise<void> AcceptLoop(
 struct ServerShutdown {
 	transport::SocketReadiness& readiness;
 	Sessions&                   sessions;
-	WPromise<void>&             accept;
+	Promise<void>&             accept;
 
 	~ServerShutdown() {
 		readiness.Stop();
@@ -491,7 +491,7 @@ int main() {
 	Sessions                   sessions{};
 
 	transport::SocketPlatform::Socket listener{transport::SocketPlatform::Listen(8080)};
-	WPromise<void> accept{[&] { return AcceptLoop(readiness, listener.Get(), sessions); }};
+	Promise<void> accept{[&] { return AcceptLoop(readiness, listener.Get(), sessions); }};
 	ServerShutdown shutdown{readiness, sessions, accept};
 
 	std::cout << "Serving http:// and ws:// on port 8080, press Enter to stop" << std::endl;
@@ -526,7 +526,7 @@ ws.onmessage = (event) => {
 Notes:
 
 - The pool runs every continuation. `SocketReadiness` owns the poller thread and, on Windows, starts Winsock, so create it before calling `Listen`.
-- `Serve` and `AcceptLoop` are JSProCpp coroutines. Start one by wrapping the call, as in `WPromise<void>{[socket] { return Serve(socket); }}` or `MakePromise(Serve, socket)`, which you can also `co_await` from another coroutine. Never `co_await` the `Promise<void>` returned by a direct call such as `Serve(socket)`: JSProCpp does not support it, and Debug builds stop on the assertion `self.resolver_`. Specify the `WPromise` result type explicitly for Clang.
+- `Serve` and `AcceptLoop` are JSProCpp coroutines. Start one by wrapping the call, as in `Promise<void>{[socket] { return Serve(socket); }}` or `MakePromise(Serve, socket)`, which you can also `co_await` from another coroutine. Never `co_await` the `Promise<void>` returned by a direct call such as `Serve(socket)`: JSProCpp does not support it, and Debug builds stop on the assertion `self.resolver_`. Specify the `Promise` result type explicitly for Clang.
 - `SocketPlatform::Socket` owns the listener and accepted handles. `Adopt` takes ownership only on success, after which `Release()` transfers the accepted handle to it.
 - `ServerShutdown` runs automatically on scope exit, including exception unwinding. It stops the poller and waits for the accept loop before stopping and waiting for sessions, so no session can be added after shutdown starts draining them. See [Lifetime and shutdown](#lifetime-and-shutdown).
 
@@ -640,7 +640,7 @@ std::string Offline(std::string_view received) {
 #include <iostream>
 
 // Readiness waits are ordinary JSProCpp promises: chain them, or co_await them in a coroutine.
-WPromise<void> LogWhenReadable(transport::SocketReadiness& readiness, transport::NativeSocket socket) {
+Promise<void> LogWhenReadable(transport::SocketReadiness& readiness, transport::NativeSocket socket) {
 	return readiness.Wait(socket, transport::SocketReadiness::Event::READ)
 		.Then([] { std::cout << "readable" << std::endl; })
 		.Catch([](std::exception_ptr const&) { std::cout << "cancelled" << std::endl; });
@@ -1003,11 +1003,11 @@ Everything above the socket - the HTTP reader, WebSocket framing, keep-alive and
 
 class ITransport {
 public:
-	virtual WPromise<std::size_t> Read(std::span<char> buffer) = 0;
-	virtual WPromise<std::string> ReadString() = 0;   // sized by Limits::read_buffer_bytes_
-	virtual WPromise<void>        Write(std::span<char const> data) = 0;
+	virtual Promise<std::size_t> Read(std::span<char> buffer) = 0;
+	virtual Promise<std::string> ReadString() = 0;   // sized by Limits::read_buffer_bytes_
+	virtual Promise<void>        Write(std::span<char const> data) = 0;
 	// Optional: defaults to awaiting Write() per part, PlainTransport gathers them into one send.
-	virtual WPromise<void>        WriteMany(std::span<std::span<char const> const> parts);
+	virtual Promise<void>        WriteMany(std::span<std::span<char const> const> parts);
 	virtual void                  Stop() noexcept = 0;
 	virtual bool                  Stopped() const noexcept = 0;
 };
@@ -1034,7 +1034,7 @@ auto socket = transport::AsyncSocket::Wrap(my_transport, handle);
 
 class ITlsEngine {
 public:
-	virtual WPromise<std::shared_ptr<ITransport>> Wrap(
+	virtual Promise<std::shared_ptr<ITransport>> Wrap(
 	  SocketReadiness& readiness,   // poller to wait on
 	  NativeSocket     socket,      // accepted handle, ownership transfers
 	  Limits           limits,      // sizes for the connection
@@ -1057,7 +1057,7 @@ auto server  = transport::Server::Create(config);
 - **Yours**: implement `Wrap` around OpenSSL, Schannel, mbedTLS or wolfSSL. The HTTP reader, the WebSocket stream and `Server` never learn the difference, because they depend on `ITransport` and nothing else.
 - **Layered**: the returned transport may itself wrap another one, which is how a recording, compressing or rate-limiting transport is built.
 
-`Wrap` returns a **`WPromise` handle**, not a bare `Promise`: an interface cannot let a caller `co_await` a coroutine body, so the body stays inside the engine.
+`Wrap` returns a **`Promise` handle**, not a bare `Promise`: an interface cannot let a caller `co_await` a coroutine body, so the body stays inside the engine.
 
 The default build links no third-party TLS library: on Linux, when OpenSSL is available and `JSPRONET_TLS` is on (the default), the optional `OpenSslTlsEngine` / `OpenSslClientTlsEngine` backend implements this seam; on Windows, `JSPRONET_SCHANNEL` (on by default) builds `SchannelTlsEngine` / `SchannelClientTlsEngine` on the operating system's Schannel provider - see [Built-in TLS](#built-in-tls-openssl-and-schannel). Otherwise terminate TLS at a reverse proxy, or implement `Wrap` against the library you already trust and test it there. The seam remains the place for mbedTLS, wolfSSL or a custom stack.
 
@@ -1070,9 +1070,9 @@ class MyTlsTransport final : public transport::ITransport {
 public:
 	MyTlsTransport(std::shared_ptr<transport::ITransport> inner, MySslSession session);
 
-	transport::WPromise<std::size_t> Read(std::span<char> buffer) override { /* SSL_read */ }
-	transport::WPromise<std::string> ReadString() override { /* same, into a reused buffer */ }
-	transport::WPromise<void>        Write(std::span<char const> data) override { /* SSL_write */ }
+	transport::Promise<std::size_t> Read(std::span<char> buffer) override { /* SSL_read */ }
+	transport::Promise<std::string> ReadString() override { /* same, into a reused buffer */ }
+	transport::Promise<void>        Write(std::span<char const> data) override { /* SSL_write */ }
 	void                             Stop() noexcept override { /* SSL_shutdown, then inner->Stop() */ }
 	bool                             Stopped() const noexcept override { /* ... */ }
 };
@@ -1149,7 +1149,7 @@ The pool outlives the readiness service, which outlives every socket, stream and
 
 [Basic usage](#basic-usage) puts these steps in a scope-bound shutdown guard. Two more rules:
 
-- Destroying an unfinished `WPromise` that was not detached waits for it to finish. Keep such handles until `Done()`, as `main` does with `accept`, or `Detach()` them.
+- Destroying an unfinished `Promise` that was not detached waits for it to finish. Keep such handles until `Done()`, as `main` does with `accept`, or `Detach()` them.
 - `AsyncSocket` and `WebSocketStream` keep themselves alive while operations are pending, but they do not keep `SocketReadiness` alive.
 
 ## Error reference
@@ -1193,7 +1193,7 @@ The remaining messages report internal failures: `HTTP parser made no progress` 
 
 ## Client (HTTP/1.1, WebSocket and HTTP/2)
 
-The client layer is built on the same `SocketReadiness`, `ITransport` and `WPromise` primitives as the server. Cleartext `http://` and `ws://` work with no TLS backend; `https://` and `wss://` go through the `IClientTlsEngine` seam, and the default `NullClientTlsEngine` refuses secure URLs with `ErrorCode::TLS` rather than falling back to plaintext. `OpenSslClientTlsEngine` is the built-in OpenSSL implementation when `JSPRONET_TLS` finds OpenSSL, and `SchannelClientTlsEngine` is the built-in Windows Schannel implementation. The client dials IPv4 and IPv6 addresses and runs DNS resolution off the completion pool.
+The client layer is built on the same `SocketReadiness`, `ITransport` and `Promise` primitives as the server. Cleartext `http://` and `ws://` work with no TLS backend; `https://` and `wss://` go through the `IClientTlsEngine` seam, and the default `NullClientTlsEngine` refuses secure URLs with `ErrorCode::TLS` rather than falling back to plaintext. `OpenSslClientTlsEngine` is the built-in OpenSSL implementation when `JSPRONET_TLS` finds OpenSSL, and `SchannelClientTlsEngine` is the built-in Windows Schannel implementation. The client dials IPv4 and IPv6 addresses and runs DNS resolution off the completion pool.
 
 ```cpp
 #include <jspronet/client/HttpClient.h>
@@ -1258,7 +1258,7 @@ Register a `StreamingRequestHandler` with `Server::OnRequest` (an overload of th
 #include <jspronet/http/RequestStream.h>
 
 server->OnRequest([](transport::Server::Request const& request, transport::RequestStream& body) {
-   return WPromise<transport::HttpResponse>{
+   return Promise<transport::HttpResponse>{
      [&body, path = std::string{request.Path()}]() -> Promise<transport::HttpResponse> {
         std::uint64_t total = 0;
         while (auto chunk = co_await body.Read()) {   // chunk is std::string
@@ -1657,10 +1657,10 @@ The library is built on [JSProCpp](https://github.com/alx-home/JSProCpp) promise
 Read against the transport numbers above:
 
 - **A full wait costs 0.76 us on Windows and 1.31 us on Linux, which is 5-7 % and 8-12 % of a buffered 11-16 us round trip and under 3 % of a 29-51 us blocking one.** The socket, the syscalls and the cross-thread dispatch dominate by an order of magnitude; the promise layer is not where the time goes. The Linux numbers are roughly 1.7x the Windows ones even though both allocate the same number of blocks - the difference is allocator cost per block, not the promise code.
-- **Copying a handle is free**: 30 ns on Windows and 57 ns on Linux, zero allocations, because `WPromise` is a shared handle over the promise state. Passing promises around - into a pool, into a completion, out of a `Then` - costs a refcount, not a heap block.
+- **Copying a handle is free**: 30 ns on Windows and 57 ns on Linux, zero allocations, because `Promise` is a shared handle over the promise state. Passing promises around - into a pool, into a completion, out of a `Then` - costs a refcount, not a heap block.
 - **The cost is allocations, not logic.** An allocation costs roughly 60 ns on Windows and 50-100 ns on Linux, so 5-16 of them explain most of the measured time. A `co_await` on an already-resolved promise still allocates its coroutine frame and resolver state (15 allocations on Windows, 16 on Linux), which is the one number in this table worth improving: pooling coroutine frames or merging the resolver's `shared_ptr`s would remove it. It is invisible at socket latencies and would matter only if the transport were driven in-memory.
 
-One usage note that cost real debugging time: **destroying a `WPromise` that was never resolved blocks in `~WPromise()`**, which waits for the promise to complete. Create a promise, decide not to use it, and the destructor hangs. Store it, resolve it, or `Detach()` it - this is what the `[[nodiscard("Either store this promise or call Detach()")]]` on `Then`/`Catch`/`Finally` is warning about.
+One usage note that cost real debugging time: **destroying a `Promise` that was never resolved blocks in `~Promise()`**, which waits for the promise to complete. Create a promise, decide not to use it, and the destructor hangs. Store it, resolve it, or `Detach()` it - this is what the `[[nodiscard("Either store this promise or call Detach()")]]` on `Then`/`Catch`/`Finally` is warning about.
 
 The loopback rows are sensitive to the host, the scheduler and virtualisation, and vary by tens of percent between runs; the in-memory rows are stable to a few percent. The Linux figures come from a Release build of the same commit in WSL2 on the same machine, and the build used for them disables the profiling flags (`-pg`) so the numbers are comparable to MSVC's `/O2`. WSL2 is not a bare-metal Linux host: it runs a real Linux kernel (6.18) as a Hyper-V guest. The syscalls are genuine - `epoll`, `eventfd` and futex all go through that kernel, so the Linux backend is exercised for real - but the vCPUs are threads the Windows scheduler can deschedule, the clock is virtualised, and a wake-up can sit behind the host's own work. That biases the loopback and wake rows rather than the in-memory ones, so read the two columns as "two builds measured on one machine", not as a hardware-matched Windows-versus-Linux verdict. The CPU counters are quantised by the operating system (about 15 ms on Windows), which is why each measurement runs until a fixed amount of CPU has accumulated instead of timing a single call. Both are measured in Release: never compare against a sanitizer or Debug run. When the environment forbids loopback connections (many CI sandboxes do) the loopback rows report a skip rather than a failure, so the in-memory numbers stay available everywhere.
 

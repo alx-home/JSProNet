@@ -758,7 +758,7 @@ public:
     *
     * @throws std::bad_alloc if the wait or its promise cannot be allocated.
     */
-   WPromise<void> Wait(
+   Promise<void> Wait(
      NativeSocket                          socket,
      Event                                 event,
      std::chrono::steady_clock::time_point deadline
@@ -1038,13 +1038,13 @@ SocketReadiness::Now() const noexcept {
 
 SocketReadiness::~SocketReadiness() noexcept { impl_->Stop(); }
 
-WPromise<void>
+Promise<void>
 SocketReadiness::Wait(NativeSocket socket, Event event) noexcept(false) {
    auto impl = impl_;
    return impl->Wait(socket, event, {});
 }
 
-WPromise<void>
+Promise<void>
 SocketReadiness::Wait(
   NativeSocket                          socket,
   Event                                 event,

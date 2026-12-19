@@ -87,24 +87,24 @@ AsyncSocket::AsyncSocket(NativeSocket, std::shared_ptr<ITransport> transport)
 
 AsyncSocket::~AsyncSocket() = default;
 
-WPromise<std::string>
+Promise<std::string>
 AsyncSocket::Read() {
    auto task = [self = shared_from_this()] {
       return ReadImpl(self);
    };
-   return WPromise<std::string>{std::move(task)};
+   return Promise<std::string>{std::move(task)};
 }
 
-WPromise<void>
+Promise<void>
 AsyncSocket::Write(std::string data) {
-   return WPromise<void>{[self = shared_from_this(), data = std::move(data)]() mutable {
+   return Promise<void>{[self = shared_from_this(), data = std::move(data)]() mutable {
       return WriteImpl(self, std::move(data));
    }};
 }
 
-WPromise<void>
+Promise<void>
 AsyncSocket::WriteMany(std::vector<std::string> parts) {
-   return WPromise<void>{[self = shared_from_this(), parts = std::move(parts)]() mutable {
+   return Promise<void>{[self = shared_from_this(), parts = std::move(parts)]() mutable {
       return WriteManyImpl(self, std::move(parts));
    }};
 }

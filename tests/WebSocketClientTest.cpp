@@ -62,7 +62,7 @@ using Clock = std::chrono::steady_clock;
 
 template <typename T>
 auto
-ValueOf(WPromise<T>& promise) {
+ValueOf(Promise<T>& promise) {
    auto const deadline = Clock::now() + 5000ms;
    while (!promise.Done() && Clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
@@ -80,7 +80,7 @@ ValueOf(WPromise<T>& promise) {
 
 template <typename T>
 transport::TransportError
-ErrorOf(WPromise<T>& promise) {
+ErrorOf(Promise<T>& promise) {
    auto const deadline = Clock::now() + 5000ms;
    while (!promise.Done() && Clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
@@ -95,8 +95,8 @@ ErrorOf(WPromise<T>& promise) {
 }
 
 struct ServerGuard {
-   transport::Server&    server_;
-   WPromise<void> const& running_;
+   transport::Server&   server_;
+   Promise<void> const& running_;
    ~ServerGuard() {
       server_.Stop();
       running_.WaitDone();
@@ -119,7 +119,7 @@ TEST_CASE("WebSocketClient upgrades, exchanges text and binary messages", "[clie
    server->OnUpgrade(
      [](transport::Server::Request const& request, std::shared_ptr<transport::AsyncSocket> socket) {
         auto raw = request.Raw();
-        return WPromise<void>{[raw = std::move(raw), socket]() mutable -> Promise<void> {
+        return Promise<void>{[raw = std::move(raw), socket]() mutable -> Promise<void> {
            auto stream = co_await transport::WebSocketStream::Accept(socket, std::move(raw));
            while (auto message = co_await stream->Read()) {
               if (stream->LastMessageWasBinary()) {
@@ -171,7 +171,7 @@ TEST_CASE("WebSocketClient keeps frame bytes that follow the 101 response", "[cl
    server->OnUpgrade(
      [](transport::Server::Request const& request, std::shared_ptr<transport::AsyncSocket> socket) {
         auto raw = request.Raw();
-        return WPromise<void>{[raw = std::move(raw), socket]() mutable -> Promise<void> {
+        return Promise<void>{[raw = std::move(raw), socket]() mutable -> Promise<void> {
            std::string response = transport::WebSocketHandshake::Accept(raw);
            response.append(
              "\x81\x05"
@@ -206,7 +206,7 @@ TEST_CASE("WebSocketClient rejects an invalid accept token", "[client]") {
    auto server = transport::Server::Create(config);
    server->OnUpgrade(
      [](transport::Server::Request const&, std::shared_ptr<transport::AsyncSocket> socket) {
-        return WPromise<void>{[socket]() -> Promise<void> {
+        return Promise<void>{[socket]() -> Promise<void> {
            co_await socket->Write(
              "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
              "Sec-WebSocket-Accept: invalid-token\r\n\r\n"
@@ -243,7 +243,7 @@ public:
    explicit WsFakeTlsEngine(bool return_transport)
       : return_transport_{return_transport} {}
 
-   WPromise<transport::ClientTlsResult> Wrap(
+   Promise<transport::ClientTlsResult> Wrap(
      transport::ClientTlsParams             params,
      std::shared_ptr<transport::ITransport> inner,
      transport::Limits,
@@ -251,7 +251,7 @@ public:
    ) noexcept(false) override {
       server_name_ = params.server_name_;
       alpn_        = params.alpn_protocols_;
-      return WPromise<transport::ClientTlsResult>::Resolve(
+      return Promise<transport::ClientTlsResult>::Resolve(
         transport::ClientTlsResult{
           .transport_       = return_transport_ ? std::move(inner) : nullptr,
           .negotiated_alpn_ = "http/1.1",
@@ -268,23 +268,24 @@ public:
 
 }  // namespace
 
-TEST_CASE("WebSocketClient rejects non-WebSocket URLs and handles secure upgrade via TLS seam",
-          "[client]") {
+TEST_CASE(
+  "WebSocketClient rejects non-WebSocket URLs and handles secure upgrade via TLS seam",
+  "[client]"
+) {
    transport::ServerConfig config{};
    config.port_                = 0;
    config.require_same_origin_ = false;
 
    auto server = transport::Server::Create(config);
-   server->OnUpgrade([](
-                       transport::Server::Request const&       request,
-                       std::shared_ptr<transport::AsyncSocket> socket
-                     ) {
-      auto raw = request.Raw();
-      return WPromise<void>{[raw = std::move(raw), socket]() mutable -> Promise<void> {
-         auto stream = co_await transport::WebSocketStream::Accept(socket, std::move(raw));
-         co_await stream->WriteText("secure-hello");
-      }};
-   });
+   server->OnUpgrade(
+     [](transport::Server::Request const& request, std::shared_ptr<transport::AsyncSocket> socket) {
+        auto raw = request.Raw();
+        return Promise<void>{[raw = std::move(raw), socket]() mutable -> Promise<void> {
+           auto stream = co_await transport::WebSocketStream::Accept(socket, std::move(raw));
+           co_await stream->WriteText("secure-hello");
+        }};
+     }
+   );
 
    auto const  running = server->Run();
    ServerGuard guard{*server, running};
@@ -292,14 +293,15 @@ TEST_CASE("WebSocketClient rejects non-WebSocket URLs and handles secure upgrade
    Pool<true, 2>              pool{"ws client secure seam test"};
    transport::SocketReadiness readiness{pool};
 
-   auto invalid_url = transport::Url::Parse("http://127.0.0.1:" + std::to_string(server->Port()) + "/");
-   auto invalid     = transport::WebSocketClient::Connect(readiness, invalid_url);
+   auto invalid_url =
+     transport::Url::Parse("http://127.0.0.1:" + std::to_string(server->Port()) + "/");
+   auto invalid = transport::WebSocketClient::Connect(readiness, invalid_url);
    REQUIRE(ErrorOf(invalid).Code() == transport::ErrorCode::INVALID_URL);
 
-   auto tls = std::make_shared<WsFakeTlsEngine>(true);
+   auto                              tls = std::make_shared<WsFakeTlsEngine>(true);
    transport::WebSocketClientOptions options{};
    options.tls_ = tls;
-   auto url     = transport::Url::Parse("wss://127.0.0.1:" + std::to_string(server->Port()) + "/chat");
+   auto url = transport::Url::Parse("wss://127.0.0.1:" + std::to_string(server->Port()) + "/chat");
    auto connecting = transport::WebSocketClient::Connect(readiness, url, options);
    auto stream     = ValueOf(connecting);
    REQUIRE(tls->server_name_ == "127.0.0.1");
@@ -311,7 +313,7 @@ TEST_CASE("WebSocketClient rejects non-WebSocket URLs and handles secure upgrade
    REQUIRE(*text == "secure-hello");
    stream->Stop();
 
-   auto null_tls = std::make_shared<WsFakeTlsEngine>(false);
+   auto                              null_tls = std::make_shared<WsFakeTlsEngine>(false);
    transport::WebSocketClientOptions null_options{};
    null_options.tls_    = null_tls;
    auto null_connecting = transport::WebSocketClient::Connect(readiness, url, null_options);
@@ -324,16 +326,15 @@ TEST_CASE("WebSocketClient reports a closed connection during the handshake", "[
    config.require_same_origin_ = false;
 
    auto server = transport::Server::Create(config);
-   server->OnUpgrade([](
-                       transport::Server::Request const&,
-                       std::shared_ptr<transport::AsyncSocket> socket
-                     ) {
-      using namespace std::chrono_literals;
-      return WPromise<void>{[socket]() -> Promise<void> {
-         co_await socket->Write("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc");
-         socket->Stop();
-      }};
-   });
+   server->OnUpgrade(
+     [](transport::Server::Request const&, std::shared_ptr<transport::AsyncSocket> socket) {
+        using namespace std::chrono_literals;
+        return Promise<void>{[socket]() -> Promise<void> {
+           co_await socket->Write("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc");
+           socket->Stop();
+        }};
+     }
+   );
 
    auto const  running = server->Run();
    ServerGuard guard{*server, running};
@@ -341,8 +342,8 @@ TEST_CASE("WebSocketClient reports a closed connection during the handshake", "[
    Pool<true, 2>              pool{"ws client closed handshake test"};
    transport::SocketReadiness readiness{pool};
 
-   auto connecting = transport::WebSocketClient::Connect(readiness, LocalWs(*server));
-   auto const error = ErrorOf(connecting);
+   auto       connecting = transport::WebSocketClient::Connect(readiness, LocalWs(*server));
+   auto const error      = ErrorOf(connecting);
    bool const expected   = error.Code() == transport::ErrorCode::INVALID_HTTP
                            || error.Code() == transport::ErrorCode::INVALID_UPGRADE;
    REQUIRE(expected);
@@ -351,8 +352,8 @@ TEST_CASE("WebSocketClient reports a closed connection during the handshake", "[
 TEST_CASE("WebSocketClient reports a stopped socket during the upgrade", "[client]") {
    Pool<true, 2>              pool{"ws client stopped socket test"};
    transport::SocketReadiness readiness{pool};
-   auto const listener = transport::SocketPlatform::Listen(0);
-   sockaddr_in address{};
+   auto const                 listener = transport::SocketPlatform::Listen(0);
+   sockaddr_in                address{};
 #ifdef _WIN32
    int length = sizeof(address);
 #else
@@ -366,7 +367,7 @@ TEST_CASE("WebSocketClient reports a stopped socket during the upgrade", "[clien
    auto socket     = transport::AsyncSocket::Adopt(readiness, handle);
    socket->Stop();
 
-   auto upgrade = transport::WebSocketStream::Connect(socket, "127.0.0.1", "/chat");
+   auto       upgrade  = transport::WebSocketStream::Connect(socket, "127.0.0.1", "/chat");
    auto const deadline = Clock::now() + 5000ms;
    while (!upgrade.Done() && Clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
@@ -384,7 +385,7 @@ TEST_CASE("WebSocketClient rejects a non-101 handshake status", "[client]") {
    auto server = transport::Server::Create(config);
    server->OnUpgrade(
      [](transport::Server::Request const&, std::shared_ptr<transport::AsyncSocket> socket) {
-        return WPromise<void>{[socket]() -> Promise<void> {
+        return Promise<void>{[socket]() -> Promise<void> {
            co_await socket->Write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
         }};
      }

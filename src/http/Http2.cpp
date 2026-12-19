@@ -237,7 +237,7 @@ public:
 
    /** @brief Resolves when input ended, every started handler answered and all output was written.
     */
-   [[nodiscard]] WPromise<void> Drained() const { return drain_promise_; }
+   [[nodiscard]] Promise<void> Drained() const { return drain_promise_; }
 
    /** @brief Flush whatever the session still wants to send and queue it for writing. */
    void DrainOutput() {
@@ -629,7 +629,7 @@ private:
    /** @brief Whether the drain promise was already resolved; guarded by `mutex_`. */
    bool                                    drained_{false};
    std::shared_ptr<promise::Resolve<void>> drain_resolve_{};
-   WPromise<void>                          drain_promise_{WPromise<void>::Resolve()};
+   Promise<void>                           drain_promise_{Promise<void>::Resolve()};
 
    /** @brief One request that finished arriving and is ready for the handler. */
    struct ReadyRequest {
@@ -661,7 +661,7 @@ private:
    /** @brief Start the handler of every ready request as its own detached task. */
    void Launch(std::vector<ReadyRequest> ready) {
       for (auto& item : ready) {
-         WPromise<void> task{
+         Promise<void> task{
            [self = shared_from_this(), item = std::move(item)]() mutable -> Promise<void> {
               HttpResponse response{};
               if (item.reject_) {
@@ -961,7 +961,7 @@ StartsWithHttp2Preface(std::string_view prefix) noexcept {
    return std::string_view{HTTP2_PREFACE}.substr(0, length) == prefix.substr(0, length);
 }
 
-WPromise<void>
+Promise<void>
 ServeHttp2(
   std::shared_ptr<AsyncSocket>                                 socket,
   Http2RequestHandler                                          handler,
@@ -973,8 +973,8 @@ ServeHttp2(
    // The synchronous handler keeps its historical contract: it runs to completion before its
    // promise resolves. It is wrapped into the async seam so both overloads share one driver.
    Http2AsyncRequestHandler async_handler =
-     [handler = std::move(handler)](HttpRequest const& request) -> WPromise<HttpResponse> {
-      return WPromise<HttpResponse>{[handler, request]() -> Promise<HttpResponse> {
+     [handler = std::move(handler)](HttpRequest const& request) -> Promise<HttpResponse> {
+      return Promise<HttpResponse>{[handler, request]() -> Promise<HttpResponse> {
          co_return handler(request);
       }};
    };
@@ -989,7 +989,7 @@ ServeHttp2(
    );
 }
 
-WPromise<void>
+Promise<void>
 ServeHttp2(
   std::shared_ptr<AsyncSocket>                                 socket,
   Http2AsyncRequestHandler                                     handler,
@@ -998,12 +998,12 @@ ServeHttp2(
   std::string                                                  pending,
   std::function<void(HttpRequest const&, HttpResponse const&)> on_exchange
 ) {
-   return WPromise<void>{[socket      = std::move(socket),
-                          handler     = std::move(handler),
-                          limits      = std::move(limits),
-                          compression = std::move(compression),
-                          pending     = std::move(pending),
-                          on_exchange = std::move(on_exchange)]() mutable {
+   return Promise<void>{[socket      = std::move(socket),
+                         handler     = std::move(handler),
+                         limits      = std::move(limits),
+                         compression = std::move(compression),
+                         pending     = std::move(pending),
+                         on_exchange = std::move(on_exchange)]() mutable {
       return ServeImpl(
         socket, handler, limits, std::move(compression), std::move(pending), on_exchange
       );

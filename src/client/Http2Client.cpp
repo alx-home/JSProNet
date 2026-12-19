@@ -138,7 +138,7 @@ public:
 
    void Start() {
       auto self       = shared_from_this();
-      auto completion = WPromise<void>{[self]() {
+      auto completion = Promise<void>{[self]() {
                            return RunImpl(self);
                         }}.Catch([self](std::exception_ptr const& error) {
          self->FailAll(error);
@@ -164,7 +164,7 @@ public:
       });
    }
 
-   WPromise<Http2ClientResponse> Request(Http2ClientRequest request) {
+   Promise<Http2ClientResponse> Request(Http2ClientRequest request) {
       auto [response_promise, resolve, reject] = Promise<Http2ClientResponse>::Create();
       auto pending                             = std::make_shared<Pending>();
       pending->resolve_                        = std::move(resolve);
@@ -257,9 +257,9 @@ public:
          return std::move(response_promise);
       }
 
-      return WPromise<Http2ClientResponse>{
-        [self = shared_from_this(), response_promise = std::move(response_promise)]() mutable
-          -> Promise<Http2ClientResponse> {
+      return Promise<Http2ClientResponse>{
+        [self             = shared_from_this(),
+         response_promise = std::move(response_promise)]() mutable -> Promise<Http2ClientResponse> {
            try {
               co_await self->Flush();
            } catch (...) {
@@ -270,8 +270,8 @@ public:
       };
    }
 
-   WPromise<void> Flush() {
-      return WPromise<void>{[self = shared_from_this()]() {
+   Promise<void> Flush() {
+      return Promise<void>{[self = shared_from_this()]() {
          return self->FlushImpl();
       }};
    }
@@ -588,7 +588,7 @@ Http2ClientConnection::Create(
    return connection;
 }
 
-WPromise<Http2ClientResponse>
+Promise<Http2ClientResponse>
 Http2ClientConnection::Request(Http2ClientRequest request) {
    return impl_->Request(std::move(request));
 }

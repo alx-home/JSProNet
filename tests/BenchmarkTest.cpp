@@ -404,7 +404,7 @@ private:
 
 /** @brief Block until a promise settles, so a benchmark can time one whole round trip. */
 void
-Settle(WPromise<void> const& promise) {
+Settle(Promise<void> const& promise) {
    auto const deadline = std::chrono::steady_clock::now() + 30s;
    while (!promise.Done() && std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(100us);
@@ -418,7 +418,7 @@ Settle(WPromise<void> const& promise) {
 /** @brief Block until a value promise settles and return its value. */
 template <class T>
 T
-SettleValue(WPromise<T> const& promise) {
+SettleValue(Promise<T> const& promise) {
    auto const deadline = std::chrono::steady_clock::now() + 30s;
    while (!promise.Done() && std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(100us);
@@ -527,7 +527,7 @@ CopyBodyOnce() {
 
 /** @brief Await one promise, so the coroutine plumbing is part of the measured body. */
 Promise<void>
-AwaitInner(WPromise<void> inner) {
+AwaitInner(Promise<void> inner) {
    co_await inner;
 }
 
@@ -537,7 +537,7 @@ PromiseWait() {
    auto [promise, resolve, reject] = Promise<void>::Create();
    static_cast<void>(reject);
 
-   WPromise<void> waiter{[inner = std::move(promise)]() {
+   Promise<void> waiter{[inner = std::move(promise)]() {
       return AwaitInner(std::move(inner));
    }};
    static_cast<void>((*resolve)());
@@ -562,14 +562,14 @@ PromiseCreateResolve() {
  */
 template <class T>
 Promise<T>
-AwaitValue(WPromise<T> inner) {
+AwaitValue(Promise<T> inner) {
    co_return co_await inner;
 }
 
 /** @brief A promise resolved once, reused so await and copy rows measure only their own cost. */
-WPromise<int> const&
+Promise<int> const&
 ResolvedPromise() {
-   static WPromise<int> const PROMISE = Promise<int>::Resolve(41);
+   static Promise<int> const PROMISE = Promise<int>::Resolve(41);
    return PROMISE;
 }
 
@@ -583,7 +583,7 @@ PromiseResolveValue() {
 /** @brief Await an already-resolved value promise and read the value back. */
 std::size_t
 PromiseAwaitResolved() {
-   WPromise<int> waiter{[inner = ResolvedPromise()]() {
+   Promise<int> waiter{[inner = ResolvedPromise()]() {
       return AwaitValue(inner);
    }};
    waiter.WaitDone();
@@ -603,7 +603,7 @@ PromiseThenOnce() {
 /** @brief Copy and destroy a resolved promise handle, which only touches the shared state count. */
 std::size_t
 PromiseCopyOnce() {
-   WPromise<int> copy{ResolvedPromise()};
+   Promise<int> copy{ResolvedPromise()};
    return static_cast<std::size_t>(copy.Value());
 }
 
@@ -1390,7 +1390,7 @@ TEST_CASE("Cold readiness wait and poller throughput", "[benchmark]") {
 
    auto       connections = std::make_unique<ConcurrentConnections>(SOCKETS);
    auto const batch       = [&] {
-      std::vector<WPromise<void>> waits{};
+      std::vector<Promise<void>> waits{};
       waits.reserve(connections->Size());
       for (std::size_t i = 0; i < connections->Size(); ++i) {
          waits.push_back(
@@ -1503,7 +1503,7 @@ TEST_CASE("JSProCpp promise layer", "[promise][benchmark]") {
      })
    );
    ReportPromiseRow(
-     "WPromise copy of a pre-resolved promise",
+     "Promise copy of a pre-resolved promise",
      MeasureCpu([] {
         static_cast<void>(PromiseCopyOnce());
      }),

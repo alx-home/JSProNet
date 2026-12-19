@@ -629,17 +629,17 @@ Server::Request::Cookie(std::string_view name) const {
    return FindCookie(*header, name);
 }
 
-WPromise<std::string>
+Promise<std::string>
 Server::Request::ReadBody() noexcept(false) {
    // The parser retains the body (bounded by `Limits::body_bytes_`), so hand it over once. A second
    // call returns empty rather than replaying it: a handler that needs the body twice should keep
    // the returned string.
    if (body_consumed_) {
-      return WPromise<std::string>::Resolve(std::string{});
+      return Promise<std::string>::Resolve(std::string{});
    }
 
    body_consumed_ = true;
-   return WPromise<std::string>::Resolve(std::move(request_.body_));
+   return Promise<std::string>::Resolve(std::move(request_.body_));
 }
 
 Server::Server(ServerConfig config) {
@@ -817,7 +817,7 @@ Server::ServeImpl(
    state->config_.metrics_->Set(Metric::CONNECTIONS_OPEN, state->acceptor_.Connections());
 }
 
-WPromise<void>
+Promise<void>
 Server::ServeProtocol(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
@@ -826,7 +826,7 @@ Server::ServeProtocol(
    auto task = [state = std::move(state), socket = std::move(socket), over_limit]() mutable {
       return ServeProtocolBody(std::move(state), std::move(socket), over_limit);
    };
-   return WPromise<void>{std::move(task)};
+   return Promise<void>{std::move(task)};
 }
 
 Promise<void>
@@ -868,7 +868,7 @@ Server::ServeProtocolBody(
    co_await ServeHttp1(state, socket, over_limit, std::move(pending));
 }
 
-WPromise<void>
+Promise<void>
 Server::ServeHttp1(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
@@ -881,7 +881,7 @@ Server::ServeHttp1(
                 pending = std::move(pending)]() mutable {
       return ServeHttp1Loop(std::move(state), std::move(socket), over_limit, std::move(pending));
    };
-   return WPromise<void>{std::move(task)};
+   return Promise<void>{std::move(task)};
 }
 
 Promise<void>
@@ -907,7 +907,7 @@ Server::ServeHttp1Loop(
 }
 
 #if JSPRONET_HAS_HTTP2
-WPromise<void>
+Promise<void>
 Server::ServeHttp2Connection(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
@@ -918,7 +918,7 @@ Server::ServeHttp2Connection(
                 pending = std::move(pending)]() mutable {
       return ServeHttp2ConnectionBody(std::move(state), std::move(socket), std::move(pending));
    };
-   return WPromise<void>{std::move(task)};
+   return Promise<void>{std::move(task)};
 }
 
 Promise<void>
@@ -931,7 +931,7 @@ Server::ServeHttp2ConnectionBody(
      socket,
      // Each stream's handler runs on a handler-pool worker, so multiplexed requests on one
      // connection execute in parallel and a slow handler cannot stall the others.
-     [state](HttpRequest const& request) -> WPromise<HttpResponse> {
+     [state](HttpRequest const& request) -> Promise<HttpResponse> {
         auto [promise, resolve, reject] = Promise<HttpResponse>::Create();
         try {
            state->DispatchCompletion([state, request, resolve, reject]() mutable {
@@ -966,29 +966,29 @@ Server::ServeHttp2ConnectionBody(
 }
 #endif
 
-WPromise<Server::ExchangeOutcome>
+Promise<Server::ExchangeOutcome>
 Server::ExchangeImpl(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
   bool                         over_limit,
   std::string                  pending
 ) noexcept(false) {
-   // A coroutine cannot return `WPromise`, and `co_await` on a bare `Promise` is unsupported by the
+   // A coroutine cannot return `Promise`, and `co_await` on a bare `Promise` is unsupported by the
    // promise library, so the body stays a `Promise` coroutine and this wraps it in a handle.
    auto task = [state, socket, over_limit, pending = std::move(pending)]() mutable {
       return ExchangeBody(state, socket, over_limit, std::move(pending));
    };
 
-   return WPromise<ExchangeOutcome>{std::move(task)};
+   return Promise<ExchangeOutcome>{std::move(task)};
 }
 
-WPromise<void>
+Promise<void>
 Server::RefuseOverload(std::shared_ptr<AsyncSocket> socket) noexcept(false) {
    auto task = [socket]() {
       return RefuseOverloadBody(socket);
    };
 
-   return WPromise<void>{std::move(task)};
+   return Promise<void>{std::move(task)};
 }
 
 Promise<void>
@@ -1015,7 +1015,7 @@ Server::RefuseOverloadBody(std::shared_ptr<AsyncSocket> socket) noexcept(false) 
    socket->SetReadDeadline(Duration::zero());
 }
 
-WPromise<Server::ExchangeOutcome>
+Promise<Server::ExchangeOutcome>
 Server::ExchangeStreaming(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
@@ -1025,7 +1025,7 @@ Server::ExchangeStreaming(
       return ExchangeStreamingBody(state, socket, std::move(pending));
    };
 
-   return WPromise<ExchangeOutcome>{std::move(task)};
+   return Promise<ExchangeOutcome>{std::move(task)};
 }
 
 Promise<Server::ExchangeOutcome>
@@ -1084,7 +1084,7 @@ Server::ExchangeStreamingBody(
    };
 }
 
-WPromise<std::optional<Server::ExchangeOutcome>>
+Promise<std::optional<Server::ExchangeOutcome>>
 Server::TryUpgradeStreaming(
   std::shared_ptr<State>         state,
   std::shared_ptr<AsyncSocket>   socket,
@@ -1094,7 +1094,7 @@ Server::TryUpgradeStreaming(
       return TryUpgradeStreamingBody(state, socket, stream);
    };
 
-   return WPromise<std::optional<ExchangeOutcome>>{std::move(task)};
+   return Promise<std::optional<ExchangeOutcome>>{std::move(task)};
 }
 
 Promise<std::optional<Server::ExchangeOutcome>>
@@ -1125,7 +1125,7 @@ Server::TryUpgradeStreamingBody(
    co_return std::optional<ExchangeOutcome>{ExchangeOutcome{}};
 }
 
-WPromise<Server::ExchangeOutcome>
+Promise<Server::ExchangeOutcome>
 Server::ExchangeUpgrade(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
@@ -1135,7 +1135,7 @@ Server::ExchangeUpgrade(
       return ExchangeUpgradeBody(state, socket, request);
    };
 
-   return WPromise<ExchangeOutcome>{std::move(task)};
+   return Promise<ExchangeOutcome>{std::move(task)};
 }
 
 Promise<Server::ExchangeOutcome>
@@ -1200,7 +1200,7 @@ Server::ExchangeBody(
    };
 }
 
-WPromise<bool>
+Promise<bool>
 Server::Respond(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
@@ -1213,7 +1213,7 @@ Server::Respond(
       return RespondBody(state, socket, request);
    };
 
-   return WPromise<bool>{std::move(task)};
+   return Promise<bool>{std::move(task)};
 }
 
 namespace {
@@ -1287,7 +1287,7 @@ Server::RespondBody(
    co_return co_await WriteResponse(state, socket, request, std::move(response), true);
 }
 
-WPromise<bool>
+Promise<bool>
 Server::WriteResponse(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
@@ -1299,7 +1299,7 @@ Server::WriteResponse(
       return WriteResponseBody(state, socket, request, std::move(response), body_available);
    };
 
-   return WPromise<bool>{std::move(task)};
+   return Promise<bool>{std::move(task)};
 }
 
 Promise<bool>
@@ -1346,7 +1346,7 @@ Server::WriteResponseBody(
    co_return keep_alive && !closing;
 }
 
-WPromise<std::optional<HttpRequest>>
+Promise<std::optional<HttpRequest>>
 Server::ReadOrRefuse(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
@@ -1357,7 +1357,7 @@ Server::ReadOrRefuse(
       return ReadOrRefuseBody(state, socket, std::move(pending));
    };
 
-   return WPromise<std::optional<HttpRequest>>{std::move(task)};
+   return Promise<std::optional<HttpRequest>>{std::move(task)};
 }
 
 Promise<std::optional<HttpRequest>>
@@ -1389,13 +1389,13 @@ Server::ReadOrRefuseBody(
    co_return co_await Refuse(socket, *failure);
 }
 
-WPromise<std::optional<HttpRequest>>
+Promise<std::optional<HttpRequest>>
 Server::Refuse(std::shared_ptr<AsyncSocket> socket, TransportError const& error) noexcept(false) {
    auto task = [socket, &error]() {
       return RefuseBody(socket, error);
    };
 
-   return WPromise<std::optional<HttpRequest>>{std::move(task)};
+   return Promise<std::optional<HttpRequest>>{std::move(task)};
 }
 
 Promise<std::optional<HttpRequest>>
@@ -1409,7 +1409,7 @@ Server::RefuseBody(std::shared_ptr<AsyncSocket> socket, TransportError const& er
    co_return std::nullopt;
 }
 
-WPromise<void>
+Promise<void>
 Server::Run() noexcept(false) {
    // The accept loop only needs the state, never the `Server` handle: capture the shared state so
    // the loop stays valid even if the handle is released first.
@@ -1422,7 +1422,7 @@ Server::Run() noexcept(false) {
       return RunLoop(state);
    };
 
-   return WPromise<void>{std::move(task)};
+   return Promise<void>{std::move(task)};
 }
 
 Promise<void>
@@ -1449,7 +1449,7 @@ Server::RunLoop(std::shared_ptr<State> state) noexcept(false) {
    }
 }
 
-WPromise<void>
+Promise<void>
 Server::StartSession(
   std::shared_ptr<State>          state,
   NativeSocket                    handle,
@@ -1460,7 +1460,7 @@ Server::StartSession(
       return StartSessionBody(std::move(state), handle, over_limit, std::move(slot));
    };
 
-   return WPromise<void>{std::move(task)};
+   return Promise<void>{std::move(task)};
 }
 
 Promise<void>
@@ -1591,7 +1591,7 @@ Server::StartSessionBody(
       state->DispatchCompletion(
         [state, socket, over_limit, slot = std::move(slot), refusal = std::move(refusal)]() {
            try {
-              WPromise<void> session{[state, socket, over_limit, slot, refusal]() {
+              Promise<void> session{[state, socket, over_limit, slot, refusal]() {
                  return ServeImpl(state, socket, over_limit, slot, refusal);
               }};
               std::move(session).Detach();

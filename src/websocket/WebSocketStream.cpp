@@ -77,7 +77,7 @@ WebSocketStream::WebSocketStream(
    }
 }
 
-WPromise<std::shared_ptr<WebSocketStream>>
+Promise<std::shared_ptr<WebSocketStream>>
 WebSocketStream::Connect(
   std::shared_ptr<AsyncSocket>                     socket,
   std::string                                      host,
@@ -87,13 +87,13 @@ WebSocketStream::Connect(
   Timeouts                                         timeouts,
   bool                                             permessage_deflate
 ) {
-   return WPromise<std::shared_ptr<WebSocketStream>>{[socket        = std::move(socket),
-                                                      host          = std::move(host),
-                                                      target        = std::move(target),
-                                                      extra_headers = std::move(extra_headers),
-                                                      limits,
-                                                      timeouts,
-                                                      permessage_deflate]() mutable {
+   return Promise<std::shared_ptr<WebSocketStream>>{[socket        = std::move(socket),
+                                                     host          = std::move(host),
+                                                     target        = std::move(target),
+                                                     extra_headers = std::move(extra_headers),
+                                                     limits,
+                                                     timeouts,
+                                                     permessage_deflate]() mutable {
       return ConnectImpl(
         std::move(socket),
         std::move(host),
@@ -176,10 +176,10 @@ WebSocketStream::ConnectImpl(
    }
 }
 
-WPromise<std::shared_ptr<WebSocketStream>>
+Promise<std::shared_ptr<WebSocketStream>>
 WebSocketStream::Accept(std::shared_ptr<AsyncSocket> socket, HttpRequest request) {
-   return WPromise<std::shared_ptr<WebSocketStream>>{[socket  = std::move(socket),
-                                                      request = std::move(request)]() mutable {
+   return Promise<std::shared_ptr<WebSocketStream>>{[socket  = std::move(socket),
+                                                     request = std::move(request)]() mutable {
       return AcceptImpl(std::move(socket), std::move(request));
    }};
 }
@@ -199,9 +199,9 @@ WebSocketStream::AcceptImpl(std::shared_ptr<AsyncSocket> socket, HttpRequest req
    co_return stream;
 }
 
-WPromise<std::optional<std::string>>
+Promise<std::optional<std::string>>
 WebSocketStream::Read() {
-   return WPromise<std::optional<std::string>>{[self = shared_from_this()] {
+   return Promise<std::optional<std::string>>{[self = shared_from_this()] {
       return ReadImpl(self);
    }};
 }
@@ -259,7 +259,7 @@ WebSocketStream::LastMessageWasBinary() const noexcept {
    return last_binary_;
 }
 
-WPromise<void>
+Promise<void>
 WebSocketStream::WriteText(std::string_view message) {
    std::string frame;
    {
@@ -271,7 +271,7 @@ WebSocketStream::WriteText(std::string_view message) {
    return QueueFrame(std::move(frame));
 }
 
-WPromise<void>
+Promise<void>
 WebSocketStream::WriteBinary(std::string_view message) {
    std::string frame;
    {
@@ -283,7 +283,7 @@ WebSocketStream::WriteBinary(std::string_view message) {
    return QueueFrame(std::move(frame));
 }
 
-WPromise<void>
+Promise<void>
 WebSocketStream::QueueFrame(std::string frame) {
    auto [promise, resolve, reject] = Promise<void>::Create();
    if (frame.empty()) {

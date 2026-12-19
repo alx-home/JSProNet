@@ -201,7 +201,7 @@ public:
 
 template <typename T>
 bool
-DoneWithin(WPromise<T> const& promise) {
+DoneWithin(Promise<T> const& promise) {
    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
    while (!promise.Done() && std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -217,10 +217,10 @@ TEST_CASE("HTTP upgrade and WebSocket frames use asynchronous loopback sockets",
    StreamPair                 pair;
    auto       server     = transport::AsyncSocket::Adopt(readiness, pair.server_.Release());
    auto       client     = transport::AsyncSocket::Adopt(readiness, pair.client_.Release());
-   auto       server_job = WPromise<void>{[server] {
+   auto       server_job = Promise<void>{[server] {
       return IntegrationFlow::Server(server);
    }};
-   auto       client_job = WPromise<void>{[client] {
+   auto       client_job = Promise<void>{[client] {
       return IntegrationFlow::Client(client);
    }};
    auto const deadline   = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -280,7 +280,7 @@ TEST_CASE(
    transport::SocketReadiness readiness{pool};
    StreamPair                 pair;
    auto socket = transport::AsyncSocket::Adopt(readiness, pair.server_.Release());
-   auto job    = WPromise<void>{[socket] {
+   auto job    = Promise<void>{[socket] {
       return QueueLimitFlow::Server(socket);
    }};
 

@@ -33,7 +33,8 @@ namespace transport {
 
 /** @brief Trust and optional client-certificate settings of `SchannelClientTlsEngine`. */
 struct SchannelClientConfig {
-   /** @brief PEM or DER file with trusted root certificates; empty uses the Windows system roots. */
+   /** @brief PEM or DER file with trusted root certificates; empty uses the Windows system roots.
+    */
    std::string ca_file_{};
    /** @brief Verify the server certificate chain and hostname; disable only for tests. */
    bool verify_peer_{true};
@@ -60,18 +61,18 @@ public:
     *
     * @param config Trust store, verification flag and optional client certificate.
     *
-    * @throws TransportError with `ErrorCode::TLS` or `ErrorCode::UNSUPPORTED` when the configuration
-    *         cannot be loaded or the backend is not built.
+    * @throws TransportError with `ErrorCode::TLS` or `ErrorCode::UNSUPPORTED` when the
+    * configuration cannot be loaded or the backend is not built.
     */
    explicit SchannelClientTlsEngine(SchannelClientConfig config = {}) noexcept(false);
    ~SchannelClientTlsEngine() override;
 
    /** @brief Perform the Schannel client handshake over an established plain transport. */
-   [[nodiscard]] WPromise<ClientTlsResult> Wrap(
-     ClientTlsParams                 params,
-     std::shared_ptr<ITransport>     inner,
-     Limits                          limits,
-     Timeouts                        timeouts
+   [[nodiscard]] Promise<ClientTlsResult> Wrap(
+     ClientTlsParams             params,
+     std::shared_ptr<ITransport> inner,
+     Limits                      limits,
+     Timeouts                    timeouts
    ) noexcept(false) override;
 
    /** @brief Whether the backend is compiled in; false for the stub build. */
@@ -83,7 +84,8 @@ private:
 };
 
 /** @brief Create a Schannel client TLS engine. */
-[[nodiscard]] std::shared_ptr<IClientTlsEngine>
-MakeSchannelClientTlsEngine(SchannelClientConfig config = {}) noexcept(false);
+[[nodiscard]] std::shared_ptr<IClientTlsEngine> MakeSchannelClientTlsEngine(
+  SchannelClientConfig config = {}
+) noexcept(false);
 
 }  // namespace transport

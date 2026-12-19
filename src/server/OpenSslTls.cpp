@@ -115,7 +115,7 @@ OpenSslTlsEngine::OpenSslTlsEngine(OpenSslServerConfig config) {
 
 OpenSslTlsEngine::~OpenSslTlsEngine() = default;
 
-WPromise<std::shared_ptr<ITransport>>
+Promise<std::shared_ptr<ITransport>>
 OpenSslTlsEngine::Wrap(
   SocketReadiness& readiness,
   NativeSocket     socket,
@@ -124,13 +124,13 @@ OpenSslTlsEngine::Wrap(
 ) noexcept(false) {
 #   if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
    if (!impl_ || impl_->ctx_ == nullptr) {
-      return WPromise<std::shared_ptr<ITransport>>::template Reject<TransportError>(
+      return Promise<std::shared_ptr<ITransport>>::template Reject<TransportError>(
         ErrorCode::UNSUPPORTED, "OpenSSL TLS backend is not built in this configuration"
       );
    }
 
    auto impl = impl_;
-   return WPromise<std::shared_ptr<ITransport>>{
+   return Promise<std::shared_ptr<ITransport>>{
      [impl, &readiness, socket, limits, timeouts]() -> Promise<std::shared_ptr<ITransport>> {
         SocketPlatform::Nonblocking(socket);
 
@@ -173,7 +173,7 @@ OpenSslTlsEngine::Wrap(
    static_cast<void>(socket);
    static_cast<void>(limits);
    static_cast<void>(timeouts);
-   return WPromise<std::shared_ptr<ITransport>>::template Reject<TransportError>(
+   return Promise<std::shared_ptr<ITransport>>::template Reject<TransportError>(
      ErrorCode::UNSUPPORTED, "OpenSSL TLS backend is not built in this configuration"
    );
 #   endif
@@ -200,9 +200,9 @@ OpenSslTlsEngine::OpenSslTlsEngine(OpenSslServerConfig) {
 
 OpenSslTlsEngine::~OpenSslTlsEngine() = default;
 
-WPromise<std::shared_ptr<ITransport>>
+Promise<std::shared_ptr<ITransport>>
 OpenSslTlsEngine::Wrap(SocketReadiness&, NativeSocket, Limits, Timeouts) noexcept(false) {
-   return WPromise<std::shared_ptr<ITransport>>::template Reject<TransportError>(
+   return Promise<std::shared_ptr<ITransport>>::template Reject<TransportError>(
      ErrorCode::UNSUPPORTED, "OpenSSL TLS backend is not built in this configuration"
    );
 }

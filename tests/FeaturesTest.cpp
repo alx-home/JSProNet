@@ -101,7 +101,7 @@ using Clock = std::chrono::steady_clock;
 
 template <typename T>
 T
-ValueOf(WPromise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
+ValueOf(Promise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
    auto const deadline = Clock::now() + budget;
    while (!promise.Done() && Clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
@@ -119,7 +119,7 @@ ValueOf(WPromise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
 
 template <typename T>
 transport::TransportError
-ErrorOf(WPromise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
+ErrorOf(Promise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
    auto const deadline = Clock::now() + budget;
    while (!promise.Done() && Clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
@@ -275,8 +275,8 @@ private:
 };
 
 struct ServerGuard {
-   transport::Server&    server_;
-   WPromise<void> const& running_;
+   transport::Server&   server_;
+   Promise<void> const& running_;
    ~ServerGuard() {
       server_.Stop();
       running_.WaitDone();
@@ -625,7 +625,7 @@ TEST_CASE(
    config.limits_.body_bytes_ = 512 * 1024;
    auto server                = transport::Server::Create(config);
    server->OnRequest([](transport::Server::Request const& request, transport::RequestStream& body) {
-      return WPromise<transport::HttpResponse>{
+      return Promise<transport::HttpResponse>{
         [&body, path = std::string{request.Path()}]() -> Promise<transport::HttpResponse> {
            std::string all{};
            std::size_t chunks = 0;
@@ -680,11 +680,11 @@ TEST_CASE(
    auto server                = transport::Server::Create(config);
    server->OnRequest([](transport::Server::Request const& request, transport::RequestStream& body) {
       if (request.Path() == "/early") {
-         return WPromise<transport::HttpResponse>::Resolve(
+         return Promise<transport::HttpResponse>::Resolve(
            transport::HttpResponse::Text(transport::Status::OK, "early")
          );
       }
-      return WPromise<transport::HttpResponse>{
+      return Promise<transport::HttpResponse>{
         [&body, path = std::string{request.Path()}]() -> Promise<transport::HttpResponse> {
            try {
               auto const all = co_await body.ReadAll();
@@ -735,7 +735,7 @@ TEST_CASE("Streaming handlers keep connections alive across requests", "[feature
    config.port_ = 0;
    auto server  = transport::Server::Create(config);
    server->OnRequest([](transport::Server::Request const&, transport::RequestStream& body) {
-      return WPromise<transport::HttpResponse>{[&body]() -> Promise<transport::HttpResponse> {
+      return Promise<transport::HttpResponse>{[&body]() -> Promise<transport::HttpResponse> {
          auto const all = co_await body.ReadAll();
          co_return transport::HttpResponse::Text(transport::Status::OK, "got:" + all);
       }};
@@ -849,7 +849,7 @@ TEST_CASE("OpenSSL TLS engines secure HTTPS and WSS connections", "[features][tl
    });
    server->OnUpgrade(
      [](transport::Server::Request const& request, std::shared_ptr<transport::AsyncSocket> socket) {
-        return WPromise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
+        return Promise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
            auto stream = co_await transport::WebSocketStream::Accept(socket, raw);
            while (auto message = co_await stream->Read()) {
               co_await stream->WriteText(*message);
@@ -1020,7 +1020,7 @@ TEST_CASE("Schannel TLS engines secure HTTPS and WSS connections", "[features][t
    });
    server->OnUpgrade(
      [](transport::Server::Request const& request, std::shared_ptr<transport::AsyncSocket> socket) {
-        return WPromise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
+        return Promise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
            auto stream = co_await transport::WebSocketStream::Accept(socket, raw);
            while (auto message = co_await stream->Read()) {
               co_await stream->WriteText(*message);

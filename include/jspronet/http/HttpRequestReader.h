@@ -76,7 +76,7 @@ public:
     *       as `prefix` on the following call. Dropping them stalls the peer for ever.
     * @note Rejects with `std::system_error`/`TransportError` on EOF, a parse error or a deadline.
     */
-   static WPromise<HttpRequest> Read(
+   static Promise<HttpRequest> Read(
      std::shared_ptr<AsyncSocket> socket,
      ContinueHandler              on_continue = {},
      std::string                  prefix      = {},
@@ -99,7 +99,7 @@ public:
     *
     * @return A promise resolved with the stream once the headers are complete.
     */
-   [[nodiscard]] static WPromise<std::shared_ptr<RequestStream>> ReadStream(
+   [[nodiscard]] static Promise<std::shared_ptr<RequestStream>> ReadStream(
      std::shared_ptr<AsyncSocket> socket,
      ContinueHandler              on_continue = {},
      std::string                  prefix      = {},
@@ -117,7 +117,7 @@ private:
      std::optional<Timeouts>      timeouts
    );
 
-   /** @brief Body of `ReadStream`, split for the usual `WPromise` reason. */
+   /** @brief Body of `ReadStream`, split for the usual `Promise` reason. */
    static Promise<std::shared_ptr<RequestStream>> ReadStreamImpl(
      std::shared_ptr<AsyncSocket> socket,
      ContinueHandler              on_continue,

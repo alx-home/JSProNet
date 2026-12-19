@@ -79,7 +79,7 @@ public:
     *
     * @throws std::system_error if the handshake fails; the caller must close `socket` in that case.
     */
-   [[nodiscard]] virtual WPromise<std::shared_ptr<ITransport>> Wrap(
+   [[nodiscard]] virtual Promise<std::shared_ptr<ITransport>> Wrap(
      SocketReadiness& readiness,
      NativeSocket     socket,
      Limits           limits,
@@ -108,7 +108,7 @@ public:
     * @throws TransportError with `ErrorCode::TLS` when the engine does not support it, and
     *         `std::system_error` if the handshake fails.
     */
-   [[nodiscard]] virtual WPromise<std::shared_ptr<ITransport>>
+   [[nodiscard]] virtual Promise<std::shared_ptr<ITransport>>
    Wrap(std::shared_ptr<ITransport> inner, Limits limits, Timeouts timeouts) noexcept(false);
 
    /**
@@ -129,7 +129,7 @@ public:
 class NullTlsEngine final : public ITlsEngine {
 public:
    /** @brief Wrap nothing: hand back a plain TCP transport. */
-   WPromise<std::shared_ptr<ITransport>> Wrap(
+   Promise<std::shared_ptr<ITransport>> Wrap(
      SocketReadiness& readiness,
      NativeSocket     socket,
      Limits           limits,
@@ -153,7 +153,7 @@ public:
     *
     * @return A handle resolving to @p inner.
     */
-   WPromise<std::shared_ptr<ITransport>>
+   Promise<std::shared_ptr<ITransport>>
    Wrap(std::shared_ptr<ITransport> inner, Limits, Timeouts) noexcept(false) override;
 };
 

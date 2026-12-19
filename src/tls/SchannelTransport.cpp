@@ -159,9 +159,9 @@ struct OutputBuffers {
    }
 };
 
-WPromise<void>
+Promise<void>
 ReadInto(std::shared_ptr<ITransport> const& inner, std::vector<BYTE>& input) {
-   return WPromise<void>{[inner, &input]() -> Promise<void> {
+   return Promise<void>{[inner, &input]() -> Promise<void> {
       auto const old_size = input.size();
       input.resize(old_size + HANDSHAKE_READ_CHUNK);
       auto const count = co_await inner->Read(
@@ -237,9 +237,9 @@ BuildAlpnProtocols(std::vector<std::string> const& protocols) {
    return storage;
 }
 
-WPromise<void>
+Promise<void>
 WriteOutputToken(OutputBuffers const& output, std::shared_ptr<ITransport> const& inner) {
-   return WPromise<void>{[&output, inner]() -> Promise<void> {
+   return Promise<void>{[&output, inner]() -> Promise<void> {
       auto const& token = output.buffers_[0];
       if (token.cbBuffer > 0 && token.pvBuffer != nullptr) {
          co_await inner->Write(
@@ -765,35 +765,35 @@ SchannelTransport::SetReadDeadline(Duration budget) noexcept {
    }
 }
 
-WPromise<std::size_t>
+Promise<std::size_t>
 SchannelTransport::Read(std::span<char> buffer) noexcept(false) {
-   return WPromise<std::size_t>{[self = shared_from_this(), buffer]() {
+   return Promise<std::size_t>{[self = shared_from_this(), buffer]() {
       return ReadImpl(std::move(self), buffer);
    }};
 }
 
-WPromise<std::string>
+Promise<std::string>
 SchannelTransport::ReadString() noexcept(false) {
-   return WPromise<std::string>{[self = shared_from_this()]() {
+   return Promise<std::string>{[self = shared_from_this()]() {
       return ReadStringImpl(std::move(self));
    }};
 }
 
-WPromise<void>
+Promise<void>
 SchannelTransport::Write(std::span<char const> data) noexcept(false) {
    std::string copy{data.begin(), data.end()};
-   return WPromise<void>{[self = shared_from_this(), copy = std::move(copy)]() mutable {
+   return Promise<void>{[self = shared_from_this(), copy = std::move(copy)]() mutable {
       return WriteImpl(std::move(self), std::move(copy));
    }};
 }
 
-WPromise<SchannelHandshakeResult>
+Promise<SchannelHandshakeResult>
 AcceptSchannel(
   std::shared_ptr<SchannelCredentials> credentials,
   std::shared_ptr<ITransport>          inner,
   Timeouts                             timeouts
 ) {
-   return WPromise<SchannelHandshakeResult>{
+   return Promise<SchannelHandshakeResult>{
      [credentials, inner, timeouts]() -> Promise<SchannelHandshakeResult> {
         inner->SetReadDeadline(
           timeouts.header_ > Duration::zero() ? timeouts.header_ : Duration{30'000}
@@ -863,7 +863,7 @@ AcceptSchannel(
    };
 }
 
-WPromise<SchannelHandshakeResult>
+Promise<SchannelHandshakeResult>
 ConnectSchannel(
   std::shared_ptr<SchannelCredentials> credentials,
   std::shared_ptr<ITransport>          inner,
@@ -873,7 +873,7 @@ ConnectSchannel(
   bool                                 verify_peer,
   HCERTSTORE                           trusted_roots
 ) {
-   return WPromise<SchannelHandshakeResult>{
+   return Promise<SchannelHandshakeResult>{
      [credentials,
       inner,
       timeouts,

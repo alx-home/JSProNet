@@ -333,7 +333,7 @@ public:
        *
        * @note Bounded by `Limits::body_bytes_`; a larger body rejects with `ErrorCode::TOO_LARGE`.
        */
-      [[nodiscard]] WPromise<std::string> ReadBody() noexcept(false);
+      [[nodiscard]] Promise<std::string> ReadBody() noexcept(false);
 
    private:
       HttpRequest                     request_;
@@ -353,7 +353,7 @@ public:
     * if it answers without consuming the whole body, the connection is closed after the response.
     */
    using StreamingRequestHandler =
-     std::function<WPromise<HttpResponse>(Request const&, RequestStream&)>;
+     std::function<Promise<HttpResponse>(Request const&, RequestStream&)>;
 
    /**
     * @brief Handler deciding whether an `Expect: 100-continue` upload is wanted.
@@ -378,7 +378,7 @@ public:
     * it wants before resolving.
     */
    using UpgradeHandler =
-     std::function<WPromise<void>(Request const&, std::shared_ptr<AsyncSocket>)>;
+     std::function<Promise<void>(Request const&, std::shared_ptr<AsyncSocket>)>;
 
    /**
     * @brief Create a server and bind its listener.
@@ -447,7 +447,7 @@ public:
     * @note The coroutine keeps itself alive with a shared reference, so it is safe to spawn and
     *       forget, but the returned handle must not be dropped undetached (see the promise rules).
     */
-   [[nodiscard]] WPromise<void> Run() noexcept(false);
+   [[nodiscard]] Promise<void> Run() noexcept(false);
 
    /**
     * @brief Graceful shutdown with a deadline.
@@ -519,14 +519,14 @@ private:
     *
     * @return A promise handle resolved once the session has been started or refused.
     */
-   static WPromise<void> StartSession(
+   static Promise<void> StartSession(
      std::shared_ptr<State>          state,
      NativeSocket                    handle,
      bool                            over_limit,
      std::shared_ptr<ConnectionSlot> slot
    ) noexcept(false);
 
-   /** @brief Coroutine body of `StartSession`, split for the usual `WPromise` reason. */
+   /** @brief Coroutine body of `StartSession`, split for the usual `Promise` reason. */
    static Promise<void> StartSessionBody(
      std::shared_ptr<State>          state,
      NativeSocket                    handle,
@@ -574,7 +574,7 @@ private:
     *
     * @return A promise handle resolved when the connection is finished.
     */
-   static WPromise<void> ServeProtocol(
+   static Promise<void> ServeProtocol(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
      bool                         over_limit
@@ -605,7 +605,7 @@ private:
     *
     * @return A promise handle resolved when the connection closes.
     */
-   static WPromise<void> ServeHttp1(
+   static Promise<void> ServeHttp1(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
      bool                         over_limit,
@@ -639,7 +639,7 @@ private:
     *
     * @return A promise handle resolved when the HTTP/2 session ends.
     */
-   static WPromise<void> ServeHttp2Connection(
+   static Promise<void> ServeHttp2Connection(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
      std::string                  pending
@@ -681,7 +681,7 @@ private:
    /**
     * @brief Awaitable form of `ExchangeBody`.
     *
-    * A coroutine cannot return `WPromise` directly, and `co_await` on a bare `Promise` is not
+    * A coroutine cannot return `Promise` directly, and `co_await` on a bare `Promise` is not
     * supported by the promise library, so the two are kept apart: the body is a `Promise` coroutine
     * and this is the handle callers await.
     *
@@ -692,7 +692,7 @@ private:
     *
     * @return A promise handle resolved with the outcome of the exchange.
     */
-   static WPromise<ExchangeOutcome> ExchangeImpl(
+   static Promise<ExchangeOutcome> ExchangeImpl(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
      bool                         over_limit,
@@ -706,7 +706,7 @@ private:
     *
     * @return A promise handle resolved once the refusal has been written.
     */
-   static WPromise<void> RefuseOverload(std::shared_ptr<AsyncSocket> socket) noexcept(false);
+   static Promise<void> RefuseOverload(std::shared_ptr<AsyncSocket> socket) noexcept(false);
 
    /**
     * @brief Body of `RefuseOverload`, split for the same reason as `ExchangeBody`.
@@ -726,7 +726,7 @@ private:
     *
     * @return A promise handle resolved with the outcome of the exchange.
     */
-   static WPromise<ExchangeOutcome> ExchangeStreaming(
+   static Promise<ExchangeOutcome> ExchangeStreaming(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
      std::string                  pending
@@ -757,7 +757,7 @@ private:
     * @return A promise handle resolved with an outcome once the upgrade ran, or `std::nullopt`
     *         when the request is not an accepted upgrade and the normal flow must continue.
     */
-   static WPromise<std::optional<ExchangeOutcome>> TryUpgradeStreaming(
+   static Promise<std::optional<ExchangeOutcome>> TryUpgradeStreaming(
      std::shared_ptr<State>         state,
      std::shared_ptr<AsyncSocket>   socket,
      std::shared_ptr<RequestStream> stream
@@ -788,7 +788,7 @@ private:
     * @return A promise handle resolved once the upgrade handler returned or the upgrade was
     *         refused.
     */
-   static WPromise<ExchangeOutcome> ExchangeUpgrade(
+   static Promise<ExchangeOutcome> ExchangeUpgrade(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
      HttpRequest const&           request
@@ -819,7 +819,7 @@ private:
     * @return A promise handle resolved with the request, or `std::nullopt` once an error response
     *         has already been written and the connection must close.
     */
-   static WPromise<std::optional<HttpRequest>> ReadOrRefuse(
+   static Promise<std::optional<HttpRequest>> ReadOrRefuse(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
      std::string                  pending
@@ -848,7 +848,7 @@ private:
     *
     * @return A promise handle resolving to `std::nullopt`; the error must outlive the await.
     */
-   static WPromise<std::optional<HttpRequest>>
+   static Promise<std::optional<HttpRequest>>
    Refuse(std::shared_ptr<AsyncSocket> socket, TransportError const& error) noexcept(false);
 
    /**
@@ -871,7 +871,7 @@ private:
     *
     * @return A promise handle resolving to `true` to keep the connection open.
     */
-   static WPromise<bool> Respond(
+   static Promise<bool> Respond(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
      HttpRequest const&           request
@@ -893,7 +893,7 @@ private:
    ) noexcept(false);
 
    /** @brief Write a response, honouring keep-alive, compression, metrics and the access log. */
-   static WPromise<bool> WriteResponse(
+   static Promise<bool> WriteResponse(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
      HttpRequest const&           request,

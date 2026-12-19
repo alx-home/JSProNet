@@ -65,7 +65,7 @@ public:
     * @return A promise resolved with the number of bytes read, `0` on end of stream, or rejected
     *         with `TransportError`/`std::system_error`.
     */
-   virtual WPromise<std::size_t> Read(std::span<char> buffer) noexcept(false) = 0;
+   virtual Promise<std::size_t> Read(std::span<char> buffer) noexcept(false) = 0;
 
    /**
     * @brief Read available bytes into a string, sized by the transport's own limits.
@@ -75,7 +75,7 @@ public:
     * @note A TLS transport returns decrypted plaintext here, which is why the transport - and not
     *       the caller - owns the staging buffer.
     */
-   virtual WPromise<std::string> ReadString() noexcept(false) = 0;
+   virtual Promise<std::string> ReadString() noexcept(false) = 0;
 
    /**
     * @brief Write all bytes, waiting for writable readiness as necessary.
@@ -84,7 +84,7 @@ public:
     *
     * @return A promise resolved once every byte is written, or rejected.
     */
-   virtual WPromise<void> Write(std::span<char const> data) noexcept(false) = 0;
+   virtual Promise<void> Write(std::span<char const> data) noexcept(false) = 0;
 
    /**
     * @brief Write several buffers as one stream, coalescing them into one send where possible.
@@ -100,7 +100,7 @@ public:
     * @note The transport must outlive the write, exactly as for `Write()`: the default fallback
     *       awaits the parts in order from the calling transport, so it holds a reference to it.
     */
-   virtual WPromise<void> WriteMany(std::span<std::span<char const> const> parts) noexcept(false);
+   virtual Promise<void> WriteMany(std::span<std::span<char const> const> parts) noexcept(false);
 
    /**
     * @brief Bound every following read by one overall deadline instead of one per stall.
@@ -216,7 +216,7 @@ public:
     * @throws TransportError with `ErrorCode::STOPPED` when the transport is stopped.
     * @throws std::system_error when the socket reports an error.
     */
-   WPromise<std::size_t> Read(std::span<char> buffer) noexcept(false) override;
+   Promise<std::size_t> Read(std::span<char> buffer) noexcept(false) override;
 
    /**
     * @brief Write all bytes.
@@ -228,7 +228,7 @@ public:
     * @throws TransportError with `ErrorCode::STOPPED` when the transport is stopped.
     * @throws std::system_error when the socket reports an error.
     */
-   WPromise<void> Write(std::span<char const> data) noexcept(false) override;
+   Promise<void> Write(std::span<char const> data) noexcept(false) override;
 
    /**
     * @brief Write every part with gathered sends.
@@ -240,7 +240,7 @@ public:
     * @throws TransportError with `ErrorCode::STOPPED` when the transport is stopped.
     * @throws std::system_error when the socket reports an error.
     */
-   WPromise<void> WriteMany(std::span<std::span<char const> const> parts) noexcept(false) override;
+   Promise<void> WriteMany(std::span<std::span<char const> const> parts) noexcept(false) override;
 
    /** @brief Bound following reads by one absolute deadline; zero clears it. */
    void SetReadDeadline(Duration budget) noexcept override;
@@ -285,7 +285,7 @@ public:
     *
     * @return A promise resolved with the bytes read, or an empty string on end of stream.
     */
-   [[nodiscard]] WPromise<std::string> ReadString() noexcept(false) override;
+   [[nodiscard]] Promise<std::string> ReadString() noexcept(false) override;
 
 private:
    /**

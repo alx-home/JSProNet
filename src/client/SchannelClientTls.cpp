@@ -73,7 +73,7 @@ SchannelClientTlsEngine::SchannelClientTlsEngine(SchannelClientConfig config) {
 
 SchannelClientTlsEngine::~SchannelClientTlsEngine() = default;
 
-WPromise<ClientTlsResult>
+Promise<ClientTlsResult>
 SchannelClientTlsEngine::Wrap(
   ClientTlsParams             params,
   std::shared_ptr<ITransport> inner,
@@ -81,13 +81,13 @@ SchannelClientTlsEngine::Wrap(
   Timeouts                    timeouts
 ) noexcept(false) {
    if (!impl_ || !impl_->credentials_) {
-      return WPromise<ClientTlsResult>::template Reject<TransportError>(
+      return Promise<ClientTlsResult>::template Reject<TransportError>(
         ErrorCode::UNSUPPORTED, "Schannel TLS backend is not built in this configuration"
       );
    }
 
    auto impl = impl_;
-   return WPromise<ClientTlsResult>{
+   return Promise<ClientTlsResult>{
      [impl, params = std::move(params), inner = std::move(inner), limits, timeouts]() mutable
        -> Promise<ClientTlsResult> {
         if (!inner) {
@@ -138,14 +138,14 @@ SchannelClientTlsEngine::SchannelClientTlsEngine(SchannelClientConfig) {
 
 SchannelClientTlsEngine::~SchannelClientTlsEngine() = default;
 
-WPromise<ClientTlsResult>
+Promise<ClientTlsResult>
 SchannelClientTlsEngine::Wrap(
   ClientTlsParams,
   std::shared_ptr<ITransport>,
   Limits,
   Timeouts
 ) noexcept(false) {
-   return WPromise<ClientTlsResult>::template Reject<TransportError>(
+   return Promise<ClientTlsResult>::template Reject<TransportError>(
      ErrorCode::UNSUPPORTED, "Schannel TLS backend is not built in this configuration"
    );
 }

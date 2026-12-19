@@ -135,7 +135,7 @@ OpenSslClientTlsEngine::OpenSslClientTlsEngine(OpenSslClientConfig config) {
 
 OpenSslClientTlsEngine::~OpenSslClientTlsEngine() = default;
 
-WPromise<ClientTlsResult>
+Promise<ClientTlsResult>
 OpenSslClientTlsEngine::Wrap(
   ClientTlsParams             params,
   std::shared_ptr<ITransport> inner,
@@ -144,13 +144,13 @@ OpenSslClientTlsEngine::Wrap(
 ) noexcept(false) {
 #   if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
    if (!impl_ || impl_->ctx_ == nullptr) {
-      return WPromise<ClientTlsResult>::template Reject<TransportError>(
+      return Promise<ClientTlsResult>::template Reject<TransportError>(
         ErrorCode::UNSUPPORTED, "OpenSSL TLS backend is not built in this configuration"
       );
    }
 
    auto impl = impl_;
-   return WPromise<ClientTlsResult>{
+   return Promise<ClientTlsResult>{
      [impl, params = std::move(params), inner = std::move(inner), limits, timeouts]() mutable
        -> Promise<ClientTlsResult> {
         auto plain = std::dynamic_pointer_cast<PlainTransport>(inner);
@@ -241,7 +241,7 @@ OpenSslClientTlsEngine::Wrap(
    static_cast<void>(inner);
    static_cast<void>(limits);
    static_cast<void>(timeouts);
-   return WPromise<ClientTlsResult>::template Reject<TransportError>(
+   return Promise<ClientTlsResult>::template Reject<TransportError>(
      ErrorCode::UNSUPPORTED, "OpenSSL TLS backend is not built in this configuration"
    );
 #   endif
@@ -268,14 +268,14 @@ OpenSslClientTlsEngine::OpenSslClientTlsEngine(OpenSslClientConfig) {
 
 OpenSslClientTlsEngine::~OpenSslClientTlsEngine() = default;
 
-WPromise<ClientTlsResult>
+Promise<ClientTlsResult>
 OpenSslClientTlsEngine::Wrap(
   ClientTlsParams,
   std::shared_ptr<ITransport>,
   Limits,
   Timeouts
 ) noexcept(false) {
-   return WPromise<ClientTlsResult>::template Reject<TransportError>(
+   return Promise<ClientTlsResult>::template Reject<TransportError>(
      ErrorCode::UNSUPPORTED, "OpenSSL TLS backend is not built in this configuration"
    );
 }

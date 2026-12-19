@@ -67,7 +67,7 @@ public:
    ~SchannelTlsEngine() override;
 
    /** @brief Perform the Schannel server handshake and return the encrypting transport. */
-   WPromise<std::shared_ptr<ITransport>> Wrap(
+   Promise<std::shared_ptr<ITransport>> Wrap(
      SocketReadiness& readiness,
      NativeSocket     socket,
      Limits           limits,

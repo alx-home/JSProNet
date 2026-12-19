@@ -378,7 +378,7 @@ SendAll(transport::NativeSocket socket, std::string_view data) {
 void
 RunExchange(
   transport::Server&           server,
-  WPromise<void> const&        running,
+  Promise<void> const&         running,
   Client&                      client,
   std::function<bool()> const& done
 ) {

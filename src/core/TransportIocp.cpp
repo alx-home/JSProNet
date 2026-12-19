@@ -101,7 +101,7 @@ public:
    IocpTransport(IocpTransport const&)            = delete;
    IocpTransport& operator=(IocpTransport const&) = delete;
 
-   WPromise<std::size_t> Read(std::span<char> buffer) noexcept(false) override {
+   Promise<std::size_t> Read(std::span<char> buffer) noexcept(false) override {
       if (stopped_.load()) {
          throw TransportError{ErrorCode::STOPPED, "Socket is stopped"};
       }
@@ -109,25 +109,25 @@ public:
       // The coroutine holds the transport for as long as the operation is in flight. That is not
       // bookkeeping: a posted read writes into `read_buffer_`, so destroying the transport while it
       // is pending hands the kernel freed memory.
-      return WPromise<std::size_t>{[self = shared_from_this(), buffer]() {
+      return Promise<std::size_t>{[self = shared_from_this(), buffer]() {
          return ReadImpl(self, buffer);
       }};
    }
 
-   WPromise<std::string> ReadString() noexcept(false) override {
-      return WPromise<std::string>{[self = shared_from_this()]() {
+   Promise<std::string> ReadString() noexcept(false) override {
+      return Promise<std::string>{[self = shared_from_this()]() {
          return ReadStringImpl(self);
       }};
    }
 
-   WPromise<void> Write(std::span<char const> data) noexcept(false) override {
-      return WPromise<void>{[self = shared_from_this(), data]() {
+   Promise<void> Write(std::span<char const> data) noexcept(false) override {
+      return Promise<void>{[self = shared_from_this(), data]() {
          return WriteAllImpl(self, std::vector<std::span<char const>>{data});
       }};
    }
 
-   WPromise<void> WriteMany(std::span<std::span<char const> const> parts) noexcept(false) override {
-      return WPromise<void>{[self = shared_from_this(), parts]() {
+   Promise<void> WriteMany(std::span<std::span<char const> const> parts) noexcept(false) override {
+      return Promise<void>{[self = shared_from_this(), parts]() {
          return WriteAllImpl(self, std::vector<std::span<char const>>{parts.begin(), parts.end()});
       }};
    }
@@ -170,7 +170,7 @@ private:
     *
     * @return A handle resolved with the number of bytes transferred.
     */
-   WPromise<std::size_t> Post(
+   Promise<std::size_t> Post(
      IoKind                                    kind,
      std::span<char>                           buffer,
      std::vector<std::span<char const>> const& buffers,

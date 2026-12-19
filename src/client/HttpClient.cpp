@@ -229,7 +229,7 @@ ReadHttp1MessageImpl(
    co_return parser.Response();
 }
 
-WPromise<HttpResponseMessage>
+Promise<HttpResponseMessage>
 ReadHttp1Message(
   AsyncSocket&    socket,
   Limits const&   limits,
@@ -237,7 +237,7 @@ ReadHttp1Message(
   bool            head_request,
   bool&           had_leftover
 ) {
-   return WPromise<HttpResponseMessage>{
+   return Promise<HttpResponseMessage>{
      [&socket, &limits, &timeouts, head_request, &had_leftover]() {
         return ReadHttp1MessageImpl(socket, limits, timeouts, head_request, had_leftover);
      }
@@ -320,9 +320,9 @@ public:
 
    ~Impl() { Stop(); }
 
-   WPromise<HttpClientResponse> Send(HttpClientRequest request) {
-      return WPromise<HttpClientResponse>{[self    = shared_from_this(),
-                                           request = std::move(request)]() mutable {
+   Promise<HttpClientResponse> Send(HttpClientRequest request) {
+      return Promise<HttpClientResponse>{[self    = shared_from_this(),
+                                          request = std::move(request)]() mutable {
          return self->SendRequestImpl(std::move(request));
       }};
    }
@@ -339,8 +339,8 @@ private:
 
    void ApplyDecoding(HttpClientResponse& response) const;
 
-   WPromise<Dialed> Dial(Url url, std::vector<std::string> alpn) {
-      return WPromise<Dialed>{
+   Promise<Dialed> Dial(Url url, std::vector<std::string> alpn) {
+      return Promise<Dialed>{
         [self = shared_from_this(), url = std::move(url), alpn = std::move(alpn)]() mutable {
            return self->DialImpl(std::move(url), std::move(alpn));
         }
@@ -389,9 +389,9 @@ private:
       }
    }
 
-   WPromise<std::shared_ptr<Http2ClientConnection>> DialH2(Url url) {
-      return WPromise<std::shared_ptr<Http2ClientConnection>>{[self = shared_from_this(),
-                                                               url  = std::move(url)]() mutable {
+   Promise<std::shared_ptr<Http2ClientConnection>> DialH2(Url url) {
+      return Promise<std::shared_ptr<Http2ClientConnection>>{[self = shared_from_this(),
+                                                              url  = std::move(url)]() mutable {
          return self->DialH2Impl(std::move(url));
       }};
    }
@@ -404,9 +404,9 @@ private:
       );
    }
 
-   WPromise<std::shared_ptr<Http2ClientConnection>>
+   Promise<std::shared_ptr<Http2ClientConnection>>
    GetOrCreateH2Prior(Url const& url, std::string const& origin) {
-      return WPromise<std::shared_ptr<Http2ClientConnection>>{
+      return Promise<std::shared_ptr<Http2ClientConnection>>{
         [self = shared_from_this(), url, origin]() {
            return self->GetOrCreateH2PriorImpl(url, origin);
         }
@@ -464,19 +464,19 @@ private:
       return response;
    }
 
-   WPromise<HttpClientResponse> SendHttp2WithRetry(
+   Promise<HttpClientResponse> SendHttp2WithRetry(
      Url                                    url,
      HttpClientRequest                      request,
      bool                                   strip_credentials,
      std::shared_ptr<Http2ClientConnection> connection,
      std::string                            origin
    ) {
-      return WPromise<HttpClientResponse>{[self    = shared_from_this(),
-                                           url     = std::move(url),
-                                           request = std::move(request),
-                                           strip_credentials,
-                                           connection = std::move(connection),
-                                           origin     = std::move(origin)]() mutable {
+      return Promise<HttpClientResponse>{[self    = shared_from_this(),
+                                          url     = std::move(url),
+                                          request = std::move(request),
+                                          strip_credentials,
+                                          connection = std::move(connection),
+                                          origin     = std::move(origin)]() mutable {
          return self->SendHttp2WithRetryImpl(
            std::move(url),
            std::move(request),
@@ -496,15 +496,15 @@ private:
    );
 #endif
 
-   WPromise<H1Result> ExchangeHttp1(
+   Promise<H1Result> ExchangeHttp1(
      std::shared_ptr<Http1Connection> connection,
      HttpClientRequest const&         request,
      bool                             strip_credentials
    ) {
-      return WPromise<H1Result>{[self       = shared_from_this(),
-                                 connection = std::move(connection),
-                                 request    = request,
-                                 strip_credentials]() mutable {
+      return Promise<H1Result>{[self       = shared_from_this(),
+                                connection = std::move(connection),
+                                request    = request,
+                                strip_credentials]() mutable {
          return self->ExchangeHttp1Impl(
            std::move(connection), std::move(request), strip_credentials
          );
@@ -558,7 +558,7 @@ private:
       }
    }
 
-   WPromise<HttpClientResponse> SendHttp1OnExisting(
+   Promise<HttpClientResponse> SendHttp1OnExisting(
      std::shared_ptr<Http1Connection> connection,
      Url                              url,
      HttpClientRequest                request,
@@ -566,13 +566,13 @@ private:
      bool                             reused,
      std::string const&               origin
    ) {
-      return WPromise<HttpClientResponse>{[self       = shared_from_this(),
-                                           connection = std::move(connection),
-                                           url        = std::move(url),
-                                           request    = std::move(request),
-                                           strip_credentials,
-                                           reused,
-                                           origin = std::string{origin}]() mutable {
+      return Promise<HttpClientResponse>{[self       = shared_from_this(),
+                                          connection = std::move(connection),
+                                          url        = std::move(url),
+                                          request    = std::move(request),
+                                          strip_credentials,
+                                          reused,
+                                          origin = std::string{origin}]() mutable {
          return self->SendHttp1OnExistingImpl(
            std::move(connection),
            std::move(url),
@@ -593,13 +593,13 @@ private:
      std::string                      origin
    );
 
-   WPromise<HttpClientResponse>
+   Promise<HttpClientResponse>
    SendHttp1(Url url, HttpClientRequest request, bool strip_credentials, bool allow_idle) {
-      return WPromise<HttpClientResponse>{[self    = shared_from_this(),
-                                           url     = std::move(url),
-                                           request = std::move(request),
-                                           strip_credentials,
-                                           allow_idle]() mutable {
+      return Promise<HttpClientResponse>{[self    = shared_from_this(),
+                                          url     = std::move(url),
+                                          request = std::move(request),
+                                          strip_credentials,
+                                          allow_idle]() mutable {
          return self->SendHttp1Impl(
            std::move(url), std::move(request), strip_credentials, allow_idle
          );
@@ -625,12 +625,12 @@ private:
       );
    }
 
-   WPromise<HttpClientResponse>
+   Promise<HttpClientResponse>
    SendSingle(Url url, HttpClientRequest request, bool strip_credentials) {
-      return WPromise<HttpClientResponse>{[self    = shared_from_this(),
-                                           url     = std::move(url),
-                                           request = std::move(request),
-                                           strip_credentials]() mutable {
+      return Promise<HttpClientResponse>{[self    = shared_from_this(),
+                                          url     = std::move(url),
+                                          request = std::move(request),
+                                          strip_credentials]() mutable {
          return self->SendSingleImpl(std::move(url), std::move(request), strip_credentials);
       }};
    }
@@ -1037,12 +1037,12 @@ HttpClient::~HttpClient() {
    }
 }
 
-WPromise<HttpClientResponse>
+Promise<HttpClientResponse>
 HttpClient::Send(HttpClientRequest request) {
    return impl_->Send(std::move(request));
 }
 
-WPromise<HttpClientResponse>
+Promise<HttpClientResponse>
 HttpClient::Get(Url url) {
    HttpClientRequest request{};
    request.method_ = Method::GET;
@@ -1050,7 +1050,7 @@ HttpClient::Get(Url url) {
    return Send(std::move(request));
 }
 
-WPromise<HttpClientResponse>
+Promise<HttpClientResponse>
 HttpClient::Post(Url url, std::string body, std::string content_type) {
    HttpClientRequest request{};
    request.method_ = Method::POST;

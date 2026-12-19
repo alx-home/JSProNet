@@ -76,7 +76,7 @@ using Http2RequestHandler = std::function<HttpResponse(HttpRequest const&)>;
  * still running, answers are submitted as they arrive, and a handler that rejects is answered with
  * `500 Internal Server Error` without disturbing the other streams.
  */
-using Http2AsyncRequestHandler = std::function<WPromise<HttpResponse>(HttpRequest const&)>;
+using Http2AsyncRequestHandler = std::function<Promise<HttpResponse>(HttpRequest const&)>;
 
 /**
  * @brief Serve one cleartext HTTP/2 connection until it closes.
@@ -96,7 +96,7 @@ using Http2AsyncRequestHandler = std::function<WPromise<HttpResponse>(HttpReques
  *
  * @return A promise resolved when the connection is finished.
  */
-[[nodiscard]] WPromise<void> ServeHttp2(
+[[nodiscard]] Promise<void> ServeHttp2(
   std::shared_ptr<AsyncSocket>                                 socket,
   Http2RequestHandler                                          handler,
   Limits                                                       limits,
@@ -122,7 +122,7 @@ using Http2AsyncRequestHandler = std::function<WPromise<HttpResponse>(HttpReques
  *
  * @return A promise resolved when the connection is finished.
  */
-[[nodiscard]] WPromise<void> ServeHttp2(
+[[nodiscard]] Promise<void> ServeHttp2(
   std::shared_ptr<AsyncSocket>                                 socket,
   Http2AsyncRequestHandler                                     handler,
   Limits                                                       limits,

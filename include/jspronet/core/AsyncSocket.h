@@ -89,7 +89,7 @@ public:
     *
     * @note Only one read may be outstanding at a time.
     */
-   [[nodiscard]] WPromise<std::string> Read();
+   [[nodiscard]] Promise<std::string> Read();
    /**
     * @brief Write all bytes asynchronously, waiting for writable readiness as necessary.
     *
@@ -99,7 +99,7 @@ public:
     *
     * @note Only one write may be outstanding at a time.
     */
-   [[nodiscard]] WPromise<void> Write(std::string data);
+   [[nodiscard]] Promise<void> Write(std::string data);
    /**
     * @brief Write several buffers as one stream, coalescing them into one send where possible.
     *
@@ -112,7 +112,7 @@ public:
     *
     * @note Only one write may be outstanding at a time, and only one of `Write`/`WriteMany`.
     */
-   [[nodiscard]] WPromise<void> WriteMany(std::vector<std::string> parts);
+   [[nodiscard]] Promise<void> WriteMany(std::vector<std::string> parts);
 
    /**
     * @brief Bound every following read by one overall deadline rather than one per stall.

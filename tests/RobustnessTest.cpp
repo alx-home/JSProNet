@@ -172,17 +172,17 @@ public:
 /** @brief A transport that does nothing; the seam tests only need an identity and a byte count. */
 class IdleTransport final : public transport::ITransport {
 public:
-   WPromise<std::size_t> Read(std::span<char>) noexcept(false) override {
-      return WPromise<std::size_t>::Resolve(0);
+   Promise<std::size_t> Read(std::span<char>) noexcept(false) override {
+      return Promise<std::size_t>::Resolve(0);
    }
 
-   WPromise<std::string> ReadString() noexcept(false) override {
-      return WPromise<std::string>::Resolve(std::string{});
+   Promise<std::string> ReadString() noexcept(false) override {
+      return Promise<std::string>::Resolve(std::string{});
    }
 
-   WPromise<void> Write(std::span<char const> data) noexcept(false) override {
+   Promise<void> Write(std::span<char const> data) noexcept(false) override {
       written_ += data.size();
-      return WPromise<void>::Resolve();
+      return Promise<void>::Resolve();
    }
 
    void               Stop() noexcept override {}
@@ -539,8 +539,8 @@ TEST_CASE("Server enforces its timeouts and body limit against slow HTTP/1.1 pee
    // If an assertion below fails, Catch2 aborts the test case and this guard still stops the
    // server, so a failure reports quickly instead of hanging in the run handle's destructor.
    struct Shutdown {
-      transport::Server&    server_;
-      WPromise<void> const& running_;
+      transport::Server&   server_;
+      Promise<void> const& running_;
       ~Shutdown() {
          server_.Stop();
          running_.WaitDone();
@@ -671,7 +671,7 @@ TEST_CASE(
       pair = std::make_unique<Pair>();
    }
 
-   std::vector<WPromise<void>> waits{};
+   std::vector<Promise<void>> waits{};
    waits.reserve(COUNT + 1);
    for (std::size_t i = 0; i < COUNT; ++i) {
       waits.push_back(readiness.Wait(
@@ -695,7 +695,7 @@ TEST_CASE(
 
    auto const started = std::chrono::steady_clock::now();
    auto const allDone = [&] {
-      return std::ranges::all_of(waits, [](WPromise<void> const& wait) {
+      return std::ranges::all_of(waits, [](Promise<void> const& wait) {
          return wait.Done();
       });
    };
@@ -1630,23 +1630,23 @@ TEST_CASE("A custom TLS engine can replace the transport for every connection", 
          : inner_{std::move(inner)}
          , bytes_{std::move(bytes)} {}
 
-      WPromise<std::size_t> Read(std::span<char> buffer) override { return inner_->Read(buffer); }
+      Promise<std::size_t> Read(std::span<char> buffer) override { return inner_->Read(buffer); }
 
-      WPromise<std::string> ReadString() override {
+      Promise<std::string> ReadString() override {
          auto task = [self = shared_from_this()]() -> Promise<std::string> {
             auto text = co_await self->inner_->ReadString();
             *self->bytes_ += text.size();
             co_return text;
          };
-         return WPromise<std::string>{std::move(task)};
+         return Promise<std::string>{std::move(task)};
       }
 
-      WPromise<void> Write(std::span<char const> data) override {
+      Promise<void> Write(std::span<char const> data) override {
          auto task = [self = shared_from_this(), data]() -> Promise<void> {
             *self->bytes_ += data.size();
             co_await self->inner_->Write(data);
          };
-         return WPromise<void>{std::move(task)};
+         return Promise<void>{std::move(task)};
       }
 
       void               Stop() noexcept override { inner_->Stop(); }
@@ -1662,7 +1662,7 @@ TEST_CASE("A custom TLS engine can replace the transport for every connection", 
       explicit RecordingEngine(std::shared_ptr<std::atomic<std::size_t>> bytes)
          : bytes_{std::move(bytes)} {}
 
-      WPromise<std::shared_ptr<transport::ITransport>> Wrap(
+      Promise<std::shared_ptr<transport::ITransport>> Wrap(
         transport::SocketReadiness& readiness,
         transport::NativeSocket     socket,
         transport::Limits           limits,
@@ -1674,7 +1674,7 @@ TEST_CASE("A custom TLS engine can replace the transport for every connection", 
             co_return std::make_shared<RecordingTransport>(std::move(inner), bytes);
          };
 
-         return WPromise<std::shared_ptr<transport::ITransport>>{std::move(task)};
+         return Promise<std::shared_ptr<transport::ITransport>>{std::move(task)};
       }
 
       /**
@@ -1684,12 +1684,12 @@ TEST_CASE("A custom TLS engine can replace the transport for every connection", 
        * the readiness form gets the default, which rejects - deliberately, so a secured server
        * never silently serves plaintext.
        */
-      WPromise<std::shared_ptr<transport::ITransport>> Wrap(
+      Promise<std::shared_ptr<transport::ITransport>> Wrap(
         std::shared_ptr<transport::ITransport> inner,
         transport::Limits,
         transport::Timeouts
       ) noexcept(false) override {
-         return WPromise<std::shared_ptr<transport::ITransport>>::Resolve(
+         return Promise<std::shared_ptr<transport::ITransport>>::Resolve(
            std::make_shared<RecordingTransport>(std::move(inner), bytes_)
          );
       }
@@ -2024,7 +2024,7 @@ TEST_CASE("Stop closes live connections and body reads are handed over once", "[
    server->OnUpgrade(
      [&upgraded](transport::Server::Request const&, std::shared_ptr<transport::AsyncSocket>) {
         upgraded = true;
-        return WPromise<void>::Resolve();
+        return Promise<void>::Resolve();
      }
    );
    server->OnExpect([&expected](transport::HttpRequest const&) {
@@ -2103,7 +2103,7 @@ TEST_CASE("An upgrade handler owns the stream and its messages reach only it", "
                        transport::Server::Request const&       request,
                        std::shared_ptr<transport::AsyncSocket> socket
                      ) {
-      return WPromise<void>{[raw = request.Raw(), socket, &received, &finished]() -> Promise<void> {
+      return Promise<void>{[raw = request.Raw(), socket, &received, &finished]() -> Promise<void> {
          auto stream = co_await transport::WebSocketStream::Accept(socket, raw);
          while (auto message = co_await stream->Read()) {
             ++received;
@@ -2690,7 +2690,7 @@ TEST_CASE("A cross-site WebSocket upgrade is refused", "[server]") {
    server->OnUpgrade(
      [&upgraded](transport::Server::Request const&, std::shared_ptr<transport::AsyncSocket>) {
         upgraded = true;
-        return WPromise<void>::Resolve();
+        return Promise<void>::Resolve();
      }
    );
 
@@ -3061,7 +3061,7 @@ TEST_CASE("WebSocket origin checks accept only what they are configured to", "[s
                           std::shared_ptr<transport::AsyncSocket> socket
                         ) {
          upgraded = true;
-         return WPromise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
+         return Promise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
             static_cast<void>(co_await transport::WebSocketStream::Accept(socket, raw));
          }};
       });
@@ -3373,8 +3373,8 @@ TEST_CASE("A shed connection does not release the slot it never held", "[server]
    // If an assertion below fails, Catch2 unwinds the test case while the server still runs and the
    // run handle's destructor would wait for a loop that never ends. Stop it on scope exit instead.
    struct Shutdown {
-      transport::Server&    server_;
-      WPromise<void> const& running_;
+      transport::Server&   server_;
+      Promise<void> const& running_;
       ~Shutdown() {
          server_.Stop();
          running_.WaitDone();
@@ -3473,8 +3473,8 @@ TEST_CASE("Over-limit refusals beyond the pending cap are dropped and counted", 
    auto const running = server->Run();
 
    struct Shutdown {
-      transport::Server&    server_;
-      WPromise<void> const& running_;
+      transport::Server&   server_;
+      Promise<void> const& running_;
       ~Shutdown() {
          server_.Stop();
          running_.WaitDone();

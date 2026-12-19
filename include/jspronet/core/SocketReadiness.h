@@ -110,7 +110,7 @@ public:
     *
     * @note Readiness is a hint; the subsequent I/O operation can still return would-block.
     */
-   [[nodiscard]] WPromise<void> Wait(NativeSocket socket, Event event) noexcept(false);
+   [[nodiscard]] Promise<void> Wait(NativeSocket socket, Event event) noexcept(false);
 
    /**
     * @brief Wait for readiness, rejecting if it does not arrive before a deadline.
@@ -126,7 +126,7 @@ public:
     *
     * @throws std::bad_alloc if the wait cannot be registered.
     */
-   [[nodiscard]] WPromise<void> Wait(
+   [[nodiscard]] Promise<void> Wait(
      NativeSocket                          socket,
      Event                                 event,
      std::chrono::steady_clock::time_point deadline

@@ -220,7 +220,7 @@ public:
     * @note `EXHAUSTED` still grows the back-off; the caller decides whether to sleep or to stop
     *       accepting until connections close.
     */
-   [[nodiscard]] WPromise<AcceptResult> WaitNext() noexcept(false);
+   [[nodiscard]] Promise<AcceptResult> WaitNext() noexcept(false);
 
    /**
     * @brief How long the loop should wait before retrying after `EXHAUSTED`.

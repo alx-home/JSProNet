@@ -59,14 +59,14 @@ public:
     *
     * @param config PEM files to load.
     *
-    * @throws TransportError with `ErrorCode::TLS` or `ErrorCode::UNSUPPORTED` when the configuration
-    *         cannot be loaded or the backend is not built.
+    * @throws TransportError with `ErrorCode::TLS` or `ErrorCode::UNSUPPORTED` when the
+    * configuration cannot be loaded or the backend is not built.
     */
    explicit OpenSslTlsEngine(OpenSslServerConfig config) noexcept(false);
    ~OpenSslTlsEngine() override;
 
    /** @brief Perform the TLS server handshake and return the encrypting transport. */
-   WPromise<std::shared_ptr<ITransport>> Wrap(
+   Promise<std::shared_ptr<ITransport>> Wrap(
      SocketReadiness& readiness,
      NativeSocket     socket,
      Limits           limits,
@@ -82,6 +82,8 @@ private:
 };
 
 /** @brief Create an OpenSSL server TLS engine from PEM files. */
-[[nodiscard]] std::shared_ptr<ITlsEngine> MakeOpenSslTlsEngine(OpenSslServerConfig config) noexcept(false);
+[[nodiscard]] std::shared_ptr<ITlsEngine> MakeOpenSslTlsEngine(OpenSslServerConfig config) noexcept(
+  false
+);
 
 }  // namespace transport

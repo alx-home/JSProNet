@@ -104,7 +104,7 @@ MakeTransport(
 /** @brief Wait for a promise with a bound, so a regression fails instead of hanging. */
 template <class T>
 bool
-DoneWithin(WPromise<T> const& promise, std::chrono::milliseconds budget = 10s) {
+DoneWithin(Promise<T> const& promise, std::chrono::milliseconds budget = 10s) {
    auto const deadline = std::chrono::steady_clock::now() + budget;
    while (!promise.Done() && std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);

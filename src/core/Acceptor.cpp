@@ -493,7 +493,7 @@ Acceptor::Connections() const noexcept {
    return state->connections_;
 }
 
-WPromise<AcceptResult>
+Promise<AcceptResult>
 Acceptor::WaitNext() noexcept(false) {
    auto impl = [this]() -> Promise<AcceptResult> {
       if (Stopped()) {
@@ -524,7 +524,7 @@ Acceptor::WaitNext() noexcept(false) {
       co_return Next();
    };
 
-   return WPromise<AcceptResult>{std::move(impl)};
+   return Promise<AcceptResult>{std::move(impl)};
 }
 
 }  // namespace transport

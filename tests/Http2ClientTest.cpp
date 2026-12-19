@@ -70,7 +70,7 @@ using Clock = std::chrono::steady_clock;
 
 template <typename T>
 T
-ValueOf(WPromise<T>& promise) {
+ValueOf(Promise<T>& promise) {
    auto const deadline = Clock::now() + 5000ms;
    while (!promise.Done() && Clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
@@ -84,7 +84,7 @@ ValueOf(WPromise<T>& promise) {
 
 template <typename T>
 transport::TransportError
-ErrorOf(WPromise<T>& promise) {
+ErrorOf(Promise<T>& promise) {
    auto const deadline = Clock::now() + 5000ms;
    while (!promise.Done() && Clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
@@ -99,8 +99,8 @@ ErrorOf(WPromise<T>& promise) {
 }
 
 struct ServerGuard {
-   transport::Server&    server_;
-   WPromise<void> const& running_;
+   transport::Server&   server_;
+   Promise<void> const& running_;
    ~ServerGuard() {
       server_.Stop();
       running_.WaitDone();
@@ -112,7 +112,7 @@ public:
    explicit FakeTlsEngine(std::string negotiated)
       : negotiated_{std::move(negotiated)} {}
 
-   WPromise<transport::ClientTlsResult> Wrap(
+   Promise<transport::ClientTlsResult> Wrap(
      transport::ClientTlsParams             params,
      std::shared_ptr<transport::ITransport> inner,
      transport::Limits,
@@ -123,7 +123,7 @@ public:
          server_name_ = params.server_name_;
          alpn_        = params.alpn_protocols_;
       }
-      return WPromise<transport::ClientTlsResult>::Resolve(
+      return Promise<transport::ClientTlsResult>::Resolve(
         transport::ClientTlsResult{.transport_ = std::move(inner), .negotiated_alpn_ = negotiated_}
       );
    }
@@ -334,15 +334,16 @@ WaitForClientHeaders(transport::NativeSocket socket) {
 
 void
 WaitForSocketDrain(transport::NativeSocket socket) {
-   char chunk[4096];
+   char       chunk[4096];
    auto const deadline = Clock::now() + 500ms;
    while (Clock::now() < deadline) {
       auto const count = recv(socket, chunk, sizeof(chunk), 0);
       if (count > 0) {
          continue;
       }
-      if (count == 0
-          || !transport::SocketPlatform::WouldBlock(transport::SocketPlatform::LastError())) {
+      if (
+        count == 0 || !transport::SocketPlatform::WouldBlock(transport::SocketPlatform::LastError())
+      ) {
          return;
       }
       std::this_thread::sleep_for(1ms);
@@ -354,13 +355,13 @@ public:
    explicit RawH2Server(std::function<void(transport::NativeSocket)> handler) {
       listener_ = transport::SocketPlatform::Listen(0);
       sockaddr_in address{};
-#ifdef _WIN32
+#   ifdef _WIN32
       int length = sizeof(address);
-#else
+#   else
       socklen_t length = sizeof(address);
-#endif
+#   endif
       REQUIRE(getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &length) == 0);
-      port_ = ntohs(address.sin_port);
+      port_   = ntohs(address.sin_port);
       thread_ = std::thread{[this, handler = std::move(handler)] {
          transport::NativeSocket client = transport::SocketPlatform::INVALID;
          for (int attempt = 0; attempt < 5000; ++attempt) {
@@ -427,15 +428,24 @@ TEST_CASE("Http2ClientConnection handles status changes, stream errors and shutd
       RawH2Server server{[&](transport::NativeSocket socket) {
          WaitForClientHeaders(socket);
          std::string out{SETTINGS};
-         out += H2Frame(1, 0x4, 1, std::string{"\x08\x03" "100", 5});
+         out += H2Frame(
+           1,
+           0x4,
+           1,
+           std::string{
+             "\x08\x03"
+             "100",
+             5
+           }
+         );
          out += H2Frame(1, 0x5, 1, std::string{"\x88", 1});
          RawSendAll(socket, out);
          WaitForSocketDrain(socket);
       }};
-      auto connection =
+      auto        connection =
         transport::Http2ClientConnection::Create(OpenH2Socket(readiness, server.Port()));
-      auto request = SimpleRequest();
-      auto promise = connection->Request(request);
+      auto       request  = SimpleRequest();
+      auto       promise  = connection->Request(request);
       auto const response = ValueOf(promise);
       REQUIRE(response.status_code_ == 200);
       connection->Close();
@@ -446,11 +456,20 @@ TEST_CASE("Http2ClientConnection handles status changes, stream errors and shutd
       RawH2Server server{[&](transport::NativeSocket socket) {
          WaitForClientHeaders(socket);
          std::string out{SETTINGS};
-         out += H2Frame(1, 0x5, 1, std::string{"\x08\x03" "abc", 5});
+         out += H2Frame(
+           1,
+           0x5,
+           1,
+           std::string{
+             "\x08\x03"
+             "abc",
+             5
+           }
+         );
          RawSendAll(socket, out);
          WaitForSocketDrain(socket);
       }};
-      auto connection =
+      auto        connection =
         transport::Http2ClientConnection::Create(OpenH2Socket(readiness, server.Port()));
       auto request = SimpleRequest();
       auto promise = connection->Request(request);
@@ -463,12 +482,21 @@ TEST_CASE("Http2ClientConnection handles status changes, stream errors and shutd
       RawH2Server server{[&](transport::NativeSocket socket) {
          WaitForClientHeaders(socket);
          std::string out{SETTINGS};
-         out += H2Frame(7, 0, 0, std::string{"\x00\x00\x00\x01" "\x00\x00\x00\x00", 8});
+         out += H2Frame(
+           7,
+           0,
+           0,
+           std::string{
+             "\x00\x00\x00\x01"
+             "\x00\x00\x00\x00",
+             8
+           }
+         );
          out += H2Frame(3, 0, 1, std::string{"\x00\x00\x00\x08", 4});
          RawSendAll(socket, out);
          WaitForSocketDrain(socket);
       }};
-      auto connection =
+      auto        connection =
         transport::Http2ClientConnection::Create(OpenH2Socket(readiness, server.Port()));
       auto request = SimpleRequest();
       auto promise = connection->Request(request);
@@ -483,7 +511,7 @@ TEST_CASE("Http2ClientConnection handles status changes, stream errors and shutd
          WaitForClientHeaders(socket);
          std::this_thread::sleep_for(20ms);
       }};
-      auto connection =
+      auto        connection =
         transport::Http2ClientConnection::Create(OpenH2Socket(readiness, server.Port()));
       auto request = SimpleRequest();
       auto promise = connection->Request(request);
@@ -496,7 +524,7 @@ TEST_CASE("Http2ClientConnection handles status changes, stream errors and shutd
          WaitForClientHeaders(socket);
          std::this_thread::sleep_for(50ms);
       }};
-      auto connection =
+      auto        connection =
         transport::Http2ClientConnection::Create(OpenH2Socket(readiness, server.Port()));
       connection->Close();
       connection->WaitClosed();
@@ -506,7 +534,7 @@ TEST_CASE("Http2ClientConnection handles status changes, stream errors and shutd
    }
 
    SECTION("response headers past the limit reject the stream") {
-      RawH2Server server{[&](transport::NativeSocket socket) {
+      RawH2Server       server{[&](transport::NativeSocket socket) {
          WaitForClientHeaders(socket);
          std::string payload{"\x88", 1};
          payload.push_back('\x00');
@@ -521,14 +549,14 @@ TEST_CASE("Http2ClientConnection handles status changes, stream errors and shutd
       }};
       transport::Limits limits{};
       limits.header_bytes_ = 32;
-      auto connection = transport::Http2ClientConnection::Create(
+      auto connection      = transport::Http2ClientConnection::Create(
         OpenH2Socket(readiness, server.Port()), limits, transport::Timeouts::Default()
       );
-      auto request = SimpleRequest();
-      auto promise = connection->Request(request);
+      auto       request      = SimpleRequest();
+      auto       promise      = connection->Request(request);
       auto const header_error = ErrorOf(promise);
-      bool const header_ok = header_error.Code() == transport::ErrorCode::TOO_LARGE
-                             || header_error.Code() == transport::ErrorCode::HTTP2;
+      bool const header_ok    = header_error.Code() == transport::ErrorCode::TOO_LARGE
+                                || header_error.Code() == transport::ErrorCode::HTTP2;
       REQUIRE(header_ok);
       connection->Close();
       connection->WaitClosed();
@@ -542,17 +570,17 @@ TEST_CASE("Http2ClientConnection handles status changes, stream errors and shutd
          RawSendAll(socket, out);
          WaitForSocketDrain(socket);
       }};
-      auto connection =
+      auto        connection =
         transport::Http2ClientConnection::Create(OpenH2Socket(readiness, server.Port()));
 
-      auto invalid   = SimpleRequest();
+      auto invalid = SimpleRequest();
       invalid.headers_.emplace_back("Bad\r\nName", "value");
       auto invalid_promise = connection->Request(invalid);
       REQUIRE(ErrorOf(invalid_promise).Code() == transport::ErrorCode::INVALID_HTTP);
 
-      auto unknown        = SimpleRequest();
-      unknown.method_     = transport::Method::UNKNOWN;
-      unknown.method_raw_ = "FOO";
+      auto unknown         = SimpleRequest();
+      unknown.method_      = transport::Method::UNKNOWN;
+      unknown.method_raw_  = "FOO";
       auto unknown_promise = connection->Request(unknown);
       REQUIRE(ValueOf(unknown_promise).status_code_ == 200);
 
@@ -564,7 +592,7 @@ TEST_CASE("Http2ClientConnection handles status changes, stream errors and shutd
 TEST_CASE("Http2ClientConnection treats an empty raw method as GET", "[http2]") {
    Pool<true, 2>              pool{"http2 client empty method test"};
    transport::SocketReadiness readiness{pool};
-   std::string const SETTINGS{"\x00\x00\x00\x04\x00\x00\x00\x00\x00", 9};
+   std::string const          SETTINGS{"\x00\x00\x00\x04\x00\x00\x00\x00\x00", 9};
 
    RawH2Server server{[&](transport::NativeSocket socket) {
       WaitForClientHeaders(socket);
@@ -573,11 +601,11 @@ TEST_CASE("Http2ClientConnection treats an empty raw method as GET", "[http2]") 
       RawSendAll(socket, out);
       WaitForSocketDrain(socket);
    }};
-   auto connection =
+   auto        connection =
      transport::Http2ClientConnection::Create(OpenH2Socket(readiness, server.Port()));
-   auto request       = SimpleRequest();
-   request.method_    = transport::Method::UNKNOWN;
-   auto promise       = connection->Request(request);
+   auto request    = SimpleRequest();
+   request.method_ = transport::Method::UNKNOWN;
+   auto promise    = connection->Request(request);
    REQUIRE(ValueOf(promise).status_code_ == 200);
    connection->Close();
    connection->WaitClosed();

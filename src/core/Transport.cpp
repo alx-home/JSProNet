@@ -121,19 +121,19 @@ PlainTransport::Stop() noexcept {
    readiness_.Cancel(socket_);
 }
 
-WPromise<std::size_t>
+Promise<std::size_t>
 PlainTransport::Read(std::span<char> buffer) noexcept(false) {
-   return WPromise<std::size_t>{[self = shared_from_this(), buffer]() {
+   return Promise<std::size_t>{[self = shared_from_this(), buffer]() {
       return ReadImpl(std::move(self), buffer);
    }};
 }
 
-WPromise<std::string>
+Promise<std::string>
 PlainTransport::ReadString() noexcept(false) {
    auto task = [self = shared_from_this()] {
       return ReadStringImpl(self);
    };
-   return WPromise<std::string>{std::move(task)};
+   return Promise<std::string>{std::move(task)};
 }
 
 Promise<std::string>
@@ -165,7 +165,7 @@ PlainTransport::SetReadDeadline(Duration budget) noexcept {
 Promise<std::size_t>
 PlainTransport::ReadImpl(std::shared_ptr<PlainTransport> self, std::span<char> buffer) {
    for (;;) {
-      std::optional<WPromise<void>> ready;
+      std::optional<Promise<void>> ready;
       {
          std::scoped_lock lock{self->mutex_};
          if (self->stopped_.load()) {
@@ -203,25 +203,25 @@ PlainTransport::ReadImpl(std::shared_ptr<PlainTransport> self, std::span<char> b
    }
 }
 
-WPromise<void>
+Promise<void>
 ITransport::WriteMany(std::span<std::span<char const> const> parts) noexcept(false) {
-   return WPromise<void>{[this, parts]() -> Promise<void> {
+   return Promise<void>{[this, parts]() -> Promise<void> {
       for (auto const& part : parts) {
          co_await Write(part);
       }
    }};
 }
 
-WPromise<void>
+Promise<void>
 PlainTransport::Write(std::span<char const> data) noexcept(false) {
-   return WPromise<void>{[self = shared_from_this(), data]() {
+   return Promise<void>{[self = shared_from_this(), data]() {
       return WriteImpl(std::move(self), data);
    }};
 }
 
-WPromise<void>
+Promise<void>
 PlainTransport::WriteMany(std::span<std::span<char const> const> parts) noexcept(false) {
-   return WPromise<void>{[self = shared_from_this(), parts]() {
+   return Promise<void>{[self = shared_from_this(), parts]() {
       return WriteManyImpl(std::move(self), parts);
    }};
 }
@@ -314,7 +314,7 @@ PlainTransport::WriteManyImpl(
    std::size_t offset = 0;
 
    while (index < parts.size()) {
-      std::optional<WPromise<void>> ready;
+      std::optional<Promise<void>> ready;
       {
          std::scoped_lock lock{self->mutex_};
          if (self->stopped_.load()) {
@@ -363,7 +363,7 @@ Promise<void>
 PlainTransport::WriteImpl(std::shared_ptr<PlainTransport> self, std::span<char const> data) {
    std::size_t offset = 0;
    while (offset < data.size()) {
-      std::optional<WPromise<void>> ready;
+      std::optional<Promise<void>> ready;
       {
          std::scoped_lock lock{self->mutex_};
          if (self->stopped_.load()) {

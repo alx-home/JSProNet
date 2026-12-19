@@ -142,17 +142,14 @@ public:
    HttpClient& operator=(HttpClient const&) = delete;
 
    /** @brief Send a request, following redirects according to the configuration. */
-   [[nodiscard]] WPromise<HttpClientResponse> Send(HttpClientRequest request);
+   [[nodiscard]] Promise<HttpClientResponse> Send(HttpClientRequest request);
 
    /** @brief Convenience GET request. */
-   [[nodiscard]] WPromise<HttpClientResponse> Get(Url url);
+   [[nodiscard]] Promise<HttpClientResponse> Get(Url url);
 
    /** @brief Convenience POST request with a body and optional content type. */
-   [[nodiscard]] WPromise<HttpClientResponse> Post(
-     Url          url,
-     std::string  body,
-     std::string  content_type = "application/octet-stream"
-   );
+   [[nodiscard]] Promise<HttpClientResponse>
+   Post(Url url, std::string body, std::string content_type = "application/octet-stream");
 
    /** @brief Stop the client and close all pooled and active connections. */
    void Stop() noexcept;

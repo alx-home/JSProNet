@@ -99,7 +99,7 @@ public:
     * `Limits::body_bytes_`, `ErrorCode::TIMEOUT` when the body deadline passes, or
     * `ErrorCode::INVALID_HTTP` on a malformed or truncated body.
     */
-   [[nodiscard]] WPromise<std::optional<std::string>> Read();
+   [[nodiscard]] Promise<std::optional<std::string>> Read();
 
    /**
     * @brief Read the remaining body into one string.
@@ -109,7 +109,7 @@ public:
     *
     * @return The remaining decoded body.
     */
-   [[nodiscard]] WPromise<std::string> ReadAll(std::size_t max_bytes = DEFAULT_READ_ALL_BYTES);
+   [[nodiscard]] Promise<std::string> ReadAll(std::size_t max_bytes = DEFAULT_READ_ALL_BYTES);
 
 private:
    friend class HttpRequestReader;
@@ -171,7 +171,7 @@ private:
     *
     * @return Handle for `ReadHeadImpl`.
     */
-   WPromise<void> ReadHead(std::function<bool(HttpRequest const&)> on_continue, std::string prefix);
+   Promise<void> ReadHead(std::function<bool(HttpRequest const&)> on_continue, std::string prefix);
 
    /** @brief Arm the body deadline on the socket before a read. */
    void ArmReadDeadline();

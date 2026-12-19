@@ -54,7 +54,7 @@ namespace {
 
 template <typename T>
 transport::TransportError
-ExpectRejection(WPromise<T>& promise) {
+ExpectRejection(Promise<T>& promise) {
    promise.WaitDone();
    REQUIRE(promise.Rejected());
    try {
@@ -345,7 +345,7 @@ TEST_CASE("URL helpers and malformed forms are handled", "[client]") {
    REQUIRE(transport::UrlSchemeName(unknown_scheme) == "http");
    REQUIRE(transport::DefaultPort(unknown_scheme) == 80);
 
-   auto const base = transport::Url::Parse("http://example.com/dir/page?x=1");
+   auto const base          = transport::Url::Parse("http://example.com/dir/page?x=1");
    auto const fragment_only = transport::Url::Resolve(base, "child#ignored");
    REQUIRE(fragment_only.target_ == "/dir/child");
    auto const empty = transport::Url::Resolve(base, "#only");
@@ -496,7 +496,9 @@ TEST_CASE("HTTP response parser misuse, limits and incremental states are report
       REQUIRE(response.WantsKeepAlive());
 
       transport::HttpResponseMessage http10{};
-      ParseResponse("HTTP/1.0 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n", http10);
+      ParseResponse(
+        "HTTP/1.0 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n", http10
+      );
       REQUIRE(http10.WantsKeepAlive());
 
       transport::HttpResponseMessage other{};
@@ -506,8 +508,9 @@ TEST_CASE("HTTP response parser misuse, limits and incremental states are report
 
    SECTION("101 upgrade completes and leaves following bytes") {
       transport::HttpResponseMessage response{};
-      auto const leftover = ParseResponse(
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nFRAME",
+      auto const                     leftover = ParseResponse(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: "
+        "Upgrade\r\n\r\nFRAME",
         response
       );
       REQUIRE(response.status_code_ == 101);
@@ -558,7 +561,7 @@ TEST_CASE("WebSocket server handshake rejects malformed upgrade headers", "[clie
       );
    }
    {
-      auto headers = base;
+      auto headers      = base;
       headers[3].second = "8";
       REQUIRE_THROWS_AS(
         transport::WebSocketHandshake::Accept(make_request(headers)), std::runtime_error
@@ -572,7 +575,7 @@ TEST_CASE("WebSocket server handshake rejects malformed upgrade headers", "[clie
       );
    }
    {
-      auto headers = base;
+      auto headers      = base;
       headers[4].second = "not-a-key";
       REQUIRE_THROWS_AS(
         transport::WebSocketHandshake::Accept(make_request(headers)), std::runtime_error
@@ -589,8 +592,7 @@ TEST_CASE("WebSocket server handshake rejects malformed upgrade headers", "[clie
 
 TEST_CASE("WebSocket client handshake validates inputs and response tokens", "[client]") {
    REQUIRE_THROWS_AS(
-     transport::WebSocketHandshake::BuildClientRequest("", "/"),
-     transport::TransportError
+     transport::WebSocketHandshake::BuildClientRequest("", "/"), transport::TransportError
    );
    REQUIRE_THROWS_AS(
      transport::WebSocketHandshake::BuildClientRequest("bad\r\nhost", "/"),
@@ -605,15 +607,11 @@ TEST_CASE("WebSocket client handshake validates inputs and response tokens", "[c
      transport::TransportError
    );
    REQUIRE_THROWS_AS(
-     transport::WebSocketHandshake::BuildClientRequest(
-       "example.com", "/", {{"", "value"}}
-     ),
+     transport::WebSocketHandshake::BuildClientRequest("example.com", "/", {{"", "value"}}),
      transport::TransportError
    );
    REQUIRE_THROWS_AS(
-     transport::WebSocketHandshake::BuildClientRequest(
-       "example.com", "/", {{"Bad:Name", "value"}}
-     ),
+     transport::WebSocketHandshake::BuildClientRequest("example.com", "/", {{"Bad:Name", "value"}}),
      transport::TransportError
    );
    REQUIRE_THROWS_AS(
@@ -647,35 +645,33 @@ TEST_CASE("WebSocket client handshake validates inputs and response tokens", "[c
       return response;
    };
 
-   auto bad_upgrade = make_accept();
+   auto bad_upgrade               = make_accept();
    bad_upgrade.headers_[0].second = "h2c";
    REQUIRE_THROWS_AS(
      transport::WebSocketHandshake::ValidateClientResponse(bad_upgrade, built.key_),
      transport::TransportError
    );
 
-   auto near_upgrade = make_accept();
+   auto near_upgrade               = make_accept();
    near_upgrade.headers_[0].second = "websockft";
    REQUIRE_THROWS_AS(
      transport::WebSocketHandshake::ValidateClientResponse(near_upgrade, built.key_),
      transport::TransportError
    );
 
-   auto bad_connection = make_accept();
+   auto bad_connection               = make_accept();
    bad_connection.headers_[1].second = "keep-alive, close";
    REQUIRE_THROWS_AS(
      transport::WebSocketHandshake::ValidateClientResponse(bad_connection, built.key_),
      transport::TransportError
    );
 
-   auto comma_tokens = make_accept();
+   auto comma_tokens               = make_accept();
    comma_tokens.headers_[0].second = "h2c,  websocket ";
    comma_tokens.headers_[1].second = "keep-alive, upgrade";
    comma_tokens.headers_[2].second =
      " " + transport::WebSocketHandshake::ExpectedAccept(built.key_) + " ";
-   REQUIRE_NOTHROW(
-     transport::WebSocketHandshake::ValidateClientResponse(comma_tokens, built.key_)
-   );
+   REQUIRE_NOTHROW(transport::WebSocketHandshake::ValidateClientResponse(comma_tokens, built.key_));
 }
 
 TEST_CASE("Response builders and content decoding cover edge cases", "[client]") {
@@ -707,7 +703,7 @@ TEST_CASE("Response builders and content decoding cover edge cases", "[client]")
       auto const compressed = transport::Compress(transport::Encoding::GZIP, "hello world", policy);
       REQUIRE(transport::DecodeBody(transport::Encoding::GZIP, compressed) == "hello world");
 
-      auto const payload    = std::string(32768, 'a');
+      auto const payload          = std::string(32768, 'a');
       auto const compressed_large = transport::Compress(transport::Encoding::GZIP, payload, policy);
       REQUIRE(transport::DecodeBody(transport::Encoding::GZIP, compressed_large) == payload);
 
@@ -718,14 +714,12 @@ TEST_CASE("Response builders and content decoding cover edge cases", "[client]")
    }
 
    REQUIRE_THROWS_AS(
-     transport::DecodeBody(transport::Encoding::GZIP, "not gzip data"),
-     transport::TransportError
+     transport::DecodeBody(transport::Encoding::GZIP, "not gzip data"), transport::TransportError
    );
 
 #if !JSPRONET_HAS_BROTLI
    REQUIRE_THROWS_AS(
-     transport::DecodeBody(transport::Encoding::BROTLI, "data"),
-     transport::TransportError
+     transport::DecodeBody(transport::Encoding::BROTLI, "data"), transport::TransportError
    );
 #endif
 }

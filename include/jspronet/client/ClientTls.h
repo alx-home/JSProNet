@@ -76,11 +76,11 @@ public:
     *
     * @return Promise resolved with the secured transport and negotiated ALPN protocol.
     */
-   [[nodiscard]] virtual WPromise<ClientTlsResult> Wrap(
-     ClientTlsParams                 params,
-     std::shared_ptr<ITransport>     inner,
-     Limits                          limits,
-     Timeouts                        timeouts
+   [[nodiscard]] virtual Promise<ClientTlsResult> Wrap(
+     ClientTlsParams             params,
+     std::shared_ptr<ITransport> inner,
+     Limits                      limits,
+     Timeouts                    timeouts
    ) noexcept(false) = 0;
 
    /** @brief Whether this engine can actually secure connections. */
@@ -95,11 +95,11 @@ protected:
  */
 class NullClientTlsEngine final : public IClientTlsEngine {
 public:
-   [[nodiscard]] WPromise<ClientTlsResult> Wrap(
-     ClientTlsParams                 params,
-     std::shared_ptr<ITransport>     inner,
-     Limits                          limits,
-     Timeouts                        timeouts
+   [[nodiscard]] Promise<ClientTlsResult> Wrap(
+     ClientTlsParams             params,
+     std::shared_ptr<ITransport> inner,
+     Limits                      limits,
+     Timeouts                    timeouts
    ) noexcept(false) override;
 
    [[nodiscard]] bool Secured() const noexcept override { return false; }

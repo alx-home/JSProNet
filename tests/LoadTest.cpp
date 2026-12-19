@@ -661,7 +661,7 @@ main(int argc, char** argv) {
             }
          };
 
-         return WPromise<void>{std::move(body)};
+         return Promise<void>{std::move(body)};
       });
    }
 

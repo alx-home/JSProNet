@@ -156,7 +156,7 @@ public:
 
 template <typename T>
 bool
-DoneWithin(WPromise<T> const& promise) {
+DoneWithin(Promise<T> const& promise) {
    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
    while (!promise.Done() && std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));

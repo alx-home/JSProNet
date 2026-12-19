@@ -68,7 +68,7 @@ public:
    ~OpenSslClientTlsEngine() override;
 
    /** @brief Perform the TLS client handshake over an established plain transport. */
-   [[nodiscard]] WPromise<ClientTlsResult> Wrap(
+   [[nodiscard]] Promise<ClientTlsResult> Wrap(
      ClientTlsParams             params,
      std::shared_ptr<ITransport> inner,
      Limits                      limits,

@@ -32,7 +32,7 @@ SOFTWARE.
 
 namespace transport {
 
-WPromise<HttpRequest>
+Promise<HttpRequest>
 HttpRequestReader::Read(
   std::shared_ptr<AsyncSocket> socket,
   ContinueHandler              on_continue,
@@ -48,7 +48,7 @@ HttpRequestReader::Read(
       return ReadImpl(socket, on_continue, std::move(prefix), limits, timeouts);
    };
 
-   return WPromise<HttpRequest>{std::move(task)};
+   return Promise<HttpRequest>{std::move(task)};
 }
 
 namespace {
@@ -312,22 +312,22 @@ AnswerExpectationBody(
  *
  * @throws TransportError when the upload was refused, after the `417` was written.
  */
-WPromise<void>
+Promise<void>
 AnswerExpectation(
   std::shared_ptr<AsyncSocket>              socket,
   HttpRequestParser const&                  parser,
   HttpRequestReader::ContinueHandler const& on_continue
 ) noexcept(false) {
    // The parser is referenced, not copied: the caller awaits this before the parser can go out of
-   // scope, and a coroutine cannot return `WPromise` itself - the body is a `Promise` coroutine.
+   // scope, and a coroutine cannot return `Promise` itself - the body is a `Promise` coroutine.
    auto task = [&socket, &parser, &on_continue]() {
       return AnswerExpectationBody(socket, parser, on_continue);
    };
 
-   return WPromise<void>{std::move(task)};
+   return Promise<void>{std::move(task)};
 }
 
-/** @brief Coroutine body of `ConsumeChunk`, split for the usual `WPromise` reason. */
+/** @brief Coroutine body of `ConsumeChunk`, split for the usual `Promise` reason. */
 Promise<std::optional<HttpRequest>>
 ConsumeChunkBody(
   std::shared_ptr<AsyncSocket>              socket,
@@ -382,7 +382,7 @@ ConsumeChunkBody(
  * @return A handle resolved with the request once `input` completes it, or `std::nullopt` when
  *         more bytes are needed.
  */
-WPromise<std::optional<HttpRequest>>
+Promise<std::optional<HttpRequest>>
 ConsumeChunk(
   std::shared_ptr<AsyncSocket>              socket,
   HttpRequestParser&                        parser,
@@ -392,18 +392,18 @@ ConsumeChunk(
   bool&                                     continued
 ) noexcept(false) {
    // Everything but `socket` is referenced, not copied: the caller awaits this before any of it
-   // can go out of scope, and a coroutine cannot return `WPromise` itself - the body is a
+   // can go out of scope, and a coroutine cannot return `Promise` itself - the body is a
    // `Promise` coroutine.
    auto task = [&socket, &parser, &on_continue, &deadlines, &input, &continued]() {
       return ConsumeChunkBody(socket, parser, on_continue, deadlines, input, continued);
    };
 
-   return WPromise<std::optional<HttpRequest>>{std::move(task)};
+   return Promise<std::optional<HttpRequest>>{std::move(task)};
 }
 
 }  // namespace
 
-WPromise<std::shared_ptr<RequestStream>>
+Promise<std::shared_ptr<RequestStream>>
 HttpRequestReader::ReadStream(
   std::shared_ptr<AsyncSocket> socket,
   ContinueHandler              on_continue,
@@ -421,7 +421,7 @@ HttpRequestReader::ReadStream(
       );
    };
 
-   return WPromise<std::shared_ptr<RequestStream>>{std::move(task)};
+   return Promise<std::shared_ptr<RequestStream>>{std::move(task)};
 }
 
 Promise<std::shared_ptr<RequestStream>>

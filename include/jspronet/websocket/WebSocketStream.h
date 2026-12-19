@@ -53,7 +53,7 @@ public:
      WebSocketDeflate             deflate = {}
    );
    /** @brief Validate and write the upgrade, keeping already-received frame bytes for Read. */
-   static WPromise<std::shared_ptr<WebSocketStream>>
+   static Promise<std::shared_ptr<WebSocketStream>>
    Accept(std::shared_ptr<AsyncSocket> socket, HttpRequest request);
 
    /**
@@ -71,7 +71,7 @@ public:
     * @return Promise resolved with a client-role stream; leftover bytes after the 101 response are
     *         preserved as the first frame input.
     */
-   [[nodiscard]] static WPromise<std::shared_ptr<WebSocketStream>> Connect(
+   [[nodiscard]] static Promise<std::shared_ptr<WebSocketStream>> Connect(
      std::shared_ptr<AsyncSocket>                     socket,
      std::string                                      host,
      std::string                                      target,
@@ -81,7 +81,7 @@ public:
      bool                                             permessage_deflate = true
    );
    /** @brief Read one complete message, or nullopt on peer close. Use one reader at a time. */
-   WPromise<std::optional<std::string>> Read();
+   Promise<std::optional<std::string>> Read();
    /**
     * @brief Whether the message most recently returned by `Read` arrived as a binary frame.
     *
@@ -92,9 +92,9 @@ public:
     */
    [[nodiscard]] bool LastMessageWasBinary() const noexcept;
    /** @brief Queue a UTF-8 message and resolve only after writing it to the socket. */
-   WPromise<void> WriteText(std::string_view message);
+   Promise<void> WriteText(std::string_view message);
    /** @brief Queue a binary message and resolve only after writing it to the socket. */
-   WPromise<void> WriteBinary(std::string_view message);
+   Promise<void> WriteBinary(std::string_view message);
    /** @brief Cancel reads and reject queued writes. Safe to call repeatedly. */
    void Stop();
    /** @brief Return whether local shutdown has started. */
@@ -116,7 +116,7 @@ private:
    /** @brief Keep the stream alive while waiting for messages and writing control frames. */
    static Promise<std::optional<std::string>> ReadImpl(std::shared_ptr<WebSocketStream> self);
    /** @brief Reserve output capacity and serialize frame writes. */
-   WPromise<void> QueueFrame(std::string frame);
+   Promise<void> QueueFrame(std::string frame);
    /** @brief Release the capacity reserved by the active write. */
    void FinishFrame(std::size_t size);
    /** @brief Write the next queued frames and settle their producers' promises. */

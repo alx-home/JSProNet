@@ -160,12 +160,12 @@ public:
    SchannelTransport(SchannelTransport const&)            = delete;
    SchannelTransport& operator=(SchannelTransport const&) = delete;
 
-   WPromise<std::size_t> Read(std::span<char> buffer) noexcept(false) override;
-   WPromise<std::string> ReadString() noexcept(false) override;
-   WPromise<void>        Write(std::span<char const> data) noexcept(false) override;
-   void                  SetReadDeadline(Duration budget) noexcept override;
-   void                  Stop() noexcept override;
-   [[nodiscard]] bool    Stopped() const noexcept override { return stopped_.load(); }
+   Promise<std::size_t> Read(std::span<char> buffer) noexcept(false) override;
+   Promise<std::string> ReadString() noexcept(false) override;
+   Promise<void>        Write(std::span<char const> data) noexcept(false) override;
+   void                 SetReadDeadline(Duration budget) noexcept override;
+   void                 Stop() noexcept override;
+   [[nodiscard]] bool   Stopped() const noexcept override { return stopped_.load(); }
 
 private:
    static Promise<std::size_t>
@@ -188,14 +188,14 @@ private:
 };
 
 /** @brief Accept a TLS connection on an established plain transport (server side). */
-[[nodiscard]] WPromise<SchannelHandshakeResult> AcceptSchannel(
+[[nodiscard]] Promise<SchannelHandshakeResult> AcceptSchannel(
   std::shared_ptr<SchannelCredentials> credentials,
   std::shared_ptr<ITransport>          inner,
   Timeouts                             timeouts
 );
 
 /** @brief Establish a TLS connection over an established plain transport (client side). */
-[[nodiscard]] WPromise<SchannelHandshakeResult> ConnectSchannel(
+[[nodiscard]] Promise<SchannelHandshakeResult> ConnectSchannel(
   std::shared_ptr<SchannelCredentials> credentials,
   std::shared_ptr<ITransport>          inner,
   Timeouts                             timeouts,

@@ -200,7 +200,7 @@ pieces a production server needs. See *Migrating from 1.x* below.
 - `SocketReadiness` expired deadlines were defined but never collected, so an expired wait never
   settled. The reactor loop now expires waiters before completing readiness.
 - `co_await` on a bare `Promise` is not supported by the promise library and crashed at run time.
-  Every coroutine is now split into a `Promise` body plus a `WPromise` wrapper, and only handles are
+  Every coroutine is now split into a `Promise` body plus a `Promise` wrapper, and only handles are
   awaited.
 - **`PlainTransport` closed its descriptor while the poller could still act on it.** The poller
   keeps every watched descriptor in its registration set and calls `epoll_ctl`/`poll` on it from

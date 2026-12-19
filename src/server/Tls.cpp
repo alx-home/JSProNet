@@ -30,7 +30,7 @@ SOFTWARE.
 
 namespace transport {
 
-WPromise<std::shared_ptr<ITransport>>
+Promise<std::shared_ptr<ITransport>>
 NullTlsEngine::Wrap(
   SocketReadiness& readiness,
   NativeSocket     socket,
@@ -43,15 +43,15 @@ NullTlsEngine::Wrap(
       co_return PlainTransport::Adopt(readiness, socket, limits, timeouts);
    };
 
-   return WPromise<std::shared_ptr<ITransport>>{std::move(task)};
+   return Promise<std::shared_ptr<ITransport>>{std::move(task)};
 }
 
-WPromise<std::shared_ptr<ITransport>>
+Promise<std::shared_ptr<ITransport>>
 NullTlsEngine::Wrap(std::shared_ptr<ITransport> inner, Limits, Timeouts) noexcept(false) {
-   return WPromise<std::shared_ptr<ITransport>>::Resolve(std::move(inner));
+   return Promise<std::shared_ptr<ITransport>>::Resolve(std::move(inner));
 }
 
-WPromise<std::shared_ptr<ITransport>>
+Promise<std::shared_ptr<ITransport>>
 ITlsEngine::Wrap(std::shared_ptr<ITransport> inner, Limits limits, Timeouts timeouts) noexcept(
   false
 ) {
@@ -62,7 +62,7 @@ ITlsEngine::Wrap(std::shared_ptr<ITransport> inner, Limits limits, Timeouts time
    static_cast<void>(limits);
    static_cast<void>(timeouts);
 
-   return WPromise<std::shared_ptr<ITransport>>::template Reject<TransportError>(
+   return Promise<std::shared_ptr<ITransport>>::template Reject<TransportError>(
      ErrorCode::TLS,
      "This TLS engine cannot wrap a transport it did not build; override "
      "ITlsEngine::Wrap(std::shared_ptr<ITransport>, Limits, Timeouts) to support it"

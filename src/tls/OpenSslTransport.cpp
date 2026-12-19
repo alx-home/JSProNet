@@ -113,9 +113,9 @@ HandshakeImpl(SSL* ssl, SocketReadiness* readiness, NativeSocket socket, Timeout
    }
 }
 
-WPromise<void>
+Promise<void>
 Handshake(SSL* ssl, SocketReadiness& readiness, NativeSocket socket, Timeouts timeouts) {
-   return WPromise<void>{[ssl, &readiness, socket, timeouts]() {
+   return Promise<void>{[ssl, &readiness, socket, timeouts]() {
       return HandshakeImpl(ssl, &readiness, socket, timeouts);
    }};
 }
@@ -179,24 +179,24 @@ OpenSslTransport::SetReadDeadline(Duration budget) noexcept {
      readiness_.Now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(budget);
 }
 
-WPromise<std::size_t>
+Promise<std::size_t>
 OpenSslTransport::Read(std::span<char> buffer) noexcept(false) {
-   return WPromise<std::size_t>{[self = shared_from_this(), buffer]() {
+   return Promise<std::size_t>{[self = shared_from_this(), buffer]() {
       return ReadImpl(std::move(self), buffer);
    }};
 }
 
-WPromise<std::string>
+Promise<std::string>
 OpenSslTransport::ReadString() noexcept(false) {
-   return WPromise<std::string>{[self = shared_from_this()]() {
+   return Promise<std::string>{[self = shared_from_this()]() {
       return ReadStringImpl(std::move(self));
    }};
 }
 
-WPromise<void>
+Promise<void>
 OpenSslTransport::Write(std::span<char const> data) noexcept(false) {
    std::string copy{data.begin(), data.end()};
-   return WPromise<void>{[self = shared_from_this(), copy = std::move(copy)]() mutable {
+   return Promise<void>{[self = shared_from_this(), copy = std::move(copy)]() mutable {
       return WriteImpl(std::move(self), std::move(copy));
    }};
 }

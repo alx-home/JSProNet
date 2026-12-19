@@ -28,14 +28,11 @@ SOFTWARE.
 
 namespace transport {
 
-WPromise<ClientTlsResult>
-NullClientTlsEngine::Wrap(
-  ClientTlsParams,
-  std::shared_ptr<ITransport>,
-  Limits,
-  Timeouts
-) noexcept(false) {
-   return WPromise<ClientTlsResult>::Reject<TransportError>(
+Promise<ClientTlsResult>
+NullClientTlsEngine::Wrap(ClientTlsParams, std::shared_ptr<ITransport>, Limits, Timeouts) noexcept(
+  false
+) {
+   return Promise<ClientTlsResult>::Reject<TransportError>(
      ErrorCode::TLS, "HTTPS/WSS requires a client TLS engine"
    );
 }

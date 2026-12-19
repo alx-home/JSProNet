@@ -126,9 +126,9 @@ AcceptsUpload(std::function<bool(HttpRequest const&)> const& on_continue, HttpRe
 }
 
 /** @brief Answer an `Expect: 100-continue` request. */
-WPromise<void>
+Promise<void>
 AnswerExpect(std::shared_ptr<AsyncSocket> socket, bool proceed) {
-   return WPromise<void>{[socket = std::move(socket), proceed]() -> Promise<void> {
+   return Promise<void>{[socket = std::move(socket), proceed]() -> Promise<void> {
       if (!proceed) {
          co_await socket->Write(
            HttpResponse::Text(Status::EXPECTATION_FAILED, "Expectation Failed").Serialize()
@@ -199,11 +199,11 @@ RequestStream::TakeUpgradeRequest() {
    return result;
 }
 
-WPromise<void>
+Promise<void>
 RequestStream::ReadHead(std::function<bool(HttpRequest const&)> on_continue, std::string prefix) {
-   return WPromise<void>{[self        = shared_from_this(),
-                          on_continue = std::move(on_continue),
-                          prefix      = std::move(prefix)]() mutable {
+   return Promise<void>{[self        = shared_from_this(),
+                         on_continue = std::move(on_continue),
+                         prefix      = std::move(prefix)]() mutable {
       return ReadHeadImpl(std::move(self), std::move(on_continue), std::move(prefix));
    }};
 }
@@ -258,9 +258,9 @@ RequestStream::ReadHeadImpl(
    co_return;
 }
 
-WPromise<std::optional<std::string>>
+Promise<std::optional<std::string>>
 RequestStream::Read() {
-   return WPromise<std::optional<std::string>>{[self = shared_from_this()]() {
+   return Promise<std::optional<std::string>>{[self = shared_from_this()]() {
       return ReadImpl(std::move(self));
    }};
 }
@@ -324,9 +324,9 @@ RequestStream::ReadImpl(std::shared_ptr<RequestStream> self) {
    }
 }
 
-WPromise<std::string>
+Promise<std::string>
 RequestStream::ReadAll(std::size_t max_bytes) {
-   return WPromise<std::string>{[self = shared_from_this(), max_bytes]() mutable {
+   return Promise<std::string>{[self = shared_from_this(), max_bytes]() mutable {
       return ReadAllImpl(std::move(self), max_bytes);
    }};
 }

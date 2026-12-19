@@ -26,18 +26,18 @@ SOFTWARE.
 
 #if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
 
-#include <jspronet/core/Config.h>
-#include <jspronet/core/SocketReadiness.h>
-#include <jspronet/core/Transport.h>
+#   include <jspronet/core/Config.h>
+#   include <jspronet/core/SocketReadiness.h>
+#   include <jspronet/core/Transport.h>
 
-#include <openssl/ssl.h>
+#   include <openssl/ssl.h>
 
-#include <atomic>
-#include <memory>
-#include <mutex>
-#include <optional>
-#include <string>
-#include <vector>
+#   include <atomic>
+#   include <memory>
+#   include <mutex>
+#   include <optional>
+#   include <string>
+#   include <vector>
 
 namespace transport::detail {
 
@@ -45,7 +45,7 @@ namespace transport::detail {
 [[nodiscard]] std::string OpenSslError();
 
 /** @brief Drive an OpenSSL handshake through SocketReadiness waits. */
-[[nodiscard]] WPromise<void>
+[[nodiscard]] Promise<void>
 Handshake(SSL* ssl, SocketReadiness& readiness, NativeSocket socket, Timeouts timeouts);
 
 /**
@@ -57,24 +57,24 @@ class OpenSslTransport final
    , public std::enable_shared_from_this<OpenSslTransport> {
 public:
    OpenSslTransport(
-     SSL*                         ssl,
-     SocketReadiness&             readiness,
-     NativeSocket                 socket,
-     std::shared_ptr<ITransport>  inner,
-     Limits                       limits,
-     Timeouts                     timeouts
+     SSL*                        ssl,
+     SocketReadiness&            readiness,
+     NativeSocket                socket,
+     std::shared_ptr<ITransport> inner,
+     Limits                      limits,
+     Timeouts                    timeouts
    );
    ~OpenSslTransport() override;
 
    OpenSslTransport(OpenSslTransport const&)            = delete;
    OpenSslTransport& operator=(OpenSslTransport const&) = delete;
 
-   WPromise<std::size_t> Read(std::span<char> buffer) noexcept(false) override;
-   WPromise<std::string> ReadString() noexcept(false) override;
-   WPromise<void>        Write(std::span<char const> data) noexcept(false) override;
-   void                  SetReadDeadline(Duration budget) noexcept override;
-   void                  Stop() noexcept override;
-   [[nodiscard]] bool    Stopped() const noexcept override { return stopped_.load(); }
+   Promise<std::size_t> Read(std::span<char> buffer) noexcept(false) override;
+   Promise<std::string> ReadString() noexcept(false) override;
+   Promise<void>        Write(std::span<char const> data) noexcept(false) override;
+   void                 SetReadDeadline(Duration budget) noexcept override;
+   void                 Stop() noexcept override;
+   [[nodiscard]] bool   Stopped() const noexcept override { return stopped_.load(); }
 
 private:
    static Promise<std::size_t>
@@ -82,16 +82,16 @@ private:
    static Promise<std::string> ReadStringImpl(std::shared_ptr<OpenSslTransport> self);
    static Promise<void>        WriteImpl(std::shared_ptr<OpenSslTransport> self, std::string data);
 
-   SSL*                  ssl_{};
-   SocketReadiness&      readiness_;
-   NativeSocket          socket_{};
-   std::shared_ptr<ITransport> inner_{};
-   Limits                limits_{};
-   Timeouts              timeouts_{};
-   std::mutex            mutex_{};
-   std::atomic<bool>     stopped_{false};
+   SSL*                                                 ssl_{};
+   SocketReadiness&                                     readiness_;
+   NativeSocket                                         socket_{};
+   std::shared_ptr<ITransport>                          inner_{};
+   Limits                                               limits_{};
+   Timeouts                                             timeouts_{};
+   std::mutex                                           mutex_{};
+   std::atomic<bool>                                    stopped_{false};
    std::optional<std::chrono::steady_clock::time_point> read_deadline_{};
-   std::vector<char>     read_buffer_{};
+   std::vector<char>                                    read_buffer_{};
 };
 
 }  // namespace transport::detail

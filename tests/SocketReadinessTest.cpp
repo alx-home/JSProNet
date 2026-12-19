@@ -88,7 +88,7 @@ public:
 class PromiseCheck {
 public:
    template <class T>
-   static bool DoneWithin(WPromise<T> const& promise) {
+   static bool DoneWithin(Promise<T> const& promise) {
       auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
       while (!promise.Done() && std::chrono::steady_clock::now() < deadline) {
          std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -153,7 +153,7 @@ TEST_CASE("Socket readiness resolves without blocking pool workers", "[transport
 
    std::atomic<bool> resumed{false};
    std::atomic<bool> resumed_on_pool{false};
-   auto              readable = WPromise<void>{[&]() -> Promise<void> {
+   auto              readable = Promise<void>{[&]() -> Promise<void> {
       co_await readiness.Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
       resumed_on_pool = std::this_thread::get_id() == pool.ThreadIds()[0];
       resumed         = true;
@@ -292,7 +292,7 @@ TEST_CASE("A stopped pool can reject and destroy readiness on the poller thread"
    std::atomic<bool> cancelled{false};
 
    auto second   = readiness->Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
-   auto observer = WPromise<void>{[&]() -> Promise<void> {
+   auto observer = Promise<void>{[&]() -> Promise<void> {
       try {
          co_await readiness->Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
       } catch (QueueStopped const&) {
@@ -330,7 +330,7 @@ TEST_CASE("Socket readiness poller has a debug thread name", "[transport]") {
    Datagram                   sender;
    std::atomic<bool>          named{false};
 
-   auto observer = WPromise<void>{[&]() -> Promise<void> {
+   auto observer = Promise<void>{[&]() -> Promise<void> {
       try {
          co_await readiness.Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
       } catch (QueueStopped const&) {
@@ -382,7 +382,7 @@ TEST_CASE(
    Datagram                   receiver;
    std::atomic<bool>          continued{false};
 
-   auto observer = WPromise<void>{[&]() -> Promise<void> {
+   auto observer = Promise<void>{[&]() -> Promise<void> {
       try {
          co_await readiness.Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
       } catch (QueueStopped const&) {

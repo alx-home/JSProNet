@@ -103,7 +103,7 @@ using Clock = std::chrono::steady_clock;
 
 template <typename T>
 T
-ValueOf(WPromise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
+ValueOf(Promise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
    auto const deadline = Clock::now() + budget;
    while (!promise.Done() && Clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
@@ -121,7 +121,7 @@ ValueOf(WPromise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
 
 template <typename T>
 transport::TransportError
-ErrorOf(WPromise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
+ErrorOf(Promise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
    auto const deadline = Clock::now() + budget;
    while (!promise.Done() && Clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
@@ -137,7 +137,7 @@ ErrorOf(WPromise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
 
 template <typename T>
 std::string
-RejectionText(WPromise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
+RejectionText(Promise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
    auto const deadline = Clock::now() + budget;
    while (!promise.Done() && Clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
@@ -322,8 +322,8 @@ private:
 };
 
 struct ServerGuard {
-   transport::Server&    server_;
-   WPromise<void> const& running_;
+   transport::Server&   server_;
+   Promise<void> const& running_;
    ~ServerGuard() {
       server_.Stop();
       running_.WaitDone();
@@ -1007,13 +1007,13 @@ TEST_CASE("A streaming handler hands upgrades to the upgrade handler", "[coverag
    config.require_same_origin_ = true;
    auto server                 = transport::Server::Create(config);
    server->OnRequest([](transport::Server::Request const&, transport::RequestStream&) {
-      return WPromise<transport::HttpResponse>::Resolve(
+      return Promise<transport::HttpResponse>::Resolve(
         transport::HttpResponse::Text(transport::Status::OK, "stream")
       );
    });
    server->OnUpgrade(
      [](transport::Server::Request const& request, std::shared_ptr<transport::AsyncSocket> socket) {
-        return WPromise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
+        return Promise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
            auto stream = co_await transport::WebSocketStream::Accept(socket, raw);
            while (auto message = co_await stream->Read()) {
               co_await stream->WriteText(*message);
@@ -1182,7 +1182,7 @@ TEST_CASE("WebSocketStream::Connect honours custom extension headers", "[coverag
    auto server                 = transport::Server::Create(config);
    server->OnUpgrade(
      [](transport::Server::Request const& request, std::shared_ptr<transport::AsyncSocket> socket) {
-        return WPromise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
+        return Promise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
            auto stream = co_await transport::WebSocketStream::Accept(socket, raw);
            while (auto message = co_await stream->Read()) {
               if (stream->LastMessageWasBinary()) {
@@ -1249,7 +1249,7 @@ TEST_CASE(
                        transport::Server::Request const&       request,
                        std::shared_ptr<transport::AsyncSocket> socket
                      ) {
-      return WPromise<void>{[raw = request.Raw(), socket, gate]() -> Promise<void> {
+      return Promise<void>{[raw = request.Raw(), socket, gate]() -> Promise<void> {
          auto stream = co_await transport::WebSocketStream::Accept(socket, raw);
          co_await gate->Wait();
          stream->Stop();

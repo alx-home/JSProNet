@@ -85,7 +85,7 @@ public:
    Http2ClientConnection& operator=(Http2ClientConnection const&) = delete;
 
    /** @brief Submit one request; resolves when its response stream ends. */
-   [[nodiscard]] WPromise<Http2ClientResponse> Request(Http2ClientRequest request);
+   [[nodiscard]] Promise<Http2ClientResponse> Request(Http2ClientRequest request);
 
    /** @brief Stop the connection and reject pending requests. */
    void Close();

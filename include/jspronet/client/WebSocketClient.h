@@ -66,7 +66,7 @@ public:
     *
     * @return Promise resolved with a client-role `WebSocketStream`.
     */
-   [[nodiscard]] static WPromise<std::shared_ptr<WebSocketStream>>
+   [[nodiscard]] static Promise<std::shared_ptr<WebSocketStream>>
    Connect(SocketReadiness& readiness, Url url, WebSocketClientOptions options = {});
 };
 

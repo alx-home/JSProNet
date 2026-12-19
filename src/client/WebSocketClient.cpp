@@ -75,9 +75,9 @@ ConnectImpl(SocketReadiness& readiness, Url url, WebSocketClientOptions options)
 
 }  // namespace
 
-WPromise<std::shared_ptr<WebSocketStream>>
+Promise<std::shared_ptr<WebSocketStream>>
 WebSocketClient::Connect(SocketReadiness& readiness, Url url, WebSocketClientOptions options) {
-   return WPromise<std::shared_ptr<WebSocketStream>>{
+   return Promise<std::shared_ptr<WebSocketStream>>{
      [&readiness, url = std::move(url), options = std::move(options)]() mutable {
         return ConnectImpl(readiness, std::move(url), std::move(options));
      }

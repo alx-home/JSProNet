@@ -64,7 +64,7 @@ using Clock = std::chrono::steady_clock;
 
 template <typename T>
 void
-WaitDone(WPromise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
+WaitDone(Promise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
    auto const deadline = Clock::now() + budget;
    while (!promise.Done() && Clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
@@ -74,7 +74,7 @@ WaitDone(WPromise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
 
 template <typename T>
 T
-ValueOf(WPromise<T>& promise) {
+ValueOf(Promise<T>& promise) {
    WaitDone(promise);
    if (promise.Rejected()) {
       std::rethrow_exception(promise.Exception());
@@ -84,7 +84,7 @@ ValueOf(WPromise<T>& promise) {
 
 template <typename T>
 transport::TransportError
-ErrorOf(WPromise<T>& promise) {
+ErrorOf(Promise<T>& promise) {
    WaitDone(promise);
    REQUIRE(promise.Rejected());
    try {
@@ -95,8 +95,8 @@ ErrorOf(WPromise<T>& promise) {
 }
 
 struct ServerGuard {
-   transport::Server&    server_;
-   WPromise<void> const& running_;
+   transport::Server&   server_;
+   Promise<void> const& running_;
 
    ~ServerGuard() {
       server_.Stop();
@@ -114,7 +114,7 @@ public:
    explicit FakeTlsEngine(std::string negotiated)
       : negotiated_{std::move(negotiated)} {}
 
-   WPromise<transport::ClientTlsResult> Wrap(
+   Promise<transport::ClientTlsResult> Wrap(
      transport::ClientTlsParams             params,
      std::shared_ptr<transport::ITransport> inner,
      transport::Limits,
@@ -126,7 +126,7 @@ public:
          alpn_        = params.alpn_protocols_;
          ++calls_;
       }
-      return WPromise<transport::ClientTlsResult>::Resolve(
+      return Promise<transport::ClientTlsResult>::Resolve(
         transport::ClientTlsResult{.transport_ = std::move(inner), .negotiated_alpn_ = negotiated_}
       );
    }
@@ -415,7 +415,7 @@ namespace {
 
 class NullTransportTlsEngine final : public transport::IClientTlsEngine {
 public:
-   WPromise<transport::ClientTlsResult> Wrap(
+   Promise<transport::ClientTlsResult> Wrap(
      transport::ClientTlsParams,
      std::shared_ptr<transport::ITransport>,
      transport::Limits,
@@ -423,7 +423,7 @@ public:
    ) noexcept(false) override {
       auto [promise, resolve, reject] = Promise<transport::ClientTlsResult>::Create();
       (*resolve)(transport::ClientTlsResult{});
-      return WPromise<transport::ClientTlsResult>{std::move(promise)};
+      return Promise<transport::ClientTlsResult>{std::move(promise)};
    }
 
    bool Secured() const noexcept override { return true; }
@@ -786,13 +786,13 @@ namespace {
 
 class RejectingTlsEngine final : public transport::IClientTlsEngine {
 public:
-   WPromise<transport::ClientTlsResult> Wrap(
+   Promise<transport::ClientTlsResult> Wrap(
      transport::ClientTlsParams,
      std::shared_ptr<transport::ITransport>,
      transport::Limits,
      transport::Timeouts
    ) noexcept(false) override {
-      return WPromise<transport::ClientTlsResult>::Reject<transport::TransportError>(
+      return Promise<transport::ClientTlsResult>::Reject<transport::TransportError>(
         transport::ErrorCode::TLS, "handshake refused"
       );
    }

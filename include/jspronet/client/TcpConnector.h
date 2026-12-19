@@ -35,7 +35,8 @@ SOFTWARE.
 
 namespace transport {
 
-/** @brief Asynchronous outbound TCP dialling: DNS off the completion pool plus non-blocking connect. */
+/** @brief Asynchronous outbound TCP dialling: DNS off the completion pool plus non-blocking
+ * connect. */
 class TcpConnector {
 public:
    /**
@@ -54,7 +55,7 @@ public:
     *
     * @throws TransportError with `ErrorCode::DNS` or `ErrorCode::CONNECT`, or `ErrorCode::TIMEOUT`.
     */
-   [[nodiscard]] static WPromise<NativeSocket> Connect(
+   [[nodiscard]] static Promise<NativeSocket> Connect(
      SocketReadiness& readiness,
      std::string      host,
      std::uint16_t    port,
@@ -62,12 +63,8 @@ public:
    );
 
 private:
-   static Promise<NativeSocket> ConnectImpl(
-     SocketReadiness* readiness,
-     std::string      host,
-     std::uint16_t    port,
-     Duration         timeout
-   );
+   static Promise<NativeSocket>
+   ConnectImpl(SocketReadiness* readiness, std::string host, std::uint16_t port, Duration timeout);
 };
 
 }  // namespace transport
