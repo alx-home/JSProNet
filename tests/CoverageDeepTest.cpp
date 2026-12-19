@@ -673,7 +673,12 @@ TEST_CASE("An idle connection is answered with a timeout response", "[coverage][
    config.timeouts_.header_    = 30ms;
    config.timeouts_.body_      = 0ms;
    config.timeouts_.request_   = 0ms;
-   auto server                 = transport::Server::Create(config);
+#if JSPRONET_HAS_HTTP2
+   // HTTP/2 sniffing consumes the first read before HTTP/1.1 parsing, so a silent peer is closed
+   // without a 408 there. This test exercises the HTTP/1.1 timeout response path.
+   config.http2_ = false;
+#endif
+   auto server = transport::Server::Create(config);
    server->OnRequest([](transport::Server::Request const&) {
       return Ok();
    });
@@ -1169,7 +1174,7 @@ TEST_CASE("WebSocketStream::Connect honours custom extension headers", "[coverag
    REQUIRE(stream);
 
    auto first  = stream->WriteText("hello");
-   auto second = stream->WriteBinary(std::string{"binary\x00data", 11});
+   auto second = stream->WriteBinary(std::string{"binary\0data", 11});
    ValueOf(first);
    ValueOf(second);
 
@@ -2155,8 +2160,7 @@ TEST_CASE("HttpClient covers idempotent and non-idempotent method retries", "[co
    // Winsock reports an idle-closed reused connection as WSAECONNRESET instead of delivering the
    // late HTTP/1.1 response that the Linux stale-connection retry path observes.
    SUCCEED("Stale-connection retry responses are exercised on the Linux coverage build");
-   return;
-#endif
+#else
    transport::ServerConfig config{};
    config.port_                = 0;
    config.require_same_origin_ = false;
@@ -2206,6 +2210,7 @@ TEST_CASE("HttpClient covers idempotent and non-idempotent method retries", "[co
    exercise(transport::Method::DEL, true);
    exercise(transport::Method::POST, false);
    exercise(transport::Method::PATCH, false);
+#endif
 }
 
 TEST_CASE(
@@ -2586,11 +2591,19 @@ TEST_CASE("HttpClient closes excess idle connections per origin", "[coverage][cl
    std::thread        workers[2];
    for (int i = 0; i < 2; ++i) {
       workers[i] = std::thread{[&, i] {
-         try {
-            auto response = client.Get(url);
-            bodies[i]     = ValueOf(response).body_;
-         } catch (...) {
-            errors[i] = std::current_exception();
+         // Catch assertions are not thread-safe, so the worker only waits on the promise.
+         auto       response = client.Get(url);
+         auto const deadline = std::chrono::steady_clock::now() + 5s;
+         while (!response.Done() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+         }
+
+         if (!response.Done()) {
+            errors[i] = std::make_exception_ptr(std::runtime_error("request timed out"));
+         } else if (response.Rejected()) {
+            errors[i] = response.Exception();
+         } else {
+            bodies[i] = response.Value().body_;
          }
       }};
    }
@@ -2827,8 +2840,20 @@ TEST_CASE("OpenSSL transport wraps raw peers and ignores repeated stops", "[cove
    std::exception_ptr                     server_error{};
    std::thread                            server_thread{[&] {
       try {
-         auto wrapping    = server_engine->Wrap(readiness, server_fd, limits, timeouts);
-         server_transport = ValueOf(wrapping);
+         // Catch assertions are not thread-safe, so the worker only waits on the promise.
+         auto       wrapping = server_engine->Wrap(readiness, server_fd, limits, timeouts);
+         auto const deadline = std::chrono::steady_clock::now() + 5s;
+         while (!wrapping.Done() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+         }
+
+         if (!wrapping.Done()) {
+            server_error = std::make_exception_ptr(std::runtime_error("TLS wrap timed out"));
+         } else if (wrapping.Rejected()) {
+            server_error = wrapping.Exception();
+         } else {
+            server_transport = wrapping.Value();
+         }
       } catch (...) {
          server_error = std::current_exception();
       }
