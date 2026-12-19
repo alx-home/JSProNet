@@ -65,6 +65,23 @@ protected:
 
 public:
    /**
+    * @brief Apply the kernel-side registration changes for one poll cycle.
+    *
+    * The reactor calls this before publishing the cycle's revision, so a caller waiting for that
+    * revision can rely on no backend syscall touching a removed descriptor's number afterwards.
+    * The following `Wait` call uses the same descriptor set without repeating the sync.
+    *
+    * @param descriptors Descriptors the next `Wait` will watch, `descriptors[0]` being the wake
+    *        socket.
+    *
+    * @note The default implementation does nothing: backends that hand the descriptor array to the
+    *       kernel on every `Wait` have no registration set to synchronise.
+    */
+   virtual void Prepare(std::span<SocketPlatform::PollDescriptor> descriptors) {
+      static_cast<void>(descriptors);
+   }
+
+   /**
     * @brief Wait until at least one descriptor is ready or the timeout expires.
     *
     * @param descriptors Descriptors to watch, `descriptors[0]` being the wake socket. Their

@@ -156,6 +156,10 @@ OpenSslTlsEngine::Wrap(
            co_await detail::Handshake(ssl, readiness, socket, timeouts);
         } catch (...) {
            SSL_free(ssl);
+           // Retire the poller's view of the socket before the caller closes the raw handle: a
+           // readiness wait may have completed while the poller still has to drop its kernel
+           // registration for that descriptor.
+           readiness.Cancel(socket);
            throw;
         }
 

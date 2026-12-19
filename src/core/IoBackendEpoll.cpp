@@ -125,11 +125,22 @@ public:
       }
    }
 
+   void Prepare(std::span<SocketPlatform::PollDescriptor> descriptors) override {
+      SyncRegistrations(descriptors);
+      prepared_ = true;
+   }
+
    int Wait(
      std::span<SocketPlatform::PollDescriptor> descriptors,
      std::chrono::milliseconds                 timeout
    ) override {
-      SyncRegistrations(descriptors);
+      // The reactor calls Prepare() before Wait() so the revision it publishes covers the
+      // epoll_ctl() calls below. Direct callers of Wait() skip Prepare() and sync here instead.
+      if (prepared_) {
+         prepared_ = false;
+      } else {
+         SyncRegistrations(descriptors);
+      }
 
       for (auto& descriptor : descriptors) {
          descriptor.revents = 0;
@@ -217,6 +228,7 @@ private:
    std::shared_ptr<SocketPlatform>               platform_{};
    std::unordered_set<NativeSocket>              registered_{};
    std::unordered_map<NativeSocket, std::size_t> index_{};
+   bool                                          prepared_{false};
 };
 
 std::shared_ptr<IIoBackend>

@@ -35,6 +35,7 @@ SOFTWARE.
 #   endif
 #endif
 
+#include <algorithm>
 #include <condition_variable>
 #include <exception>
 #include <mutex>
@@ -78,6 +79,8 @@ struct Cycle {
    bool stop_{};
    /** @brief Blocking budget for this cycle, shortened to the nearest waiter deadline. */
    std::chrono::milliseconds timeout_{1000};
+   /** @brief Registry revision this cycle was snapshotted from. */
+   std::uint64_t revision_{};
 };
 
 /**
@@ -318,9 +321,13 @@ public:
    }
 
    /**
-    * @brief Wait until the poller has started a cycle that observed the given revision.
+    * @brief Wait until the poller has prepared a cycle that observed the given revision.
     *
     * @param revision Revision to wait for.
+    *
+    * @note A prepared cycle has already synchronised the backend's kernel registrations, so once
+    *       this returns the poller will not issue any backend call referring to a descriptor that
+    *       the revision removed.
     */
    void WaitForRevision(std::uint64_t revision) noexcept {
       std::unique_lock lock{mutex_};
@@ -334,10 +341,22 @@ public:
    }
 
    /**
+    * @brief Publish that a snapshot's backend registrations have been applied.
+    *
+    * @param revision Revision recorded in the snapshot that was just prepared.
+    */
+   void PublishRevision(std::uint64_t revision) noexcept {
+      std::scoped_lock lock{mutex_};
+      observed_revision_ = std::max(observed_revision_, revision);
+      cv_.notify_all();
+   }
+
+   /**
     * @brief Snapshot the registered waits for one poll cycle.
     *
-    * Publishes the current revision before blocking in `poll`, which is what `WaitForRevision()`
-    * waits for.
+    * Records the revision the cycle was built from; the reactor publishes it through
+    * `PublishRevision()` once the backend prepared the snapshot, which is what
+    * `WaitForRevision()` waits for.
     *
     * @param wake_socket Descriptor the poller wakes on.
     *
@@ -349,10 +368,7 @@ public:
       Cycle            cycle{};
       std::scoped_lock lock{mutex_};
 
-      // Publish the revision *before* the stop check: a waiter must observe that this cycle has
-      // started even when it is the cycle that shuts the reactor down.
-      observed_revision_ = revision_;
-      cv_.notify_all();
+      cycle.revision_ = revision_;
 
       if (stopped_) {
          cycle.stop_ = true;
@@ -934,6 +950,12 @@ private:
          if (cycle.stop_) {
             break;
          }
+
+         // Prepare the backend and publish the revision before waiting: once published, a
+         // cancelling thread may close a descriptor this snapshot no longer watched, so every
+         // backend call that could still name it must already have happened.
+         io_->Prepare(cycle.descriptors_);
+         registry_.PublishRevision(cycle.revision_);
 
          auto const outcome = PollOnce(cycle, failure);
          if (outcome == CycleOutcome::STOP) {

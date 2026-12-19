@@ -158,7 +158,11 @@ endif()
 option(JSPRONET_WS_DEFLATE "Enable WebSocket permessage-deflate (RFC 7692) when zlib is available" ON)
 set(JSPRONET_WS_DEFLATE_ENABLED OFF)
 if(JSPRONET_WS_DEFLATE)
-    if(NOT JSPRONET_ZLIB_PROVIDED)
+    if(JSPRONET_COMPRESSION STREQUAL "zlib" OR JSPRONET_COMPRESSION STREQUAL "zlib-ng")
+        # Response compression already selected a deflate provider (system zlib, fetched zlib or
+        # zlib-ng); reuse its target rather than creating a second zlib target.
+        set(JSPRONET_WS_DEFLATE_ENABLED ON)
+    elseif(NOT JSPRONET_ZLIB_PROVIDED)
         find_package(ZLIB QUIET)
         if(ZLIB_FOUND)
             set(JSPRONET_ZLIB_TARGET ZLIB::ZLIB)

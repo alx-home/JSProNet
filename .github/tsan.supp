@@ -1,0 +1,7 @@
+# ThreadSanitizer suppressions.
+
+# std::exception_ptr keeps its reference count inside libstdc++.so, which is not instrumented by
+# ThreadSanitizer. Releasing the last exception_ptr on a worker thread after the exception was read
+# (caught) on another one is legal and ordered by that reference count, but TSan cannot see the
+# ordering and reports the eventual free against the earlier read/derived copy of the exception.
+race:*__exception_ptr::exception_ptr::_M_release*
