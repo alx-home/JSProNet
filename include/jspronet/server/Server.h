@@ -534,6 +534,36 @@ private:
      std::shared_ptr<ConnectionSlot> slot
    ) noexcept(false);
 
+   /**
+    * @brief Admit an over-limit connection into the refusal budget, or drop it.
+    *
+    * @param state Server state.
+    * @param handle Accepted socket; closed when the connection is dropped.
+    * @param refusal Receives the armed refusal permit when the connection may be answered.
+    *
+    * @return True when the connection may proceed; false when it was closed and counted as dropped.
+    */
+   static bool AdmitRefusal(
+     std::shared_ptr<State> const&   state,
+     NativeSocket                    handle,
+     std::shared_ptr<RefusalPermit>& refusal
+   ) noexcept(false);
+
+   /**
+    * @brief Open the transport for an accepted connection.
+    *
+    * @param state Server state.
+    * @param handle Accepted socket; ownership transfers to the transport.
+    * @param over_limit Whether the connection will be answered with a clear-text 503.
+    *
+    * @return The transport ready to serve the connection.
+    */
+   static Promise<std::shared_ptr<ITransport>> OpenTransport(
+     std::shared_ptr<State> state,
+     NativeSocket           handle,
+     bool                   over_limit
+   ) noexcept(false);
+
    /** @brief Result of one request/response exchange on a keep-alive connection. */
    struct ExchangeOutcome {
       /** @brief Whether the connection should serve another request. */

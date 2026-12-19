@@ -119,53 +119,40 @@ IsEmpty(int error) noexcept {
  * Nonblocking mode and close-on-exec are set at accept time on Linux (`accept4`). This fallback
  * covers an `accept4` that reports `ENOSYS` and every other POSIX system.
  */
-void
-ConfigureAccepted(NativeSocket socket) noexcept(false) {
-   // Signal-heavy processes can interrupt fcntl; retry those just as accept does, and treat only
-   // a persistent or real error as fatal.
-   auto const set_flags = [socket](int command) {
-      for (;;) {
-         auto const result = fcntl(socket, command);
-         if (result != -1) {
-            return result;
-         }
+/**
+ * @brief Apply one `fcntl` command, retrying when a signal interrupts it.
+ *
+ * @param socket Descriptor to configure.
+ * @param command `fcntl` command to run.
+ * @param args Command-specific argument, absent for the `F_GETx` commands.
+ *
+ * @return The `fcntl` result.
+ *
+ * @throws std::system_error for persistent or real `fcntl` failures.
+ */
+template <class... ARGS>
+int
+Fcntl(NativeSocket socket, int command, ARGS... args) noexcept(false) {
+   for (;;) {
+      auto const result = fcntl(socket, command, args...);
+      if (result != -1) {
+         return result;
+      }
 
-         auto const error = SocketPlatform::LastError();
-         if (SocketPlatform::Interrupted(error)) {
-            continue;
-         }
-
+      auto const error = SocketPlatform::LastError();
+      if (!SocketPlatform::Interrupted(error)) {
          throw std::system_error(error, std::system_category(), "fcntl");
       }
-   };
-
-   auto const status = set_flags(F_GETFL);
-   for (;;) {
-      if (fcntl(socket, F_SETFL, status | O_NONBLOCK) != -1) {
-         break;
-      }
-
-      auto const error = SocketPlatform::LastError();
-      if (SocketPlatform::Interrupted(error)) {
-         continue;
-      }
-
-      throw std::system_error(error, std::system_category(), "fcntl");
    }
+}
 
-   auto const descriptor = set_flags(F_GETFD);
-   for (;;) {
-      if (fcntl(socket, F_SETFD, descriptor | FD_CLOEXEC) != -1) {
-         break;
-      }
+void
+ConfigureAccepted(NativeSocket socket) noexcept(false) {
+   auto const status = Fcntl(socket, F_GETFL);
+   static_cast<void>(Fcntl(socket, F_SETFL, status | O_NONBLOCK));
 
-      auto const error = SocketPlatform::LastError();
-      if (SocketPlatform::Interrupted(error)) {
-         continue;
-      }
-
-      throw std::system_error(error, std::system_category(), "fcntl");
-   }
+   auto const descriptor = Fcntl(socket, F_GETFD);
+   static_cast<void>(Fcntl(socket, F_SETFD, descriptor | FD_CLOEXEC));
 }
 #endif
 
@@ -416,6 +403,50 @@ Acceptor::TryAccept(NativeSocket& socket, PeerKey& peer) noexcept(false) {
    }
 }
 
+std::optional<AcceptResult>
+Acceptor::Admit(NativeSocket client, PeerKey peer, std::size_t& discarded) noexcept(false) {
+   // Over either ceiling: the global connection count, or this peer's share of it. One address
+   // opening thousands of connections is the cheapest denial of service against a server with a
+   // total cap, so the per-peer limit is enforced at the same point. The slot was already
+   // counted, so give it back, then either hand the connection to the caller to answer 503 or
+   // close it outright - never leave it queued, which would silently drop SYNs for every other
+   // client.
+   if (OverLimit(peer)) {
+      static_cast<void>(Released(peer));
+      if (!policy_.shed_with_503_) {
+         SocketPlatform::Close(client);
+         if (++discarded >= MAX_DISCARDED_PER_CALL) {
+            return AcceptResult{.outcome_ = AcceptOutcome::EMPTY};
+         }
+
+         return std::nullopt;
+      }
+
+      return AcceptResult{
+        .outcome_    = AcceptOutcome::CONNECTED,
+        .socket_     = client,
+        .peer_       = peer,
+        .over_limit_ = true,
+      };
+   }
+
+   std::shared_ptr<ConnectionSlot> slot{};
+   try {
+      slot = std::make_shared<ConnectionSlotEnabler>(accounting_, peer);
+   } catch (...) {
+      static_cast<void>(Released(peer));
+      SocketPlatform::Close(client);
+      throw;
+   }
+
+   return AcceptResult{
+     .outcome_ = AcceptOutcome::CONNECTED,
+     .socket_  = client,
+     .peer_    = peer,
+     .slot_    = std::move(slot),
+   };
+}
+
 AcceptResult
 Acceptor::Next() noexcept(false) {
    // Drain the backlog: with a level-triggered poller a full queue makes every cycle return at
@@ -443,45 +474,10 @@ Acceptor::Next() noexcept(false) {
 
       ResetBackoff();
 
-      // Over either ceiling: the global connection count, or this peer's share of it. One address
-      // opening thousands of connections is the cheapest denial of service against a server with a
-      // total cap, so the per-peer limit is enforced at the same point. The slot was already
-      // counted, so give it back, then either hand the connection to the caller to answer 503 or
-      // close it outright - never leave it queued, which would silently drop SYNs for every other
-      // client.
-      if (OverLimit(peer)) {
-         static_cast<void>(Released(peer));
-         if (!policy_.shed_with_503_) {
-            SocketPlatform::Close(client);
-            if (++discarded >= MAX_DISCARDED_PER_CALL) {
-               return AcceptResult{.outcome_ = AcceptOutcome::EMPTY};
-            }
-            continue;
-         }
-
-         return AcceptResult{
-           .outcome_    = AcceptOutcome::CONNECTED,
-           .socket_     = client,
-           .peer_       = peer,
-           .over_limit_ = true,
-         };
+      auto result = Admit(client, peer, discarded);
+      if (result) {
+         return std::move(*result);
       }
-
-      std::shared_ptr<ConnectionSlot> slot{};
-      try {
-         slot = std::make_shared<ConnectionSlotEnabler>(accounting_, peer);
-      } catch (...) {
-         static_cast<void>(Released(peer));
-         SocketPlatform::Close(client);
-         throw;
-      }
-
-      return AcceptResult{
-        .outcome_ = AcceptOutcome::CONNECTED,
-        .socket_  = client,
-        .peer_    = peer,
-        .slot_    = std::move(slot),
-      };
    }
 }
 

@@ -1463,6 +1463,102 @@ Server::StartSession(
    return Promise<void>{std::move(task)};
 }
 
+bool
+Server::AdmitRefusal(
+  std::shared_ptr<State> const&   state,
+  NativeSocket                    handle,
+  std::shared_ptr<RefusalPermit>& refusal
+) noexcept(false) {
+   auto const& config  = state->config_;
+   auto&       metrics = *config.metrics_;
+
+   // A 503 in clear would mean nothing to a TLS peer (it sees a record error, not a response)
+   // and a handshake would let excess connections burn work outside the ceiling.
+   if (config.tls_->Secured()) {
+      metrics.Add(Metric::CONNECTIONS_ACCEPTED);
+      metrics.Add(Metric::CONNECTIONS_SHED);
+      metrics.Add(Metric::CONNECTIONS_DROPPED);
+
+      SocketPlatform::Close(handle);
+      return false;
+   }
+
+   try {
+      // Allocate the permit before touching the counter: if allocation fails there is nothing
+      // to roll back and the handle is simply closed.
+      refusal = std::make_shared<RefusalPermit>(state);
+   } catch (...) {
+      SocketPlatform::Close(handle);
+      return false;
+   }
+
+   auto const limit  = config.policy_.max_pending_refusals_;
+   auto const before = state->refusing_.fetch_add(1, std::memory_order_acq_rel);
+   if (limit != 0 && before >= limit) {
+      state->refusing_.fetch_sub(1, std::memory_order_acq_rel);
+
+      metrics.Add(Metric::CONNECTIONS_ACCEPTED);
+      metrics.Add(Metric::CONNECTIONS_SHED);
+      metrics.Add(Metric::CONNECTIONS_DROPPED);
+
+      SocketPlatform::Close(handle);
+      return false;
+   }
+
+   refusal->Arm();
+   return true;
+}
+
+Promise<std::shared_ptr<ITransport>>
+Server::OpenTransport(std::shared_ptr<State> state, NativeSocket handle, bool over_limit) noexcept(
+  false
+) {
+   // The transport decides what the connection actually is. With a completion port the socket is
+   // associated with it and every read and write is posted; the TLS engine then decorates that
+   // transport rather than replacing it. Without a completion port the TLS engine builds the
+   // transport itself (plain TCP for `NullTlsEngine`, handshake and encryption for a real engine),
+   // so it must not be wrapped a second time.
+#if JSPRONET_HAS_IOCP
+   bool const proactor = state->proactor_ != nullptr;
+#endif
+
+   if (over_limit) {
+      // Answer shed connections in the clear: a TLS handshake for a peer that is about to
+      // receive 503 would let excess connections burn handshake work outside the ceiling.
+#if JSPRONET_HAS_IOCP
+      if (proactor) {
+         co_return MakeIocpTransport(
+           state->proactor_, handle, state->config_.limits_, state->config_.timeouts_
+         );
+      }
+#endif
+
+      co_return PlainTransport::Adopt(
+        state->NextPoller(), handle, state->config_.limits_, state->config_.timeouts_
+      );
+   }
+
+#if JSPRONET_HAS_IOCP
+   if (proactor) {
+      auto transport = MakeIocpTransport(
+        state->proactor_, handle, state->config_.limits_, state->config_.timeouts_
+      );
+
+      if (state->config_.tls_->Secured()) {
+         transport = co_await state->config_.tls_->Wrap(
+           std::move(transport), state->config_.limits_, state->config_.timeouts_
+         );
+      }
+
+      co_return transport;
+   }
+#endif
+
+   co_return co_await state->config_.tls_->Wrap(
+     state->NextPoller(), handle, state->config_.limits_, state->config_.timeouts_
+   );
+}
+
 Promise<void>
 Server::StartSessionBody(
   std::shared_ptr<State>          state,
@@ -1470,13 +1566,7 @@ Server::StartSessionBody(
   bool                            over_limit,
   std::shared_ptr<ConnectionSlot> slot
 ) noexcept(false) {
-   // The transport decides what the connection actually is. With a completion port the socket is
-   // associated with it and every read and write is posted; the TLS engine then decorates that
-   // transport rather than replacing it. Without a completion port the TLS engine builds the
-   // transport itself (plain TCP for `NullTlsEngine`, handshake and encryption for a real engine),
-   // so it must not be wrapped a second time.
-   auto transport = std::shared_ptr<ITransport>{};
-   bool proactor  = false;
+   bool proactor = false;
 #if JSPRONET_HAS_IOCP
    proactor = state->proactor_ != nullptr;
 #endif
@@ -1484,81 +1574,13 @@ Server::StartSessionBody(
    // Over-limit connections hold no admitted slot. They get their own in-flight ceiling so a
    // flood cannot keep unbounded sessions alive outside `max_connections_`.
    std::shared_ptr<RefusalPermit> refusal{};
-   if (over_limit) {
-      auto& metrics = *state->config_.metrics_;
-
-      // A 503 in clear would mean nothing to a TLS peer (it sees a record error, not a response)
-      // and a handshake would let excess connections burn work outside the ceiling.
-      if (state->config_.tls_->Secured()) {
-         metrics.Add(Metric::CONNECTIONS_ACCEPTED);
-         metrics.Add(Metric::CONNECTIONS_SHED);
-         metrics.Add(Metric::CONNECTIONS_DROPPED);
-
-         SocketPlatform::Close(handle);
-         co_return;
-      }
-
-      try {
-         // Allocate the permit before touching the counter: if allocation fails there is nothing
-         // to roll back and the handle is simply closed.
-         refusal = std::make_shared<RefusalPermit>(state);
-      } catch (...) {
-         SocketPlatform::Close(handle);
-         co_return;
-      }
-
-      auto const limit  = state->config_.policy_.max_pending_refusals_;
-      auto const before = state->refusing_.fetch_add(1, std::memory_order_acq_rel);
-      if (limit != 0 && before >= limit) {
-         state->refusing_.fetch_sub(1, std::memory_order_acq_rel);
-
-         metrics.Add(Metric::CONNECTIONS_ACCEPTED);
-         metrics.Add(Metric::CONNECTIONS_SHED);
-         metrics.Add(Metric::CONNECTIONS_DROPPED);
-
-         SocketPlatform::Close(handle);
-         co_return;
-      }
-
-      refusal->Arm();
+   if (over_limit && !AdmitRefusal(state, handle, refusal)) {
+      co_return;
    }
 
+   std::shared_ptr<ITransport> transport{};
    try {
-      if (over_limit) {
-         // Answer shed connections in the clear: a TLS handshake for a peer that is about to
-         // receive 503 would let excess connections burn handshake work outside the ceiling.
-#if JSPRONET_HAS_IOCP
-         if (proactor) {
-            transport = MakeIocpTransport(
-              state->proactor_, handle, state->config_.limits_, state->config_.timeouts_
-            );
-         } else
-#endif
-         {
-            transport = PlainTransport::Adopt(
-              state->NextPoller(), handle, state->config_.limits_, state->config_.timeouts_
-            );
-         }
-      } else {
-#if JSPRONET_HAS_IOCP
-         if (proactor) {
-            transport = MakeIocpTransport(
-              state->proactor_, handle, state->config_.limits_, state->config_.timeouts_
-            );
-
-            if (state->config_.tls_->Secured()) {
-               transport = co_await state->config_.tls_->Wrap(
-                 std::move(transport), state->config_.limits_, state->config_.timeouts_
-               );
-            }
-         } else
-#endif
-         {
-            transport = co_await state->config_.tls_->Wrap(
-              state->NextPoller(), handle, state->config_.limits_, state->config_.timeouts_
-            );
-         }
-      }
+      transport = co_await OpenTransport(state, handle, over_limit);
    } catch (std::exception const&) {
       // A failed TLS handshake is one bad connection, not a reason to stop accepting. The engine
       // leaves the accepted handle to its caller on failure; close it here and give the slot back.

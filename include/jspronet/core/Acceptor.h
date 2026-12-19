@@ -276,6 +276,20 @@ private:
    AcceptOutcome TryAccept(NativeSocket& socket, PeerKey& peer) noexcept(false);
 
    /**
+    * @brief Decide what to do with a freshly accepted connection.
+    *
+    * @param client Accepted handle; closed when the connection is refused.
+    * @param peer Peer identity, as returned by `TryAccept`.
+    * @param discarded Number of connections discarded by this `Next()` call; incremented when a
+    *                  shed connection is closed instead of handed to the caller.
+    *
+    * @return The result to surface, or `std::nullopt` when the connection was discarded and the
+    *         caller should accept the next one.
+    */
+   [[nodiscard]] std::optional<AcceptResult>
+   Admit(NativeSocket client, PeerKey peer, std::size_t& discarded) noexcept(false);
+
+   /**
     * @brief Whether admitting one more connection from `peer` would exceed a ceiling.
     *
     * @param peer Peer address, as returned by `TryAccept`.
