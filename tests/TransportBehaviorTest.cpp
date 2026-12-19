@@ -202,6 +202,31 @@ TEST_CASE("PlainTransport rejects operations after Stop", "[transport]") {
    inbound->Stop();
 }
 
+TEST_CASE("PlainTransport outlives a destroyed SocketReadiness facade", "[transport]") {
+   // Transports hold a retained lease on the poller state: a worker thread or deferred coroutine
+   // can still release a transport after the owner scope has destroyed the readiness facade.
+   transport::SocketPlatform                  runtime{};
+   Pool<true, 2>                              pool{"transport lifetime test"};
+   Pair                                       pair;
+   std::shared_ptr<transport::PlainTransport> transport;
+
+   {
+      transport::SocketReadiness readiness{pool};
+      transport = transport::PlainTransport::Adopt(readiness, pair.ReleaseClient());
+   }
+
+   // The facade is gone; the poller is stopped, so new operations reject instead of touching a
+   // destroyed object or hanging on a dead poller. The peer keeps the socket open so the read
+   // really needs readiness rather than observing EOF.
+   std::array<char, 8> buffer{};
+   auto                read = transport->Read(buffer);
+   WaitDone(read);
+   REQUIRE(read.Rejected());
+
+   transport->Stop();
+   transport.reset();
+}
+
 TEST_CASE("PlainTransport handles empty and large gathered writes", "[transport]") {
    Pool<true, 2>              pool{"transport write test"};
    transport::SocketReadiness readiness{pool};

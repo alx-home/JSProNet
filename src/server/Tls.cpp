@@ -39,8 +39,11 @@ NullTlsEngine::Wrap(
 ) noexcept(false) {
    // A plain transport is already an `ITransport`, so there is nothing to negotiate and nothing to
    // decrypt: the seam costs one virtual call and no dependency.
-   auto task = [&readiness, socket, limits, timeouts]() -> Promise<std::shared_ptr<ITransport>> {
-      co_return PlainTransport::Adopt(readiness, socket, limits, timeouts);
+   auto task = [readiness = readiness.Retain(),
+                socket,
+                limits,
+                timeouts]() mutable -> Promise<std::shared_ptr<ITransport>> {
+      co_return PlainTransport::Adopt(std::move(readiness), socket, limits, timeouts);
    };
 
    return Promise<std::shared_ptr<ITransport>>{std::move(task)};

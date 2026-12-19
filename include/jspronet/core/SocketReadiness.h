@@ -42,10 +42,10 @@ namespace transport {
  * @brief Shared poller that completes socket reads and writes through a promise pool.
  */
 class SocketReadiness {
-public:
-   /** @brief Schedules a completion on the pool. */
-   using CompletionDispatcher = std::function<void(std::function<void()>)>;
+   /** @brief Shared poller state; owned through `std::shared_ptr` by this class and its leases. */
+   class Impl;
 
+public:
    /** @brief Direction a socket is being waited on for. */
    enum class Event {
       /** @brief The socket can be read without blocking. */
@@ -53,6 +53,58 @@ public:
       /** @brief The socket can be written without blocking. */
       WRITE,
    };
+
+   /** @brief Schedules a completion on the pool. */
+   using CompletionDispatcher = std::function<void(std::function<void()>)>;
+
+   /**
+    * @brief Shared lease on a poller's state, usable even after the SocketReadiness object is gone.
+    *
+    * A SocketReadiness facade destroys its poller in its destructor but transfers and async
+    * operations can still be running on worker threads for a short time afterwards. Objects that
+    * keep such references (transports, handshakes) store a lease fetched with `Retain()` instead:
+    * the state stays alive until they release it, teardown still stops the poller, and operations
+    * started after the owner is gone are rejected like on any stopped poller.
+    */
+   class Retained {
+   public:
+      Retained() noexcept = default;
+
+      /** @brief Backend this poller waits with. */
+      [[nodiscard]] std::string_view BackendName() const noexcept;
+
+      /** @brief Read the clock this poller measures deadlines with. */
+      [[nodiscard]] std::chrono::steady_clock::time_point Now() const noexcept;
+
+      /** @brief Wait for a socket to become readable or writable. */
+      [[nodiscard]] Promise<void> Wait(NativeSocket socket, Event event) noexcept(false);
+
+      /** @brief Wait for readiness, rejecting if it does not arrive before a deadline. */
+      [[nodiscard]] Promise<void> Wait(
+        NativeSocket                          socket,
+        Event                                 event,
+        std::chrono::steady_clock::time_point deadline
+      ) noexcept(false);
+
+      /** @brief Cancel pending waits and retire the poll snapshot containing the socket. */
+      void Cancel(NativeSocket socket) noexcept;
+
+      /** @brief Stop the poller. */
+      void Stop() noexcept;
+
+   private:
+      friend class SocketReadiness;
+      explicit Retained(std::shared_ptr<Impl> impl) noexcept;
+
+      std::shared_ptr<Impl> impl_{};
+   };
+
+   /**
+    * @brief Obtain a keep-alive lease on the poller state.
+    *
+    * @return A lease that keeps the poller state alive after this facade is destroyed.
+    */
+   [[nodiscard]] Retained Retain() const noexcept { return Retained{impl_}; }
 
    /**
     * @brief Start the shared readiness poller.
@@ -211,7 +263,6 @@ private:
    SocketReadiness(CompletionDispatcher dispatcher, std::shared_ptr<Metrics> metrics) noexcept(
      false
    );
-   class Impl;
    std::shared_ptr<Impl> impl_;
 };
 

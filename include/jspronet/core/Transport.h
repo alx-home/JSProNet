@@ -147,7 +147,8 @@ public:
    /**
     * @brief Adopt a native socket and make it nonblocking.
     *
-    * @param readiness Readiness service, which must outlive this transport.
+    * @param readiness Readiness service whose state is retained by the transport: the facade may be
+    * destroyed before it.
     * @param socket Valid native socket; ownership transfers on success.
     *
     * @return Shared transport owning the socket.
@@ -161,7 +162,8 @@ public:
    /**
     * @brief Adopt a native socket with explicit limits and deadlines.
     *
-    * @param readiness Readiness service, which must outlive this transport.
+    * @param readiness Readiness service whose state is retained by the transport: the facade may be
+    * destroyed before it.
     * @param socket Valid native socket; ownership transfers on success.
     * @param limits Size limits to apply.
     * @param timeouts Deadlines to apply.
@@ -176,9 +178,28 @@ public:
    ) noexcept(false);
 
    /**
+    * @brief Adopt a native socket using a retained readiness lease.
+    *
+    * @param readiness Lease obtained from `SocketReadiness::Retain()`; it keeps the poller state
+    *                  alive even if the facade is destroyed while the transport is still finishing.
+    * @param socket Valid native socket; ownership transfers on success.
+    * @param limits Size limits to apply.
+    * @param timeouts Deadlines to apply.
+    *
+    * @return Shared transport owning the socket.
+    */
+   [[nodiscard]] static std::shared_ptr<PlainTransport> Adopt(
+     SocketReadiness::Retained readiness,
+     NativeSocket              socket,
+     Limits                    limits,
+     Timeouts                  timeouts
+   ) noexcept(false);
+
+   /**
     * @brief Adopt a native socket and make it nonblocking.
     *
-    * @param readiness Readiness service, which must outlive this transport.
+    * @param readiness Readiness service whose state is retained by the transport: the facade may be
+    * destroyed before it.
     * @param socket Valid native socket; ownership transfers on success.
     * @param limits Size limits used for reads and writes.
     *
@@ -188,7 +209,8 @@ public:
    /**
     * @brief Adopt a native socket and make it nonblocking.
     *
-    * @param readiness Readiness service, which must outlive this transport.
+    * @param readiness Readiness service whose state is retained by the transport: the facade may be
+    * destroyed before it.
     * @param socket Valid native socket; ownership transfers on success.
     * @param limits Size limits used for reads and writes.
     * @param timeouts Deadlines applied to each read and write.
@@ -201,6 +223,24 @@ public:
      NativeSocket     socket,
      Limits           limits   = Limits::Default(),
      Timeouts         timeouts = Timeouts::Default()
+   ) noexcept(false);
+
+   /**
+    * @brief Adopt a native socket and make it nonblocking, retaining the readiness state.
+    *
+    * @param readiness Lease obtained from `SocketReadiness::Retain()`.
+    * @param socket Valid native socket; ownership transfers on success.
+    * @param limits Size limits used for reads and writes.
+    * @param timeouts Deadlines applied to each read and write.
+    *
+    * @throws std::invalid_argument when the handle is invalid.
+    * @throws std::system_error when the socket cannot be made nonblocking.
+    */
+   PlainTransport(
+     SocketReadiness::Retained readiness,
+     NativeSocket              socket,
+     Limits                    limits   = Limits::Default(),
+     Timeouts                  timeouts = Timeouts::Default()
    ) noexcept(false);
 
    /** @brief Close the socket. */
@@ -274,11 +314,19 @@ public:
    [[nodiscard]] NativeSocket Release() noexcept;
 
    /**
-    * @brief Readiness poller this transport waits with.
+    * @brief Readiness poller this transport was constructed with.
     *
-    * @return The poller passed at construction; it outlives this transport.
+    * @return The poller passed at construction; it must be alive for this call. Internal
+    *         operations use a retained lease and stay safe even if it was destroyed.
     */
-   [[nodiscard]] SocketReadiness& Readiness() noexcept { return readiness_; }
+   [[nodiscard]] SocketReadiness& Readiness() noexcept { return *readiness_owner_; }
+
+   /**
+    * @brief Keep-alive lease on the readiness poller state.
+    *
+    * @return A lease that can be handed to another component or coroutine.
+    */
+   [[nodiscard]] SocketReadiness::Retained RetainReadiness() const noexcept { return readiness_; }
 
    /**
     * @brief Read available bytes into a string sized by `Limits::read_buffer_bytes_`.
@@ -349,13 +397,14 @@ private:
     */
    static Promise<std::string> ReadStringImpl(std::shared_ptr<PlainTransport> self);
 
-   SocketReadiness&  readiness_;
-   NativeSocket      socket_;
-   bool              owns_socket_{true};
-   Limits            limits_{};
-   Timeouts          timeouts_{};
-   std::mutex        mutex_{};
-   std::atomic<bool> stopped_{false};
+   SocketReadiness::Retained readiness_;
+   SocketReadiness*          readiness_owner_{nullptr};
+   NativeSocket              socket_;
+   bool                      owns_socket_{true};
+   Limits                    limits_{};
+   Timeouts                  timeouts_{};
+   std::mutex                mutex_{};
+   std::atomic<bool>         stopped_{false};
    /** @brief Absolute end of the overall read deadline, when one is armed; guarded by `mutex_`. */
    std::optional<std::chrono::steady_clock::time_point> read_deadline_{};
 

@@ -54,13 +54,35 @@ PlainTransport::Adopt(
    );
 }
 
+std::shared_ptr<PlainTransport>
+PlainTransport::Adopt(
+  SocketReadiness::Retained readiness,
+  NativeSocket              socket,
+  Limits                    limits,
+  Timeouts                  timeouts
+) noexcept(false) {
+   return std::make_shared<PlainTransport>(
+     std::move(readiness), socket, std::move(limits), std::move(timeouts)
+   );
+}
+
 PlainTransport::PlainTransport(
   SocketReadiness& readiness,
   NativeSocket     socket,
   Limits           limits,
   Timeouts         timeouts
 )
-   : readiness_{readiness}
+   : PlainTransport(readiness.Retain(), socket, std::move(limits), std::move(timeouts)) {
+   readiness_owner_ = &readiness;
+}
+
+PlainTransport::PlainTransport(
+  SocketReadiness::Retained readiness,
+  NativeSocket              socket,
+  Limits                    limits,
+  Timeouts                  timeouts
+)
+   : readiness_{std::move(readiness)}
    , socket_{socket}
    , limits_{std::move(limits)}
    , timeouts_{std::move(timeouts)} {

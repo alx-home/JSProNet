@@ -129,9 +129,11 @@ OpenSslTlsEngine::Wrap(
       );
    }
 
-   auto impl = impl_;
+   auto impl     = impl_;
+   auto retained = readiness.Retain();
    return Promise<std::shared_ptr<ITransport>>{
-     [impl, &readiness, socket, limits, timeouts]() -> Promise<std::shared_ptr<ITransport>> {
+     [impl, readiness = std::move(retained), socket, limits, timeouts]() mutable
+       -> Promise<std::shared_ptr<ITransport>> {
         SocketPlatform::Nonblocking(socket);
 
         SSL* ssl = SSL_new(impl->ctx_);
@@ -164,7 +166,12 @@ OpenSslTlsEngine::Wrap(
         }
 
         co_return std::make_shared<detail::OpenSslTransport>(
-          ssl, readiness, socket, std::shared_ptr<ITransport>{}, std::move(limits), timeouts
+          ssl,
+          std::move(readiness),
+          socket,
+          std::shared_ptr<ITransport>{},
+          std::move(limits),
+          timeouts
         );
      }
    };

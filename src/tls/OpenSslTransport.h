@@ -46,7 +46,7 @@ namespace transport::detail {
 
 /** @brief Drive an OpenSSL handshake through SocketReadiness waits. */
 [[nodiscard]] Promise<void>
-Handshake(SSL* ssl, SocketReadiness& readiness, NativeSocket socket, Timeouts timeouts);
+Handshake(SSL* ssl, SocketReadiness::Retained readiness, NativeSocket socket, Timeouts timeouts);
 
 /**
  * @brief ITransport that encrypts and decrypts through an OpenSSL SSL object over a non-blocking
@@ -58,7 +58,7 @@ class OpenSslTransport final
 public:
    OpenSslTransport(
      SSL*                        ssl,
-     SocketReadiness&            readiness,
+     SocketReadiness::Retained   readiness,
      NativeSocket                socket,
      std::shared_ptr<ITransport> inner,
      Limits                      limits,
@@ -83,7 +83,7 @@ private:
    static Promise<void>        WriteImpl(std::shared_ptr<OpenSslTransport> self, std::string data);
 
    SSL*                                                 ssl_{};
-   SocketReadiness&                                     readiness_;
+   SocketReadiness::Retained                            readiness_;
    NativeSocket                                         socket_{};
    std::shared_ptr<ITransport>                          inner_{};
    Limits                                               limits_{};

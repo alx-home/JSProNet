@@ -71,10 +71,12 @@ SchannelTlsEngine::Wrap(
       );
    }
 
-   auto impl = impl_;
+   auto impl     = impl_;
+   auto retained = readiness.Retain();
    return Promise<std::shared_ptr<ITransport>>{
-     [impl, &readiness, socket, limits, timeouts]() -> Promise<std::shared_ptr<ITransport>> {
-        auto inner = PlainTransport::Adopt(readiness, socket, limits, timeouts);
+     [impl, readiness = std::move(retained), socket, limits, timeouts]() mutable
+       -> Promise<std::shared_ptr<ITransport>> {
+        auto inner = PlainTransport::Adopt(std::move(readiness), socket, limits, timeouts);
 
         try {
            auto handshake = co_await detail::AcceptSchannel(impl->credentials_, inner, timeouts);

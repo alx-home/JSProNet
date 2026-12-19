@@ -55,7 +55,7 @@ ThrowSslError(int ssl_error, char const* action) {
 
 std::chrono::steady_clock::time_point
 WaitDeadline(
-  SocketReadiness&                                     readiness,
+  SocketReadiness::Retained const&                     readiness,
   std::optional<std::chrono::steady_clock::time_point> read_deadline,
   Duration                                             fallback_budget
 ) {
@@ -86,10 +86,15 @@ OpenSslError() {
 }
 
 Promise<void>
-HandshakeImpl(SSL* ssl, SocketReadiness* readiness, NativeSocket socket, Timeouts timeouts) {
+HandshakeImpl(
+  SSL*                      ssl,
+  SocketReadiness::Retained readiness,
+  NativeSocket              socket,
+  Timeouts                  timeouts
+) {
    auto const budget = timeouts.header_ > Duration::zero() ? timeouts.header_ : Duration{30'000};
    auto const deadline =
-     readiness->Now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(budget);
+     readiness.Now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(budget);
 
    for (;;) {
       ERR_clear_error();
@@ -100,12 +105,12 @@ HandshakeImpl(SSL* ssl, SocketReadiness* readiness, NativeSocket socket, Timeout
 
       int const error = SSL_get_error(ssl, result);
       if (error == SSL_ERROR_WANT_READ) {
-         co_await readiness->Wait(socket, SocketReadiness::Event::READ, deadline);
+         co_await readiness.Wait(socket, SocketReadiness::Event::READ, deadline);
          continue;
       }
 
       if (error == SSL_ERROR_WANT_WRITE) {
-         co_await readiness->Wait(socket, SocketReadiness::Event::WRITE, deadline);
+         co_await readiness.Wait(socket, SocketReadiness::Event::WRITE, deadline);
          continue;
       }
 
@@ -114,22 +119,22 @@ HandshakeImpl(SSL* ssl, SocketReadiness* readiness, NativeSocket socket, Timeout
 }
 
 Promise<void>
-Handshake(SSL* ssl, SocketReadiness& readiness, NativeSocket socket, Timeouts timeouts) {
-   return Promise<void>{[ssl, &readiness, socket, timeouts]() {
-      return HandshakeImpl(ssl, &readiness, socket, timeouts);
+Handshake(SSL* ssl, SocketReadiness::Retained readiness, NativeSocket socket, Timeouts timeouts) {
+   return Promise<void>{[ssl, readiness = std::move(readiness), socket, timeouts]() mutable {
+      return HandshakeImpl(ssl, std::move(readiness), socket, timeouts);
    }};
 }
 
 OpenSslTransport::OpenSslTransport(
   SSL*                        ssl,
-  SocketReadiness&            readiness,
+  SocketReadiness::Retained   readiness,
   NativeSocket                socket,
   std::shared_ptr<ITransport> inner,
   Limits                      limits,
   Timeouts                    timeouts
 )
    : ssl_{ssl}
-   , readiness_{readiness}
+   , readiness_{std::move(readiness)}
    , socket_{socket}
    , inner_{std::move(inner)}
    , limits_{std::move(limits)}

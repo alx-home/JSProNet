@@ -163,8 +163,8 @@ OpenSslClientTlsEngine::Wrap(
            };
         }
 
-        SocketReadiness& readiness = plain->Readiness();
-        NativeSocket     socket    = plain->Handle();
+        auto         readiness = plain->RetainReadiness();
+        NativeSocket socket    = plain->Handle();
 
         SSL* ssl = SSL_new(impl->ctx_);
         if (ssl == nullptr) {
@@ -214,6 +214,7 @@ OpenSslClientTlsEngine::Wrap(
            co_await detail::Handshake(ssl, readiness, socket, timeouts);
         } catch (...) {
            SSL_free(ssl);
+           readiness.Cancel(socket);
            if (inner) {
               inner->Stop();
            }
@@ -230,7 +231,7 @@ OpenSslClientTlsEngine::Wrap(
         }
 
         result.transport_ = std::make_shared<detail::OpenSslTransport>(
-          ssl, readiness, socket, std::move(inner), std::move(limits), timeouts
+          ssl, std::move(readiness), socket, std::move(inner), std::move(limits), timeouts
         );
 
         co_return result;

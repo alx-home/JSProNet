@@ -1066,4 +1066,65 @@ SocketReadiness::Stop() noexcept {
    impl->Stop();
 }
 
+SocketReadiness::Retained::Retained(std::shared_ptr<Impl> impl) noexcept
+   : impl_{std::move(impl)} {}
+
+std::string_view
+SocketReadiness::Retained::BackendName() const noexcept {
+   if (!impl_) {
+      return "none";
+   }
+
+   return impl_->BackendName();
+}
+
+std::chrono::steady_clock::time_point
+SocketReadiness::Retained::Now() const noexcept {
+   if (!impl_) {
+      return {};
+   }
+
+   return impl_->Now();
+}
+
+Promise<void>
+SocketReadiness::Retained::Wait(NativeSocket socket, Event event) noexcept(false) {
+   if (!impl_) {
+      return Promise<void>::template Reject<std::runtime_error>(
+        "Socket readiness poller is not available"
+      );
+   }
+
+   return impl_->Wait(socket, event, {});
+}
+
+Promise<void>
+SocketReadiness::Retained::Wait(
+  NativeSocket                          socket,
+  Event                                 event,
+  std::chrono::steady_clock::time_point deadline
+) noexcept(false) {
+   if (!impl_) {
+      return Promise<void>::template Reject<std::runtime_error>(
+        "Socket readiness poller is not available"
+      );
+   }
+
+   return impl_->Wait(socket, event, deadline);
+}
+
+void
+SocketReadiness::Retained::Cancel(NativeSocket socket) noexcept {
+   if (impl_) {
+      impl_->Cancel(socket);
+   }
+}
+
+void
+SocketReadiness::Retained::Stop() noexcept {
+   if (impl_) {
+      impl_->Stop();
+   }
+}
+
 }  // namespace transport
