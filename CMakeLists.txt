@@ -458,6 +458,7 @@ if(JSPRONET_BUILD_TESTS)
     transport_test(static_files_test StaticFilesTest)
     transport_test(features_test FeaturesTest)
     transport_test(gap_test CoveragePathsTest)
+    transport_test(deep_coverage_test CoverageDeepTest)
     if(JSPRONET_TLS_ENABLED AND TARGET OpenSSL::SSL AND TARGET OpenSSL::Crypto)
         # The OpenSSL TLS test includes OpenSSL headers directly, and JSProNet links OpenSSL
         # privately, so the test target has to carry the include directories itself.
@@ -518,6 +519,32 @@ if(JSPRONET_BUILD_TESTS)
             -Wl,--wrap=accept -Wl,--wrap=send -Wl,--wrap=recv -Wl,--wrap=poll
             -Wl,--wrap=wslay_event_context_server_init -Wl,--wrap=wslay_event_recv
             -Wl,--wrap=wslay_event_send -Wl,--wrap=wslay_event_queue_msg)
+    endif()
+
+    transport_test(coverage_fault_test CoverageFaultTest)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_options(coverage_fault_test PRIVATE
+            -Wl,--wrap=RAND_bytes -Wl,--wrap=EVP_Digest -Wl,--wrap=send -Wl,--wrap=setsockopt
+            -Wl,--wrap=epoll_create1 -Wl,--wrap=epoll_ctl -Wl,--wrap=epoll_wait
+            -Wl,--wrap=wslay_event_queue_msg_ex -Wl,--wrap=pthread_setname_np
+            -Wl,--wrap=getaddrinfo -Wl,--wrap=freeaddrinfo)
+        if(JSPRONET_TLS_ENABLED AND TARGET OpenSSL::SSL)
+            target_link_options(coverage_fault_test PRIVATE
+                -Wl,--wrap=SSL_CTX_new -Wl,--wrap=SSL_CTX_ctrl
+                -Wl,--wrap=SSL_CTX_set_default_verify_paths -Wl,--wrap=SSL_CTX_check_private_key
+                -Wl,--wrap=SSL_new -Wl,--wrap=BIO_new_socket)
+        endif()
+        if(JSPRONET_COMPRESSION STREQUAL "zlib" OR JSPRONET_COMPRESSION STREQUAL "zlib-ng")
+            target_compile_definitions(coverage_fault_test PRIVATE COVERAGE_FAULT_ZLIB=1)
+            target_link_options(coverage_fault_test PRIVATE
+                -Wl,--wrap=deflateInit2_ -Wl,--wrap=inflateInit2_ -Wl,--wrap=deflate -Wl,--wrap=inflate)
+        endif()
+        if(JSPRONET_BROTLI)
+            target_compile_definitions(coverage_fault_test PRIVATE COVERAGE_FAULT_BROTLI=1)
+            target_link_options(coverage_fault_test PRIVATE
+                -Wl,--wrap=BrotliEncoderMaxCompressedSize -Wl,--wrap=BrotliEncoderCompress
+                -Wl,--wrap=BrotliDecoderCreateInstance)
+        endif()
     endif()
 endif()
 
