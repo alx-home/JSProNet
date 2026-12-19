@@ -135,13 +135,21 @@ Acceptor::Released(PeerKey peer) noexcept {
       }
    }
 
-   auto const live = connections_.load();
-   if (live == 0) {
-      return 0;
+   // Sessions finish concurrently on several threads, so the decrement must be an atomic
+   // read-modify-write: a load/store pair lets two closers read the same count and lose one
+   // decrement, leaving `Connections()` stuck above zero after every socket is gone.
+   auto live = connections_.load(std::memory_order_acquire);
+   while (live != 0) {
+      if (
+        connections_.compare_exchange_weak(
+          live, live - 1, std::memory_order_acq_rel, std::memory_order_acquire
+        )
+      ) {
+         return live - 1;
+      }
    }
 
-   connections_.store(live - 1);
-   return live - 1;
+   return 0;
 }
 
 bool

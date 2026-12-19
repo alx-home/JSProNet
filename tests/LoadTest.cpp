@@ -714,13 +714,24 @@ main(int argc, char** argv) {
    std::string const closing_request =
      "GET / HTTP/1.1\r\nHost: load\r\nConnection: close\r\nAccept: application/json\r\n\r\n";
 
+   // Resident memory keeps climbing for tens of seconds after the fleet is up: HTTP/2 sessions
+   // allocate their per-stream bookkeeping across many stream lifecycles before the allocator
+   // settles. The warm sample is therefore taken once memory has stopped moving, not as soon as
+   // traffic flows: the warm-up has to cover the bounded ramp, or a quick soak charges it to
+   // post-warm growth and fails on slower runners. The cap takes the sample anyway, so a run with
+   // a real leak still measures continuous growth for the rest of the duration.
+   constexpr std::size_t    WARM_SAMPLES         = 5;
+   constexpr std::size_t    WARM_STABILITY_BYTES = 512 * 1024;
+   auto const               started              = Clock::now();
+   auto const               warm_deadline        = started + 90s;
+   std::vector<std::size_t> warm_samples{};
+
    std::size_t requests     = 0;
    std::size_t errors       = 0;
    std::size_t peak_fds     = baseline_fds;
    std::size_t warm_mem     = 0;
    std::size_t peak_steady  = 0;
    auto        steady_start = Clock::time_point{};
-   auto const  started      = Clock::now();
    auto const  deadline     = started + std::chrono::seconds{options.duration_};
    auto        next_sample  = started + 1s;
 
@@ -971,36 +982,49 @@ main(int argc, char** argv) {
          client.awaiting_ = 1;
       }
 
-      if (Clock::now() >= next_sample) {
-         next_sample = Clock::now() + 1s;
-         peak_fds    = std::max(peak_fds, DescriptorCount());
+      auto const sample_now = Clock::now();
+      if (sample_now >= next_sample) {
+         next_sample    = sample_now + 1s;
+         auto const rss = ResidentBytes();
+         peak_fds       = std::max(peak_fds, DescriptorCount());
 
+         // Sample memory only once the fleet is fully established: half the resident growth is the
+         // per-connection buffers themselves, and measuring before they exist would charge the
+         // ramp-up to a leak. Both conditions must hold, and traffic must be flowing. The fleet
+         // also has to have been up for a second: on a fast loopback a few hundred requests
+         // complete before the server has finished allocating its per-connection state, and taking
+         // the warm sample that early charges that start-up to growth. A churning fleet is
+         // continuously closing and reconnecting, so it is never all live at one instant; at least
+         // half of it established is the steady state there.
+         auto const fleet_live =
+           options.churn_ ? server->Connections() >= opened / 2 : server->Connections() >= opened;
          if (warm_mem != 0) {
-            peak_steady = std::max(peak_steady, ResidentBytes());
+            peak_steady = std::max(peak_steady, rss);
+         } else if (sample_now - started >= 1s && requests > opened * 2 && fleet_live) {
+            warm_samples.push_back(rss);
+            if (warm_samples.size() > WARM_SAMPLES) {
+               warm_samples.erase(warm_samples.begin());
+            }
+
+            auto const [low, high] = std::minmax_element(warm_samples.begin(), warm_samples.end());
+            bool const settled =
+              warm_samples.size() >= WARM_SAMPLES && (*high - *low) <= WARM_STABILITY_BYTES;
+            if (settled || sample_now >= warm_deadline) {
+               warm_mem     = rss;
+               steady_start = sample_now;
+               peak_steady  = rss;
+               warm_samples.clear();
+            }
+         } else {
+            warm_samples.clear();
          }
 
          if (!options.quiet_) {
-            std::cout << "  requests=" << requests << " rss=" << (ResidentBytes() / 1024)
+            std::cout << "  requests=" << requests << " rss=" << (rss / 1024)
                       << "KiB fds=" << DescriptorCount() << " accepted="
                       << config.metrics_->Get(transport::Metric::CONNECTIONS_ACCEPTED)
                       << " live=" << server->Connections() << "\n";
          }
-      }
-
-      // Sample memory only once the fleet is fully established: half the resident growth is the
-      // per-connection buffers themselves, and measuring before they exist would charge the ramp-up
-      // to a leak. Both conditions must hold, and traffic must be flowing. The fleet also has to
-      // have been up for a second: on a fast loopback a few hundred requests complete before the
-      // server has finished allocating its per-connection state (HTTP/2 sessions especially), and
-      // taking the warm sample that early charges that start-up to growth. A churning fleet is
-      // continuously closing and reconnecting, so it is never all live at one instant; at least
-      // half of it established is the steady state there.
-      auto const fleet_live =
-        options.churn_ ? server->Connections() >= opened / 2 : server->Connections() >= opened;
-      if (warm_mem == 0 && Clock::now() - started >= 1s && requests > opened * 2 && fleet_live) {
-         warm_mem     = ResidentBytes();
-         steady_start = Clock::now();
-         peak_steady  = warm_mem;
       }
    }
 

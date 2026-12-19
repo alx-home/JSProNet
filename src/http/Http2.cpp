@@ -109,7 +109,19 @@ public:
       nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, &OnStreamClose);
       nghttp2_session_callbacks_set_send_callback(callbacks, &OnSend);
 
-      auto const status = nghttp2_session_server_new(&session_, callbacks, this);
+      // nghttp2 otherwise retains up to MAX_CONCURRENT_STREAMS closed streams per session to keep
+      // them in its RFC 7540 priority tree. Nothing here schedules streams by priority, so that
+      // retention is pure overhead: a soak of 500 connections showed about twenty kilobytes per
+      // connection for it.
+      nghttp2_option* option = nullptr;
+      if (nghttp2_option_new(&option) != 0) {
+         nghttp2_session_callbacks_del(callbacks);
+         throw TransportError{ErrorCode::INVALID_HTTP, "Cannot allocate HTTP/2 options"};
+      }
+      nghttp2_option_set_no_closed_streams(option, 1);
+
+      auto const status = nghttp2_session_server_new2(&session_, callbacks, this, option);
+      nghttp2_option_del(option);
       nghttp2_session_callbacks_del(callbacks);
 
       if (status != 0) {
