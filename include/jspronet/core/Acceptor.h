@@ -30,23 +30,96 @@ SOFTWARE.
 
 #include <promise/promise.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
-#include <unordered_map>
+#include <memory>
+#include <optional>
 
 namespace transport {
+
+class Acceptor;
+class ConnectionSlot;
 
 /**
  * @brief Opaque per-peer identity used for `ConnectionPolicy::max_per_peer_` accounting.
  *
- * An IPv4 peer is its 32-bit address in host order, so existing values are unchanged. A native
- * IPv6 peer is a 64-bit hash of its 16-byte address with the top bit set, which keeps it disjoint
- * from every IPv4 key. An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) maps to the IPv4 key, so a
- * dual-stack listener counts both spellings of the same peer together.
+ * The key carries the full address: the address family, all sixteen address bytes for IPv6 and
+ * the scope identifier for scoped addresses such as link-local ones. Nothing is hashed away, so
+ * two peers can never collide. An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) maps to the IPv4
+ * key, so a dual-stack listener counts both spellings of the same peer together.
  */
-using PeerKey = std::uint64_t;
+struct PeerKey {
+   /** @brief Address family: 4 for IPv4, 6 for IPv6, 0 for an unset key. */
+   std::uint8_t family_{0};
+   /** @brief Network-order address bytes; IPv4 uses the first four, the rest stay zero. */
+   std::array<std::uint8_t, 16> address_{};
+   /** @brief IPv6 scope identifier, zero when not scoped. */
+   std::uint32_t scope_id_{0};
+
+   /** @brief Two keys are equal when their family, address and scope are equal. */
+   [[nodiscard]] friend constexpr bool operator==(PeerKey const&, PeerKey const&) noexcept =
+     default;
+};
+
+/** @brief Hash functor for `PeerKey`; mixes every byte of the key. */
+struct PeerKeyHash {
+   /**
+    * @brief Hash a peer key.
+    *
+    * @param key Key to hash.
+    *
+    * @return A hash over the family, address bytes and scope identifier.
+    */
+   [[nodiscard]] std::size_t operator()(PeerKey const& key) const noexcept;
+};
+
+/**
+ * @brief One-shot ownership token for a connection's accounting slot.
+ *
+ * An accepted connection holds one slot in both the global and the per-peer counts. The token
+ * returns that slot exactly once: releasing it through `Release()` and letting it be destroyed, or
+ * calling `Release()` twice, cannot decrement the counters twice. Shed connections come with no
+ * token, because their slot was returned before the connection was handed over.
+ *
+ * @note The token is copyable through `std::shared_ptr` semantics; all copies share the same
+ *       one-shot state.
+ */
+class ConnectionSlot {
+public:
+   /** @brief Internal accounting state shared with the acceptor; defined in the implementation. */
+   struct State;
+
+   /**
+    * @brief Create a token for one admitted connection.
+    *
+    * @param state Shared accounting state.
+    * @param peer Peer the connection came from.
+    */
+   ConnectionSlot(std::shared_ptr<State> state, PeerKey peer) noexcept;
+
+   /** @brief Release the slot if it has not been released yet. */
+   ~ConnectionSlot();
+
+   ConnectionSlot(ConnectionSlot const&)            = delete;
+   ConnectionSlot& operator=(ConnectionSlot const&) = delete;
+   ConnectionSlot(ConnectionSlot&&)                 = delete;
+   ConnectionSlot& operator=(ConnectionSlot&&)      = delete;
+
+   /**
+    * @brief Return the slot, once.
+    *
+    * @return The number of live connections after the release, or `std::nullopt` when the slot
+    *         was already released (or its peer is no longer accounted for).
+    */
+   [[nodiscard]] std::optional<std::size_t> Release() noexcept;
+
+private:
+   std::shared_ptr<State> state_{};
+   PeerKey                peer_{};
+   std::atomic<bool>      released_{false};
+};
 
 /**
  * @brief Why an accept attempt produced no connection.
@@ -79,6 +152,15 @@ struct AcceptResult {
     * `Acceptor::Connections()`.
     */
    bool over_limit_{};
+   /**
+    * @brief One-shot slot token for an admitted connection.
+    *
+    * Present when `outcome_ == CONNECTED` and `!over_limit_`; null otherwise. Passing the token
+    * to the session that owns the connection, or releasing it, returns the slot exactly once.
+    * Callers should release through this token rather than `Acceptor::Released()` so a duplicate
+    * release cannot decrement another connection's slot.
+    */
+   std::shared_ptr<ConnectionSlot> slot_{};
 };
 
 /**
@@ -104,7 +186,7 @@ public:
      ConnectionPolicy policy = ConnectionPolicy::Default()
    ) noexcept(false);
 
-   /** @brief Close the listener and refuse further connections. */
+   /** @brief Close the listener. */
    ~Acceptor();
 
    Acceptor(Acceptor const&)            = delete;
@@ -113,44 +195,68 @@ public:
    /**
     * @brief Accept the next pending connection, draining the backlog first.
     *
+    * Discarding over-limit connections when `shed_with_503_` is off stops after a bounded number
+    * per call so a sustained flood cannot keep `Stop()` or other work waiting. Interrupted and
+    * aborted accepts are retried; descriptor exhaustion is reported as `EXHAUSTED` with a grown
+    * back-off; a successful accept resets it.
+    *
     * @return The connection, or the reason there is none. Never blocks.
     *
-    * @throws std::system_error for a listener error that is not descriptor exhaustion.
+    * @throws std::system_error for a listener error that is not descriptor exhaustion,
+    *         interruption or an aborted connection.
     */
    [[nodiscard]] AcceptResult Next() noexcept(false);
 
    /**
     * @brief Wait until the listener has something to accept and try once.
     *
+    * A cancellation caused by `Stop()` while this wait is pending resolves with `STOPPED` rather
+    * than rejecting.
+    *
     * @return The outcome of that single attempt.
     *
-    * @note `EXHAUSTED` still sets the back-off; the caller decides whether to sleep or to stop
+    * @note `EXHAUSTED` still grows the back-off; the caller decides whether to sleep or to stop
     *       accepting until connections close.
     */
    [[nodiscard]] WPromise<AcceptResult> WaitNext() noexcept(false);
 
    /**
-    * @brief Record that a connection closed, freeing a slot.
+    * @brief Record that a connection with the given `peer` closed, freeing a slot.
+    *
+    * Kept for callers that manage connections without the slot token. The global count is only
+    * decremented when the peer has a counted connection to give back, so an unknown or duplicate
+    * peer cannot take another connection's slot. Without a token a second release for the same
+    * peer cannot be told apart from a second connection of that peer closing; prefer releasing
+    * the `ConnectionSlot` from `AcceptResult`.
     *
     * @param peer Peer address the connection came from. Passing it is what keeps
     *        `ConnectionPolicy::max_per_peer_` from locking a peer out forever: the count has to
     * fall with the connection, not only rise.
     *
-    * @return The number of live connections after the decrement.
+    * @return The number of live connections after the release, unchanged if the peer had none.
     */
    std::size_t Released(PeerKey peer) noexcept;
 
    /**
     * @brief How long the loop should wait before retrying after `EXHAUSTED`.
     *
-    * Starts at a few milliseconds and doubles up to `ConnectionPolicy::accept_backoff_`, so a
+    * Starts at `ConnectionPolicy::accept_backoff_initial_` and doubles on every exhaustion up to
+    * `ConnectionPolicy::accept_backoff_`. A successful accept or an empty queue resets it, so a
     * transient spike recovers immediately while a persistent exhaustion costs no CPU.
     *
     * @return The current back-off.
     */
-   [[nodiscard]] Duration Backoff() const noexcept { return backoff_; }
+   [[nodiscard]] Duration Backoff() const noexcept {
+      return backoff_.load(std::memory_order_acquire);
+   }
 
-   /** @brief Stop accepting and close the listener. */
+   /**
+    * @brief Stop accepting.
+    *
+    * Cancels a pending `WaitNext()` (which resolves with `STOPPED`) and makes every later `Next()`
+    * return `STOPPED`. The listening socket itself stays open until this object is destroyed, so a
+    * concurrent accept cannot race a close of its descriptor.
+    */
    void Stop() noexcept;
 
    /**
@@ -158,14 +264,14 @@ public:
     *
     * @return True once `Stop()` ran.
     */
-   [[nodiscard]] bool Stopped() const noexcept { return stopped_.load(); }
+   [[nodiscard]] bool Stopped() const noexcept { return stopped_.load(std::memory_order_acquire); }
 
    /**
     * @brief Number of connections currently admitted.
     *
     * @return The live count.
     */
-   [[nodiscard]] std::size_t Connections() const noexcept { return connections_.load(); }
+   [[nodiscard]] std::size_t Connections() const noexcept;
 
    /**
     * @brief Listener handle, for a caller that wants to poll it directly.
@@ -185,34 +291,27 @@ private:
    AcceptOutcome TryAccept(NativeSocket& socket, PeerKey& peer) noexcept(false);
 
    /**
-    * @brief Whether one more connection from `peer` would exceed `policy_.max_per_peer_`.
+    * @brief Whether admitting one more connection from `peer` would exceed a ceiling.
     *
     * @param peer Peer address, as returned by `TryAccept`.
     *
-    * @return True when the peer already holds the maximum.
+    * @return True when the global or the per-peer maximum is exceeded.
     */
-   [[nodiscard]] bool PerPeerExceeded(PeerKey peer) noexcept;
+   [[nodiscard]] bool OverLimit(PeerKey peer) noexcept;
 
-   SocketReadiness&         readiness_;
-   NativeSocket             listener_;
-   ConnectionPolicy         policy_{};
-   std::atomic<std::size_t> connections_{0};
-   std::atomic<bool>        stopped_{false};
-   Duration                 backoff_{};
+   /** @brief Restore the back-off to its initial value after a successful accept or empty queue. */
+   void ResetBackoff() noexcept;
 
-   /**
-    * @brief Live connections per peer address.
-    *
-    * `max_per_peer_` was declared and never read, which is worse than absent: it reads as a limit
-    * that is enforced. One peer opening thousands of connections is the cheapest denial of service
-    * against a server with a connection ceiling, so the count is kept per address.
-    *
-    * Not atomic and not lock-free: `TryAccept` and `Released` are called from the accept thread and
-    * from whichever thread finishes a connection, so the map is mutex-guarded. Accepting is one
-    * syscall per connection; a mutex around a hash lookup does not change its order.
-    */
-   std::mutex                               peers_mutex_{};
-   std::unordered_map<PeerKey, std::size_t> peers_{};
+   /** @brief Double the back-off, capped at `policy_.accept_backoff_`. */
+   void GrowBackoff() noexcept;
+
+   SocketReadiness&                       readiness_;
+   NativeSocket                           listener_;
+   ConnectionPolicy                       policy_{};
+   std::shared_ptr<ConnectionSlot::State> accounting_{};
+   std::atomic<bool>                      stopped_{false};
+   Duration                               initial_backoff_{};
+   std::atomic<Duration>                  backoff_{};
 };
 
 }  // namespace transport

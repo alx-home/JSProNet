@@ -766,30 +766,40 @@ TEST_CASE("Acceptor drains its backlog and refuses past the ceiling", "[robustne
       client = connect_one();
    }
 
-   transport::PeerKey peer{};
+   std::vector<std::shared_ptr<transport::ConnectionSlot>> slots{};
    for (auto i = 0; i < 3; ++i) {
       auto const result = acceptor.Next();
       REQUIRE(result.outcome_ == transport::AcceptOutcome::CONNECTED);
-      peer = result.peer_;
-
       REQUIRE(transport::SocketPlatform::Valid(result.socket_));
+      transport::SocketPlatform::Close(result.socket_);
 
       if (result.over_limit_) {
-         transport::SocketPlatform::Close(result.socket_);
+         REQUIRE_FALSE(result.slot_);
+      } else {
+         REQUIRE(result.slot_);
+         slots.push_back(result.slot_);
       }
    }
+   REQUIRE(slots.size() == 2);
+   REQUIRE(acceptor.Connections() == 2);
 
    SECTION("releasing a slot admits the next connection") {
-      // All three clients came from the loopback address, so `peer` is what to release:
-      // the count has to fall with the connection or `max_per_peer_` would lock it out.
-      REQUIRE(acceptor.Released(peer) == 1);
+      // Releasing the one-shot token returns both the global and the per-peer slot; a second
+      // release through the same token, or through the peer key afterwards, changes nothing.
+      REQUIRE(slots[0]->Release() == 1);
+      REQUIRE_FALSE(slots[0]->Release().has_value());
+      REQUIRE(acceptor.Connections() == 1);
+
       auto const extra = connect_one();
       auto const next  = acceptor.Next();
       REQUIRE(next.outcome_ == transport::AcceptOutcome::CONNECTED);
       REQUIRE_FALSE(next.over_limit_);
+      REQUIRE(next.slot_);
       transport::SocketPlatform::Close(next.socket_);
 
-      REQUIRE(acceptor.Released(peer) == 1);
+      REQUIRE(next.slot_->Release() == 1);
+      REQUIRE(slots[1]->Release() == 0);
+      REQUIRE(acceptor.Connections() == 0);
       transport::SocketPlatform::Close(extra);
    }
 
@@ -810,17 +820,17 @@ TEST_CASE("Acceptor back-off grows on exhaustion and resets on success", "[robus
    transport::SocketReadiness readiness{pool};
 
    transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
-   policy.accept_backoff_ = 64ms;
+   policy.accept_backoff_         = 64ms;
+   policy.accept_backoff_initial_ = 4ms;
 
    // A listener that is valid but never has connections: the acceptor must report EMPTY and keep
-   // its back-off at the configured value rather than growing without bound.
+   // its back-off at the initial value rather than growing without bound.
    auto const          listener = transport::SocketPlatform::Listen(0);
    transport::Acceptor acceptor{readiness, listener, policy};
 
-   auto const initial = acceptor.Backoff();
-   REQUIRE(initial == 64ms);
+   REQUIRE(acceptor.Backoff() == 4ms);
    REQUIRE(acceptor.Next().outcome_ == transport::AcceptOutcome::EMPTY);
-   REQUIRE(acceptor.Backoff() == 64ms);
+   REQUIRE(acceptor.Backoff() == 4ms);
 
    acceptor.Stop();
 }
@@ -849,6 +859,8 @@ TEST_CASE("Acceptor rejects an invalid listener and tolerates repeated stops", "
    // knows.
    acceptor.Stop();
    REQUIRE(acceptor.Stopped());
+   // A direct accept attempt after stopping reports STOPPED instead of touching the listener.
+   REQUIRE(acceptor.Next().outcome_ == transport::AcceptOutcome::STOPPED);
 }
 
 TEST_CASE("Releasing a slot when none is held reports zero", "[robustness]") {
@@ -864,17 +876,239 @@ TEST_CASE("Releasing a slot when none is held reports zero", "[robustness]") {
    transport::Acceptor acceptor{readiness, listener, transport::ConnectionPolicy::Default()};
 
    REQUIRE(acceptor.Connections() == 0);
-   REQUIRE(acceptor.Released(ntohl(htonl(INADDR_LOOPBACK))) == 0);
+   REQUIRE(acceptor.Released(transport::PeerKey{}) == 0);
    REQUIRE(acceptor.Connections() == 0);
 
    acceptor.Stop();
 }
 
+TEST_CASE("Unknown and duplicate releases leave live connections counted", "[robustness]") {
+   Pool<true, 1>              pool{"unknown release pool"};
+   transport::SocketReadiness readiness{pool};
+
+   auto const listener = transport::SocketPlatform::Listen(0);
+   REQUIRE(transport::SocketPlatform::Valid(listener));
+
+   sockaddr_in address{};
+#ifdef _WIN32
+   int length = sizeof(address);
+#else
+   socklen_t length = sizeof(address);
+#endif
+   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+   transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
+   policy.max_connections_ = 4;
+
+   transport::Acceptor acceptor{readiness, listener, policy};
+
+   auto const connect_one = [&] {
+      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      REQUIRE(transport::SocketPlatform::Valid(client));
+      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      return client;
+   };
+
+   auto const client = connect_one();
+   auto const result = acceptor.Next();
+   REQUIRE(result.outcome_ == transport::AcceptOutcome::CONNECTED);
+   REQUIRE(result.slot_);
+   transport::SocketPlatform::Close(result.socket_);
+   REQUIRE(acceptor.Connections() == 1);
+
+   // Releases for keys that hold no connection must not decrement the live one.
+   auto const unknown = transport::PeerKey{};
+   REQUIRE(unknown != result.peer_);
+   REQUIRE(acceptor.Released(unknown) == 1);
+   REQUIRE(acceptor.Released(unknown) == 1);
+   REQUIRE(acceptor.Connections() == 1);
+
+   // The slot is one-shot: releasing it twice returns the slot once only, and a later peer-key
+   // release for the now-absent peer cannot underflow or steal from another connection.
+   REQUIRE(result.slot_->Release() == 0);
+   REQUIRE_FALSE(result.slot_->Release().has_value());
+   REQUIRE(acceptor.Connections() == 0);
+   REQUIRE(acceptor.Released(result.peer_) == 0);
+   REQUIRE(acceptor.Connections() == 0);
+
+   // Releasing through the peer key first leaves the slot with nothing to give back; its own
+   // release then reports that instead of decrementing someone else.
+   auto const other_client = connect_one();
+   auto const second       = acceptor.Next();
+   REQUIRE(second.outcome_ == transport::AcceptOutcome::CONNECTED);
+   REQUIRE(second.slot_);
+   transport::SocketPlatform::Close(second.socket_);
+   REQUIRE(acceptor.Released(second.peer_) == 0);
+   REQUIRE_FALSE(second.slot_->Release().has_value());
+   REQUIRE(acceptor.Connections() == 0);
+
+   transport::SocketPlatform::Close(other_client);
+   transport::SocketPlatform::Close(client);
+   acceptor.Stop();
+}
+
+TEST_CASE("Acceptor bounds the number of discarded connections per Next call", "[robustness]") {
+   Pool<true, 1>              pool{"discard cap pool"};
+   transport::SocketReadiness readiness{pool};
+
+   auto const listener = transport::SocketPlatform::Listen(0);
+   REQUIRE(transport::SocketPlatform::Valid(listener));
+
+   sockaddr_in address{};
+#ifdef _WIN32
+   int length = sizeof(address);
+#else
+   socklen_t length = sizeof(address);
+#endif
+   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+   transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
+   policy.max_connections_ = 0;
+   policy.max_per_peer_    = 0;
+   policy.shed_with_503_   = false;
+
+   transport::Acceptor acceptor{readiness, listener, policy};
+
+   // More over-limit connections than one Next() call is allowed to discard.
+   constexpr std::size_t                COUNT = 65;
+   std::vector<transport::NativeSocket> clients(COUNT, transport::SocketPlatform::INVALID);
+   for (auto& client : clients) {
+      client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      REQUIRE(transport::SocketPlatform::Valid(client));
+      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   }
+
+   // The first call discards its bounded burst and reports EMPTY, leaving the rest queued.
+   REQUIRE(acceptor.Next().outcome_ == transport::AcceptOutcome::EMPTY);
+   REQUIRE(acceptor.Connections() == 0);
+
+   // A following call drains what is left; nothing is admitted.
+   REQUIRE(acceptor.Next().outcome_ == transport::AcceptOutcome::EMPTY);
+   REQUIRE(acceptor.Connections() == 0);
+
+   for (auto client : clients) {
+      transport::SocketPlatform::Close(client);
+   }
+
+   acceptor.Stop();
+}
+
+TEST_CASE("Peer keys compare family, full address and scope", "[robustness]") {
+   transport::PeerKey base{};
+   base.family_   = 6;
+   base.address_  = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+   base.scope_id_ = 3;
+
+   auto same = base;
+   REQUIRE(same == base);
+
+   auto other_family    = base;
+   other_family.family_ = 4;
+   REQUIRE_FALSE(other_family == base);
+
+   auto other_address            = base;
+   other_address.address_.back() = 2;
+   REQUIRE_FALSE(other_address == base);
+
+   auto other_scope      = base;
+   other_scope.scope_id_ = 4;
+   REQUIRE_FALSE(other_scope == base);
+}
+
+TEST_CASE("Acceptor keys an IPv4-mapped IPv6 peer as IPv4", "[robustness]") {
+   Pool<true, 1>              pool{"mapped peer pool"};
+   transport::SocketReadiness readiness{pool};
+
+   auto const listener = transport::SocketPlatform::Listen(0, "::");
+   REQUIRE(transport::SocketPlatform::Valid(listener));
+
+   sockaddr_in6 bound{};
+#ifdef _WIN32
+   int length = sizeof(bound);
+#else
+   socklen_t length = sizeof(bound);
+#endif
+   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&bound), &length) == 0);
+
+   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+   REQUIRE(transport::SocketPlatform::Valid(client));
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = bound.sin6_port;
+   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+
+   transport::Acceptor acceptor{readiness, listener};
+   auto const          result = acceptor.Next();
+   REQUIRE(result.outcome_ == transport::AcceptOutcome::CONNECTED);
+   REQUIRE(result.peer_.family_ == 4);
+   REQUIRE(result.peer_.address_[0] == 127);
+   REQUIRE(result.peer_.address_[1] == 0);
+   REQUIRE(result.peer_.address_[2] == 0);
+   REQUIRE(result.peer_.address_[3] == 1);
+   REQUIRE(result.peer_.scope_id_ == 0);
+   REQUIRE(acceptor.Connections() == 1);
+
+   transport::SocketPlatform::Close(result.socket_);
+   transport::SocketPlatform::Close(client);
+   acceptor.Stop();
+}
+
+TEST_CASE("Acceptor policy rejects a non-positive back-off cap", "[robustness]") {
+   Pool<true, 1>              pool{"backoff policy pool"};
+   transport::SocketReadiness readiness{pool};
+
+   auto const listener = transport::SocketPlatform::Listen(0);
+   REQUIRE(transport::SocketPlatform::Valid(listener));
+
+   for (auto const cap : {0ms, -1ms}) {
+      transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
+      policy.accept_backoff_ = cap;
+      REQUIRE_THROWS_AS((transport::Acceptor{readiness, listener, policy}), std::invalid_argument);
+   }
+
+   // A non-positive initial value falls back to one millisecond, capped by the ceiling.
+   transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
+   policy.accept_backoff_initial_ = 0ms;
+   policy.accept_backoff_         = 4ms;
+   transport::Acceptor acceptor{readiness, listener, policy};
+   REQUIRE(acceptor.Backoff() == 1ms);
+   acceptor.Stop();
+}
+
+TEST_CASE("Acceptor Stop racing a pending WaitNext resolves STOPPED", "[robustness]") {
+   Pool<true, 2>              pool{"acceptor stop race pool"};
+   transport::SocketReadiness readiness{pool};
+
+   auto const listener = transport::SocketPlatform::Listen(0);
+   REQUIRE(transport::SocketPlatform::Valid(listener));
+
+   transport::Acceptor acceptor{readiness, listener};
+   auto                waiting = acceptor.WaitNext();
+
+   std::thread stopper{[&] {
+      std::this_thread::sleep_for(20ms);
+      acceptor.Stop();
+   }};
+   stopper.join();
+
+   auto const deadline = std::chrono::steady_clock::now() + 5s;
+   while (!waiting.Done() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+   }
+   REQUIRE(waiting.Done());
+   REQUIRE(waiting.Resolved());
+   REQUIRE(waiting.Value().outcome_ == transport::AcceptOutcome::STOPPED);
+   REQUIRE(acceptor.Connections() == 0);
+}
+
 TEST_CASE("Concurrent releases decrement every connection exactly once", "[robustness]") {
-   // Sessions finish on several handler threads at once, so `Released()` must be an atomic
-   // read-modify-write: a load/store pair lets two closers read the same count and lose one
-   // decrement, leaving `Connections()` above zero after every socket is gone (so `Drain()` never
-   // reaches zero and waits out its deadline).
+   // Sessions finish on several handler threads at once. Both counters live under one lock, and
+   // each slot token releases exactly once: a lost decrement would leave `Connections()` above
+   // zero after every socket is gone (so `Drain()` never reaches zero), and a duplicate release
+   // would steal another connection's slot.
    Pool<true, 1>              pool{"concurrent release pool"};
    transport::SocketReadiness readiness{pool};
 
@@ -897,9 +1131,10 @@ TEST_CASE("Concurrent releases decrement every connection exactly once", "[robus
    policy.max_per_peer_    = COUNT + 1;
    transport::Acceptor acceptor{readiness, listener, policy};
 
-   std::vector<transport::NativeSocket> clients{};
+   std::vector<transport::NativeSocket>                    clients{};
+   std::vector<std::shared_ptr<transport::ConnectionSlot>> slots{};
    clients.reserve(COUNT);
-   transport::PeerKey peer{};
+   slots.reserve(COUNT);
    for (std::size_t i = 0; i < COUNT; ++i) {
       // Connect and accept one at a time so the pending backlog stays tiny on every platform.
       auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -910,13 +1145,15 @@ TEST_CASE("Concurrent releases decrement every connection exactly once", "[robus
       auto const result = acceptor.Next();
       REQUIRE(result.outcome_ == transport::AcceptOutcome::CONNECTED);
       REQUIRE_FALSE(result.over_limit_);
-      peer = result.peer_;
+      REQUIRE(result.slot_);
+      slots.push_back(result.slot_);
       transport::SocketPlatform::Close(result.socket_);
    }
    REQUIRE(acceptor.Connections() == COUNT);
 
    std::atomic<bool>        go{false};
    std::vector<std::size_t> returned(THREADS, 0);
+   std::atomic<std::size_t> duplicates{0};
    std::vector<std::thread> workers{};
    workers.reserve(THREADS);
    for (std::size_t t = 0; t < THREADS; ++t) {
@@ -926,7 +1163,13 @@ TEST_CASE("Concurrent releases decrement every connection exactly once", "[robus
          }
          std::size_t sum = 0;
          for (std::size_t i = t; i < COUNT; i += THREADS) {
-            sum += acceptor.Released(peer);
+            if (auto const released = slots[i]->Release()) {
+               sum += *released;
+            }
+
+            if (slots[i]->Release().has_value()) {
+               ++duplicates;
+            }
          }
          returned[t] = sum;
       });
@@ -942,6 +1185,7 @@ TEST_CASE("Concurrent releases decrement every connection exactly once", "[robus
    }
    // Every release returns the count left afterwards: each of 0..COUNT-1 exactly once.
    REQUIRE(sum == (COUNT * (COUNT - 1)) / 2);
+   REQUIRE(duplicates.load() == 0);
    REQUIRE(acceptor.Connections() == 0);
 
    for (auto client : clients) {

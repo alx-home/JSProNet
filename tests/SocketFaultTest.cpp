@@ -39,10 +39,16 @@ SOFTWARE.
 #   include <catch2/catch_test_macros.hpp>
 #   include <catch2/matchers/catch_matchers.hpp>
 #   include <wslay/wslay.h>
+#   include <arpa/inet.h>
 #   include <atomic>
 #   include <cerrno>
 #   include <chrono>
+#   include <cstdarg>
+#   include <fcntl.h>
+#   include <netinet/in.h>
 #   include <system_error>
+#   include <sys/socket.h>
+#   include <unistd.h>
 #   include <sys/socket.h>
 #   include <thread>
 
@@ -57,6 +63,7 @@ enum class Call {
    GETSOCKNAME,
    CONNECT,
    ACCEPT,
+   FCNTL,
    SEND,
    RECV,
    POLL,
@@ -68,6 +75,16 @@ enum class Call {
 std::atomic<Call> failing_call{Call::NONE};
 std::atomic<int>  remaining_calls{0};
 std::atomic<int>  failure_errno{EIO};
+std::atomic<bool> force_accept4_enosys{false};
+
+/** @brief Make the Linux `accept4` wrapper report `ENOSYS` for the scope of the object. */
+class ForceAccept4Enosys {
+public:
+   ForceAccept4Enosys() { force_accept4_enosys = true; }
+   ~ForceAccept4Enosys() { force_accept4_enosys = false; }
+   ForceAccept4Enosys(ForceAccept4Enosys const&)            = delete;
+   ForceAccept4Enosys& operator=(ForceAccept4Enosys const&) = delete;
+};
 
 bool
 Fail(Call call) {
@@ -109,6 +126,8 @@ int     __real_listen(int, int);
 int     __real_getsockname(int, sockaddr*, socklen_t*);
 int     __real_connect(int, sockaddr const*, socklen_t);
 int     __real_accept(int, sockaddr*, socklen_t*);
+int     __real_accept4(int, sockaddr*, socklen_t*, int);
+int     __real_fcntl(int, int, ...);
 ssize_t __real_send(int, void const*, size_t, int);
 ssize_t __real_recv(int, void*, size_t, int);
 int     __real_poll(pollfd*, nfds_t, int);
@@ -148,6 +167,51 @@ __wrap_connect(int fd, sockaddr const* address, socklen_t length) {
 int
 __wrap_accept(int fd, sockaddr* address, socklen_t* length) {
    return Fail(Call::ACCEPT) ? -1 : __real_accept(fd, address, length);
+}
+int
+__wrap_accept4(int fd, sockaddr* address, socklen_t* length, int flags) {
+   if (force_accept4_enosys.load()) {
+      errno = ENOSYS;
+      return -1;
+   }
+   return Fail(Call::ACCEPT) ? -1 : __real_accept4(fd, address, length, flags);
+}
+int
+__wrap_fcntl(int fd, int cmd, ...) {
+   va_list args;
+   va_start(args, cmd);
+
+   auto const has_argument = [cmd] {
+      switch (cmd) {
+         case F_SETFL:
+         case F_SETFD:
+         case F_SETOWN:
+         case F_DUPFD:
+#   ifdef F_SETLK
+         case F_SETLK:
+         case F_SETLKW:
+#   endif
+#   ifdef F_SETLEASE
+         case F_SETLEASE:
+#   endif
+#   ifdef F_NOTIFY
+         case F_NOTIFY:
+#   endif
+            return true;
+
+         default:
+            return false;
+      }
+   };
+
+   if (has_argument()) {
+      int const argument = va_arg(args, int);
+      va_end(args);
+      return Fail(Call::FCNTL) ? -1 : __real_fcntl(fd, cmd, argument);
+   }
+
+   va_end(args);
+   return Fail(Call::FCNTL) ? -1 : __real_fcntl(fd, cmd);
 }
 ssize_t
 __wrap_send(int fd, void const* data, size_t length, int flags) {
@@ -332,6 +396,18 @@ TEST_CASE("Acceptor classifies accept failures", "[transport]") {
    auto const listener = transport::SocketPlatform::Listen(0);
    REQUIRE(transport::SocketPlatform::Valid(listener));
 
+   sockaddr_in address{};
+   socklen_t   address_length = sizeof(address);
+   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &address_length) == 0);
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+   auto const connect_one = [&] {
+      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      REQUIRE(transport::SocketPlatform::Valid(client));
+      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      return client;
+   };
+
    transport::SocketReadiness readiness{
      [&pool](std::function<void()> completion) {
         pool.Dispatch(std::move(completion));
@@ -341,18 +417,50 @@ TEST_CASE("Acceptor classifies accept failures", "[transport]") {
    };
 
    transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
-   policy.accept_backoff_ = std::chrono::milliseconds{64};
+   policy.accept_backoff_         = std::chrono::milliseconds{48};
+   policy.accept_backoff_initial_ = std::chrono::milliseconds{8};
 
    transport::Acceptor acceptor{readiness, listener, policy};
 
-   SECTION("exhaustion is reported as a back-off, not a failure") {
+   SECTION("exhaustion grows the back-off from its initial value up to the ceiling") {
+      REQUIRE(acceptor.Backoff() == std::chrono::milliseconds{8});
+
       Failure failure{Call::ACCEPT, EMFILE};
       REQUIRE(acceptor.Next().outcome_ == transport::AcceptOutcome::EXHAUSTED);
+      REQUIRE(acceptor.Backoff() == std::chrono::milliseconds{16});
 
-      // The back-off doubles on each exhaustion but never exceeds the configured ceiling.
       Failure second{Call::ACCEPT, ENFILE};
       REQUIRE(acceptor.Next().outcome_ == transport::AcceptOutcome::EXHAUSTED);
+      REQUIRE(acceptor.Backoff() == std::chrono::milliseconds{32});
+
+      // The back-off keeps doubling but is capped at the configured ceiling rather than
+      // overshooting it when the next double would pass it.
+      Failure third{Call::ACCEPT, EMFILE};
+      REQUIRE(acceptor.Next().outcome_ == transport::AcceptOutcome::EXHAUSTED);
       REQUIRE(acceptor.Backoff() == policy.accept_backoff_);
+
+      Failure fourth{Call::ACCEPT, EMFILE};
+      REQUIRE(acceptor.Next().outcome_ == transport::AcceptOutcome::EXHAUSTED);
+      REQUIRE(acceptor.Backoff() == policy.accept_backoff_);
+
+      // An empty queue resets the back-off.
+      REQUIRE(acceptor.Next().outcome_ == transport::AcceptOutcome::EMPTY);
+      REQUIRE(acceptor.Backoff() == std::chrono::milliseconds{8});
+   }
+
+   SECTION("a successful accept resets the back-off") {
+      Failure failure{Call::ACCEPT, EMFILE};
+      REQUIRE(acceptor.Next().outcome_ == transport::AcceptOutcome::EXHAUSTED);
+      REQUIRE(acceptor.Backoff() == std::chrono::milliseconds{16});
+
+      auto const client = connect_one();
+      auto const result = acceptor.Next();
+      REQUIRE(result.outcome_ == transport::AcceptOutcome::CONNECTED);
+      REQUIRE(transport::SocketPlatform::Valid(result.socket_));
+      REQUIRE(acceptor.Backoff() == std::chrono::milliseconds{8});
+
+      transport::SocketPlatform::Close(result.socket_);
+      transport::SocketPlatform::Close(client);
    }
 
    SECTION("an unexpected failure is surfaced") {
@@ -368,11 +476,49 @@ TEST_CASE("Acceptor classifies accept failures", "[transport]") {
       }
    }
 
-   SECTION("transient errors report an empty listener rather than a failure") {
-      for (int error : {EAGAIN, ECONNABORTED, ECONNRESET}) {
+   SECTION("an empty queue reports EMPTY rather than a failure") {
+      Failure failure{Call::ACCEPT, EAGAIN};
+      REQUIRE(acceptor.Next().outcome_ == transport::AcceptOutcome::EMPTY);
+   }
+
+   SECTION("interrupted and aborted accepts retry the next queued connection") {
+      for (int error : {EINTR, ECONNABORTED, ECONNRESET}) {
          INFO("errno " << error);
-         Failure failure{Call::ACCEPT, error};
+         auto const client = connect_one();
+         Failure    failure{Call::ACCEPT, error};
+         auto const result = acceptor.Next();
+         REQUIRE(result.outcome_ == transport::AcceptOutcome::CONNECTED);
+         REQUIRE(transport::SocketPlatform::Valid(result.socket_));
+         transport::SocketPlatform::Close(result.socket_);
+         transport::SocketPlatform::Close(client);
+      }
+   }
+
+   SECTION("an accept4 that reports ENOSYS falls back to accept and still configures the socket") {
+      // With nothing queued the fallback accept reports the empty queue.
+      {
+         Failure failure{Call::ACCEPT, ENOSYS};
          REQUIRE(acceptor.Next().outcome_ == transport::AcceptOutcome::EMPTY);
+      }
+
+      auto const client = connect_one();
+      Failure    failure{Call::ACCEPT, ENOSYS};
+      auto const result = acceptor.Next();
+      REQUIRE(result.outcome_ == transport::AcceptOutcome::CONNECTED);
+      REQUIRE(transport::SocketPlatform::Valid(result.socket_));
+      transport::SocketPlatform::Close(result.socket_);
+      transport::SocketPlatform::Close(client);
+   }
+
+   SECTION("a fallback accepted socket that fails configuration rejects and is closed") {
+      // Every fcntl call on the fallback path can fail: F_GETFL, F_SETFL, F_GETFD and F_SETFD.
+      for (int occurrence : {1, 2, 3, 4}) {
+         INFO("fcntl occurrence " << occurrence);
+         auto const         client = connect_one();
+         ForceAccept4Enosys force{};
+         Failure            failure{Call::FCNTL, EIO, occurrence};
+         REQUIRE_THROWS_AS(acceptor.Next(), std::system_error);
+         transport::SocketPlatform::Close(client);
       }
    }
 

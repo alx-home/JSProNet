@@ -548,6 +548,9 @@ struct Server::State {
 
    std::atomic<bool> stopping_{false};
    std::atomic<bool> drained_{false};
+   /** @brief Over-limit connections currently being answered with 503, outside the admitted slots.
+    */
+   std::atomic<std::size_t> refusing_{0};
 };
 
 Server::Request::Request(
@@ -741,19 +744,11 @@ Server::Drain(Duration deadline) noexcept {
 
 Promise<void>
 Server::ServeImpl(
-  std::shared_ptr<State>       state,
-  std::shared_ptr<AsyncSocket> socket,
-  bool                         over_limit,
-  PeerKey                      peer
+  std::shared_ptr<State>          state,
+  std::shared_ptr<AsyncSocket>    socket,
+  bool                            over_limit,
+  std::shared_ptr<ConnectionSlot> slot
 ) noexcept(false) {
-   // A connection the acceptor shed never held a slot: `Acceptor::Next()` gave it back before
-   // handing the socket over to be answered with 503. Releasing it again when this session ends
-   // would decrement the live counts twice per shed connection, driving `Connections()` below the
-   // truth (to zero under any real shedding) and crediting the peer for a slot it does not hold -
-   // so `max_per_peer_` would let in connections it is supposed to refuse. `over_limit` is cleared
-   // after the first exchange below, so it cannot be used for this decision at cleanup time.
-   bool const holds_slot = !over_limit;
-
    {
       // Tracked before anything can block. This is what makes forced shutdown possible:
       // `StopAllConnections()` iterates this set, so a connection that is not in it cannot be
@@ -781,8 +776,13 @@ Server::ServeImpl(
       state->connections_.erase(socket);
    }
 
-   if (holds_slot) {
-      state->acceptor_.Released(peer);
+   // Admitted connections carry a one-shot slot; shed connections never held one and only give
+   // back their in-flight refusal permit.
+   if (slot) {
+      static_cast<void>(slot->Release());
+   }
+   if (over_limit) {
+      state->refusing_.fetch_sub(1, std::memory_order_acq_rel);
    }
 
    state->config_.metrics_->Add(Metric::CONNECTIONS_CLOSED);
@@ -1415,7 +1415,7 @@ Server::RunLoop(std::shared_ptr<State> state) noexcept(false) {
             continue;
 
          case AcceptOutcome::CONNECTED:
-            co_await StartSession(state, result.socket_, result.over_limit_, result.peer_);
+            co_await StartSession(state, result.socket_, result.over_limit_, result.slot_);
             break;
       }
    }
@@ -1423,13 +1423,13 @@ Server::RunLoop(std::shared_ptr<State> state) noexcept(false) {
 
 WPromise<void>
 Server::StartSession(
-  std::shared_ptr<State> state,
-  NativeSocket           handle,
-  bool                   over_limit,
-  PeerKey                peer
+  std::shared_ptr<State>          state,
+  NativeSocket                    handle,
+  bool                            over_limit,
+  std::shared_ptr<ConnectionSlot> slot
 ) noexcept(false) {
-   auto task = [state = std::move(state), handle, over_limit, peer]() mutable {
-      return StartSessionBody(std::move(state), handle, over_limit, peer);
+   auto task = [state = std::move(state), handle, over_limit, slot = std::move(slot)]() mutable {
+      return StartSessionBody(std::move(state), handle, over_limit, std::move(slot));
    };
 
    return WPromise<void>{std::move(task)};
@@ -1437,10 +1437,10 @@ Server::StartSession(
 
 Promise<void>
 Server::StartSessionBody(
-  std::shared_ptr<State> state,
-  NativeSocket           handle,
-  bool                   over_limit,
-  PeerKey                peer
+  std::shared_ptr<State>          state,
+  NativeSocket                    handle,
+  bool                            over_limit,
+  std::shared_ptr<ConnectionSlot> slot
 ) noexcept(false) {
    // The transport decides what the connection actually is. With a completion port the socket is
    // associated with it and every read and write is posted; the TLS engine then decorates that
@@ -1453,24 +1453,55 @@ Server::StartSessionBody(
    proactor = state->proactor_ != nullptr;
 #endif
 
-   try {
-#if JSPRONET_HAS_IOCP
-      if (proactor) {
-         transport = MakeIocpTransport(
-           state->proactor_, handle, state->config_.limits_, state->config_.timeouts_
-         );
+   // Over-limit connections hold no admitted slot. They get their own in-flight ceiling so a
+   // flood cannot keep unbounded sessions alive outside `max_connections_`.
+   bool refusal_counted = false;
+   if (over_limit) {
+      auto const limit  = state->config_.policy_.max_pending_refusals_;
+      auto const before = state->refusing_.fetch_add(1, std::memory_order_acq_rel);
+      if (limit != 0 && before >= limit) {
+         state->refusing_.fetch_sub(1, std::memory_order_acq_rel);
+         SocketPlatform::Close(handle);
+         co_return;
+      }
+      refusal_counted = true;
+   }
 
-         if (state->config_.tls_->Secured()) {
-            transport = co_await state->config_.tls_->Wrap(
-              std::move(transport), state->config_.limits_, state->config_.timeouts_
+   try {
+      if (over_limit) {
+         // Answer shed connections in the clear: a TLS handshake for a peer that is about to
+         // receive 503 would let excess connections burn handshake work outside the ceiling.
+#if JSPRONET_HAS_IOCP
+         if (proactor) {
+            transport = MakeIocpTransport(
+              state->proactor_, handle, state->config_.limits_, state->config_.timeouts_
+            );
+         } else
+#endif
+         {
+            transport = PlainTransport::Adopt(
+              state->NextPoller(), handle, state->config_.limits_, state->config_.timeouts_
             );
          }
-      } else
+      } else {
+#if JSPRONET_HAS_IOCP
+         if (proactor) {
+            transport = MakeIocpTransport(
+              state->proactor_, handle, state->config_.limits_, state->config_.timeouts_
+            );
+
+            if (state->config_.tls_->Secured()) {
+               transport = co_await state->config_.tls_->Wrap(
+                 std::move(transport), state->config_.limits_, state->config_.timeouts_
+               );
+            }
+         } else
 #endif
-      {
-         transport = co_await state->config_.tls_->Wrap(
-           state->NextPoller(), handle, state->config_.limits_, state->config_.timeouts_
-         );
+         {
+            transport = co_await state->config_.tls_->Wrap(
+              state->NextPoller(), handle, state->config_.limits_, state->config_.timeouts_
+            );
+         }
       }
    } catch (std::exception const&) {
       // A failed TLS handshake is one bad connection, not a reason to stop accepting. The engine
@@ -1479,8 +1510,11 @@ Server::StartSessionBody(
          SocketPlatform::Close(handle);
       }
 
-      if (!over_limit) {
-         state->acceptor_.Released(peer);
+      if (slot) {
+         static_cast<void>(slot->Release());
+      }
+      if (refusal_counted) {
+         state->refusing_.fetch_sub(1, std::memory_order_acq_rel);
       }
 
       co_return;
@@ -1501,18 +1535,25 @@ Server::StartSessionBody(
    // runs synchronously up to its first suspension, and a handler that blocks there would
    // otherwise block the accept thread itself.
    try {
-      // The peer address travels with the session: `Released` needs it to give back the per-peer
-      // slot, and losing it there would leave the peer counted as connected forever - which
-      // `max_per_peer_` would then turn into a permanent lockout.
-      state->DispatchCompletion([state, socket, over_limit, peer]() {
-         WPromise<void> session{[state, socket, over_limit, peer]() {
-            return ServeImpl(state, socket, over_limit, peer);
+      // The slot travels with the session: releasing it gives back both the global and the
+      // per-peer accounting exactly once, and losing it would leave the peer counted as connected
+      // forever - which `max_per_peer_` would then turn into a permanent lockout.
+      state->DispatchCompletion([state, socket, over_limit, slot = std::move(slot)]() {
+         WPromise<void> session{[state, socket, over_limit, slot]() {
+            return ServeImpl(state, socket, over_limit, slot);
          }};
          std::move(session).Detach();
       });
    } catch (QueueStopped const&) {
       // Shutting down: the connection is not going to be served, so close it here.
       socket->Stop();
+      if (slot) {
+         static_cast<void>(slot->Release());
+      }
+
+      if (refusal_counted) {
+         state->refusing_.fetch_sub(1, std::memory_order_acq_rel);
+      }
    }
 }
 

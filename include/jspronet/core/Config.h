@@ -125,10 +125,20 @@ struct ConnectionPolicy {
    std::size_t max_connections_{10'000};
    /** @brief Maximum simultaneous connections from one peer address. */
    std::size_t max_per_peer_{100};
-   /** @brief Longest back-off after the listener reports `EMFILE`/`ENFILE`. */
+   /** @brief Longest back-off after the listener reports `EMFILE`/`ENFILE`; must be positive. */
    Duration accept_backoff_{1'000};
+   /** @brief First back-off after the listener reports exhaustion; doubles up to the ceiling. */
+   Duration accept_backoff_initial_{5};
    /** @brief Answer an over-limit connection with 503 instead of closing it immediately. */
    bool shed_with_503_{true};
+   /**
+    * @brief Maximum number of over-limit connections being answered with 503 at once.
+    *
+    * They hold no admitted slot, so without a separate ceiling a flood could keep unbounded
+    * sessions alive outside `max_connections_`. Beyond this many, excess connections are closed
+    * without a response. Zero means unlimited.
+    */
+   std::size_t max_pending_refusals_{256};
    /** @brief Reuse a connection for the next request when the peer allows it. */
    bool keep_alive_{true};
 

@@ -514,23 +514,23 @@ private:
     * @param state Server state.
     * @param handle Accepted native socket; ownership transfers.
     * @param over_limit Whether the connection must be answered with 503.
-    * @param peer Peer IPv4 address, for per-peer accounting.
+    * @param slot One-shot accounting token for an admitted connection; null when `over_limit`.
     *
     * @return A promise handle resolved once the session has been started or refused.
     */
    static WPromise<void> StartSession(
-     std::shared_ptr<State> state,
-     NativeSocket           handle,
-     bool                   over_limit,
-     PeerKey                peer
+     std::shared_ptr<State>          state,
+     NativeSocket                    handle,
+     bool                            over_limit,
+     std::shared_ptr<ConnectionSlot> slot
    ) noexcept(false);
 
    /** @brief Coroutine body of `StartSession`, split for the usual `WPromise` reason. */
    static Promise<void> StartSessionBody(
-     std::shared_ptr<State> state,
-     NativeSocket           handle,
-     bool                   over_limit,
-     PeerKey                peer
+     std::shared_ptr<State>          state,
+     NativeSocket                    handle,
+     bool                            over_limit,
+     std::shared_ptr<ConnectionSlot> slot
    ) noexcept(false);
 
    /** @brief Result of one request/response exchange on a keep-alive connection. */
@@ -552,14 +552,15 @@ private:
     * @param state Server state, kept alive for the whole session.
     * @param socket Adopted connection.
     * @param over_limit Whether the connection must be answered with 503.
+    * @param slot One-shot accounting token for an admitted connection; null when `over_limit`.
     *
     * @return A promise resolved when the connection is finished.
     */
    static Promise<void> ServeImpl(
-     std::shared_ptr<State>       state,
-     std::shared_ptr<AsyncSocket> socket,
-     bool                         over_limit,
-     PeerKey                      peer
+     std::shared_ptr<State>          state,
+     std::shared_ptr<AsyncSocket>    socket,
+     bool                            over_limit,
+     std::shared_ptr<ConnectionSlot> slot
    ) noexcept(false);
 
    /**

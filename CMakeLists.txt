@@ -516,7 +516,7 @@ if(JSPRONET_BUILD_TESTS)
         target_link_options(socket_fault_test PRIVATE
             -Wl,--wrap=socket -Wl,--wrap=bind -Wl,--wrap=setsockopt
             -Wl,--wrap=listen -Wl,--wrap=getsockname -Wl,--wrap=connect
-            -Wl,--wrap=accept -Wl,--wrap=send -Wl,--wrap=recv -Wl,--wrap=poll
+            -Wl,--wrap=accept -Wl,--wrap=accept4 -Wl,--wrap=fcntl -Wl,--wrap=send -Wl,--wrap=recv -Wl,--wrap=poll
             -Wl,--wrap=wslay_event_context_server_init -Wl,--wrap=wslay_event_recv
             -Wl,--wrap=wslay_event_send -Wl,--wrap=wslay_event_queue_msg)
     endif()
