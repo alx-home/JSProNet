@@ -522,7 +522,7 @@ private:
      std::shared_ptr<State> state,
      NativeSocket           handle,
      bool                   over_limit,
-     PeerKey          peer
+     PeerKey                peer
    ) noexcept(false);
 
    /** @brief Coroutine body of `StartSession`, split for the usual `WPromise` reason. */
@@ -530,7 +530,7 @@ private:
      std::shared_ptr<State> state,
      NativeSocket           handle,
      bool                   over_limit,
-     PeerKey          peer
+     PeerKey                peer
    ) noexcept(false);
 
    /** @brief Result of one request/response exchange on a keep-alive connection. */
@@ -559,8 +559,104 @@ private:
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
      bool                         over_limit,
-     PeerKey                peer
+     PeerKey                      peer
    ) noexcept(false);
+
+   /**
+    * @brief Select the connection protocol and serve it until it finishes.
+    *
+    * @param state Server state.
+    * @param socket Adopted connection.
+    * @param over_limit Whether the connection must be answered with 503.
+    *
+    * @return A promise handle resolved when the connection is finished.
+    */
+   static WPromise<void> ServeProtocol(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     bool                         over_limit
+   ) noexcept(false);
+
+   /**
+    * @brief Coroutine body of `ServeProtocol`.
+    *
+    * @param state Server state.
+    * @param socket Adopted connection.
+    * @param over_limit Whether the connection must be answered with 503.
+    *
+    * @return A promise resolved when the connection is finished.
+    */
+   static Promise<void> ServeProtocolBody(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     bool                         over_limit
+   ) noexcept(false);
+
+   /**
+    * @brief Serve a connection over HTTP/1.1 keep-alive exchanges.
+    *
+    * @param state Server state.
+    * @param socket Connection to serve.
+    * @param over_limit Whether the first exchange is a 503 refusal.
+    * @param pending Bytes left over from protocol sniffing.
+    *
+    * @return A promise handle resolved when the connection closes.
+    */
+   static WPromise<void> ServeHttp1(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     bool                         over_limit,
+     std::string                  pending
+   ) noexcept(false);
+
+   /**
+    * @brief Coroutine body of `ServeHttp1`.
+    *
+    * @param state Server state.
+    * @param socket Connection to serve.
+    * @param over_limit Whether the first exchange is a 503 refusal.
+    * @param pending Bytes left over from protocol sniffing.
+    *
+    * @return A promise resolved when the connection closes.
+    */
+   static Promise<void> ServeHttp1Loop(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     bool                         over_limit,
+     std::string                  pending
+   ) noexcept(false);
+
+#if JSPRONET_HAS_HTTP2
+   /**
+    * @brief Serve a connection as cleartext HTTP/2.
+    *
+    * @param state Server state.
+    * @param socket Adopted connection.
+    * @param pending Bytes already read, starting with the preface.
+    *
+    * @return A promise handle resolved when the HTTP/2 session ends.
+    */
+   static WPromise<void> ServeHttp2Connection(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     std::string                  pending
+   ) noexcept(false);
+
+   /**
+    * @brief Coroutine body of `ServeHttp2Connection`.
+    *
+    * @param state Server state.
+    * @param socket Adopted connection.
+    * @param pending Bytes already read, starting with the preface.
+    *
+    * @return A promise resolved when the HTTP/2 session ends.
+    */
+   static Promise<void> ServeHttp2ConnectionBody(
+     std::shared_ptr<State>       state,
+     std::shared_ptr<AsyncSocket> socket,
+     std::string                  pending
+   ) noexcept(false);
+#endif
 
    /**
     * @brief Body of one exchange: read a request, dispatch it, write the response.

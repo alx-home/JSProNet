@@ -112,6 +112,7 @@ public:
       std::vector<std::string> allowed_methods_{};
    };
 
+   /** @brief Construct an empty router that answers `404 Not Found`. */
    Router();
 
    /**

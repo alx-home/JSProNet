@@ -29,7 +29,10 @@ SOFTWARE.
 
 #include <array>
 #include <cstdint>
-#include <optional>
+
+#if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
+#   include <optional>
+#endif
 
 #ifdef _WIN32
 #   include <windows.h>
@@ -40,6 +43,7 @@ SOFTWARE.
 #endif
 
 namespace transport {
+#if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
 namespace {
 
 /** @brief Strip optional whitespace from a header token. */
@@ -193,6 +197,7 @@ ParseDeflateOffer(std::string_view offer) {
 }
 
 }  // namespace
+#endif
 
 void
 WebSocketHandshake::RequireUpgradeRequest(HttpRequest const& request) {

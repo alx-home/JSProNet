@@ -9,7 +9,7 @@ if(NOT TARGET alx-home::jsprocpp)
     # before starting the thread (otherwise ThreadSanitizer reports a race in every pool).
     FetchContent_Declare(jsprocpp
         GIT_REPOSITORY https://github.com/alx-home/JSProCpp.git
-        GIT_TAG 86e029e38b5e0b8878d0242d7c31e61a5d4a32ca)
+        GIT_TAG 22db1814604d367499b612fc0af8c2dbc5456489)
     FetchContent_MakeAvailable(jsprocpp)
 endif()
 
@@ -453,6 +453,11 @@ if(JSPRONET_BUILD_TESTS)
     transport_test(compression_test CompressionTest)
     transport_test(static_files_test StaticFilesTest)
     transport_test(features_test FeaturesTest)
+    if(JSPRONET_TLS_ENABLED AND TARGET OpenSSL::SSL AND TARGET OpenSSL::Crypto)
+        # The OpenSSL TLS test includes OpenSSL headers directly, and JSProNet links OpenSSL
+        # privately, so the test target has to carry the include directories itself.
+        target_link_libraries(features_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
     transport_test(client_unit_test ClientUnitTest)
     transport_test(transport_behavior_test TransportBehaviorTest)
     transport_test(http_client_test HttpClientTest)

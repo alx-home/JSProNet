@@ -24,42 +24,23 @@ SOFTWARE.
 
 #include <jspronet/http/Cookie.h>
 
+#include <optional>
 #include <stdexcept>
+#include <utility>
 
 namespace transport {
 namespace {
 
+constexpr std::string_view TOKEN_CHARS =
+  "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~";
+
+/** @brief Whether a character is an RFC 6265 token character. */
 bool
 IsTokenChar(char value) noexcept {
-   if (
-     (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z')
-     || (value >= '0' && value <= '9')
-   ) {
-      return true;
-   }
-
-   switch (value) {
-      case '!':
-      case '#':
-      case '$':
-      case '%':
-      case '&':
-      case '\'':
-      case '*':
-      case '+':
-      case '-':
-      case '.':
-      case '^':
-      case '_':
-      case '`':
-      case '|':
-      case '~':
-         return true;
-      default:
-         return false;
-   }
+   return TOKEN_CHARS.find(value) != std::string_view::npos;
 }
 
+/** @brief Whether a character is an RFC 6265 cookie-octet. */
 bool
 IsValueChar(unsigned char value) noexcept {
    // RFC 6265 cookie-octet: printable ASCII except whitespace, DQUOTE, comma, semicolon and
@@ -81,45 +62,88 @@ Trim(std::string_view value) noexcept {
    return value;
 }
 
-}  // namespace
-
-std::string
-Cookie::Serialize() const noexcept(false) {
-   if (name_.empty()) {
+/** @brief Reject a cookie name that is empty or contains a non-token character. */
+void
+ValidateName(std::string const& name) {
+   if (name.empty()) {
       throw std::invalid_argument("Cookie name is empty");
    }
 
-   for (char const value : name_) {
+   for (char const value : name) {
       if (!IsTokenChar(value)) {
          throw std::invalid_argument("Cookie name contains an invalid character");
       }
    }
+}
 
-   for (char const value : value_) {
-      if (!IsValueChar(static_cast<unsigned char>(value))) {
+/** @brief Reject a cookie value that contains a character outside the cookie-octet set. */
+void
+ValidateValue(std::string const& value) {
+   for (char const character : value) {
+      if (!IsValueChar(static_cast<unsigned char>(character))) {
          throw std::invalid_argument("Cookie value contains an invalid character");
       }
    }
+}
+
+/** @brief Append `; Attribute=value` after checking the value for forbidden characters. */
+void
+AppendAttribute(
+  std::string&       output,
+  std::string_view   attribute,
+  std::string const& value,
+  std::string_view   forbidden,
+  char const*        error_message
+) {
+   if (value.empty()) {
+      return;
+   }
+
+   if (value.find_first_of(forbidden) != std::string::npos) {
+      throw std::invalid_argument(error_message);
+   }
+
+   output.append("; ").append(attribute).append("=").append(value);
+}
+
+/** @brief Parse one semicolon-delimited `name=value` cookie pair, if it is valid. */
+std::optional<CookiePair>
+ParseCookieSegment(std::string_view segment) {
+   auto const trimmed = Trim(segment);
+   if (trimmed.empty()) {
+      return std::nullopt;
+   }
+
+   auto const equals = trimmed.find('=');
+   auto const name   = Trim(equals == std::string_view::npos ? trimmed : trimmed.substr(0, equals));
+   if (name.empty()) {
+      return std::nullopt;
+   }
+
+   auto value =
+     equals == std::string_view::npos ? std::string_view{} : Trim(trimmed.substr(equals + 1));
+   if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+      value = value.substr(1, value.size() - 2);
+   }
+
+   return CookiePair{std::string{name}, std::string{value}};
+}
+
+}  // namespace
+
+std::string
+Cookie::Serialize() const noexcept(false) {
+   ValidateName(name_);
+   ValidateValue(value_);
 
    std::string result{};
    result.reserve(name_.size() + value_.size() + 64);
    result.append(name_).append("=").append(value_);
 
-   if (!path_.empty()) {
-      if (path_.find_first_of(";\r\n") != std::string::npos) {
-         throw std::invalid_argument("Cookie Path contains an invalid character");
-      }
-
-      result.append("; Path=").append(path_);
-   }
-
-   if (!domain_.empty()) {
-      if (domain_.find_first_of(";\r\n ") != std::string::npos) {
-         throw std::invalid_argument("Cookie Domain contains an invalid character");
-      }
-
-      result.append("; Domain=").append(domain_);
-   }
+   AppendAttribute(result, "Path", path_, ";\r\n", "Cookie Path contains an invalid character");
+   AppendAttribute(
+     result, "Domain", domain_, ";\r\n ", "Cookie Domain contains an invalid character"
+   );
 
    if (max_age_) {
       result.append("; Max-Age=").append(std::to_string(*max_age_));
@@ -148,28 +172,13 @@ ParseCookies(std::string_view header) {
    while (offset <= header.size()) {
       auto const semicolon = header.find(';', offset);
       auto const end       = semicolon == std::string_view::npos ? header.size() : semicolon;
-      auto const segment   = Trim(header.substr(offset, end - offset));
-
-      if (!segment.empty()) {
-         auto const equals = segment.find('=');
-         auto const name =
-           Trim(equals == std::string_view::npos ? segment : segment.substr(0, equals));
-         auto value =
-           equals == std::string_view::npos ? std::string_view{} : Trim(segment.substr(equals + 1));
-
-         if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
-            value = value.substr(1, value.size() - 2);
-         }
-
-         if (!name.empty()) {
-            cookies.push_back(CookiePair{std::string{name}, std::string{value}});
-         }
+      if (auto pair = ParseCookieSegment(header.substr(offset, end - offset))) {
+         cookies.push_back(std::move(*pair));
       }
 
       if (semicolon == std::string_view::npos) {
          break;
       }
-
       offset = semicolon + 1;
    }
 

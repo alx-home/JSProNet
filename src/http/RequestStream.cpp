@@ -93,6 +93,53 @@ PositiveBudget(Duration budget) noexcept {
    return budget > Duration::zero() ? budget : Duration::zero();
 }
 
+/** @brief Arm the header-phase deadline on a socket, when one is configured. */
+void
+ArmHeaderDeadline(AsyncSocket& socket, std::optional<Timeouts> const& timeouts) {
+   if (!timeouts) {
+      return;
+   }
+
+   auto const budget = PositiveBudget(timeouts->header_);
+   if (budget > Duration::zero()) {
+      socket.SetReadDeadline(budget);
+   }
+}
+
+/** @brief Whether the parser has finished reading the request head. */
+bool
+HeadersDone(HttpRequestParser const& parser) noexcept {
+   return parser.HeaderBlockComplete() || parser.Complete();
+}
+
+/** @brief Whether the peer waits for `100 Continue` before sending its body. */
+bool
+ExpectsContinue(HttpRequest const& head) noexcept {
+   auto const expect = head.Get(Header::EXPECT);
+   return expect && EqualsAsciiNoCase(*expect, "100-continue");
+}
+
+/** @brief Whether the application accepts the upload. */
+bool
+AcceptsUpload(std::function<bool(HttpRequest const&)> const& on_continue, HttpRequest const& head) {
+   return !on_continue || on_continue(head);
+}
+
+/** @brief Answer an `Expect: 100-continue` request. */
+WPromise<void>
+AnswerExpect(std::shared_ptr<AsyncSocket> socket, bool proceed) {
+   return WPromise<void>{[socket = std::move(socket), proceed]() -> Promise<void> {
+      if (!proceed) {
+         co_await socket->Write(
+           HttpResponse::Text(Status::EXPECTATION_FAILED, "Expectation Failed").Serialize()
+         );
+         throw TransportError{ErrorCode::INVALID_HTTP, "Expect: 100-continue was refused"};
+      }
+
+      co_await socket->Write(std::string{"HTTP/1.1 100 Continue\r\n\r\n"});
+   }};
+}
+
 }  // namespace
 
 RequestStream::RequestStream(
@@ -167,12 +214,7 @@ RequestStream::ReadHeadImpl(
   std::function<bool(HttpRequest const&)> on_continue,
   std::string                             prefix
 ) {
-   if (self->timeouts_) {
-      auto const budget = PositiveBudget(self->timeouts_->header_);
-      if (budget > Duration::zero()) {
-         self->socket_->SetReadDeadline(budget);
-      }
-   }
+   ArmHeaderDeadline(*self->socket_, self->timeouts_);
 
    auto pending = std::move(prefix);
    for (;;) {
@@ -189,7 +231,7 @@ RequestStream::ReadHeadImpl(
       auto const consumed = self->parser_.Feed(pending);
       pending.erase(0, consumed);
 
-      if (self->parser_.HeaderBlockComplete() || self->parser_.Complete()) {
+      if (HeadersDone(self->parser_)) {
          break;
       }
 
@@ -201,22 +243,9 @@ RequestStream::ReadHeadImpl(
 
    self->head_ = self->parser_.Headers();
 
-   auto const expect = self->head_.Get(Header::EXPECT);
-   if (expect && EqualsAsciiNoCase(*expect, "100-continue")) {
-      bool proceed = true;
-      if (on_continue) {
-         proceed = on_continue(self->head_);
-      }
-
+   if (ExpectsContinue(self->head_)) {
       try {
-         if (!proceed) {
-            co_await self->socket_->Write(
-              HttpResponse::Text(Status::EXPECTATION_FAILED, "Expectation Failed").Serialize()
-            );
-            throw TransportError{ErrorCode::INVALID_HTTP, "Expect: 100-continue was refused"};
-         }
-
-         co_await self->socket_->Write(std::string{"HTTP/1.1 100 Continue\r\n\r\n"});
+         co_await AnswerExpect(self->socket_, AcceptsUpload(on_continue, self->head_));
       } catch (...) {
          self->ClearReadDeadline();
          throw;
@@ -234,6 +263,36 @@ RequestStream::Read() {
    return WPromise<std::optional<std::string>>{[self = shared_from_this()]() {
       return ReadImpl(std::move(self));
    }};
+}
+
+std::optional<std::string>
+RequestStream::TakeChunk() {
+   auto const consumed = parser_.Feed(pending_);
+   pending_.erase(0, consumed);
+   auto chunk = parser_.TakeBodyChunk();
+
+   if (parser_.Complete()) {
+      complete_ = true;
+      ClearReadDeadline();
+      if (chunk.empty()) {
+         return std::nullopt;
+      }
+
+      bytes_read_ += chunk.size();
+      return chunk;
+   }
+
+   if (!chunk.empty()) {
+      bytes_read_ += chunk.size();
+      return chunk;
+   }
+
+   if (consumed == 0 && !pending_.empty()) {
+      ClearReadDeadline();
+      throw TransportError{ErrorCode::INVALID_HTTP, "HTTP parser made no progress"};
+   }
+
+   return std::nullopt;
 }
 
 Promise<std::optional<std::string>>
@@ -255,30 +314,12 @@ RequestStream::ReadImpl(std::shared_ptr<RequestStream> self) {
          self->pending_ = std::move(input);
       }
 
-      auto const consumed = self->parser_.Feed(self->pending_);
-      self->pending_.erase(0, consumed);
-      auto chunk = self->parser_.TakeBodyChunk();
+      if (auto chunk = self->TakeChunk()) {
+         co_return std::move(*chunk);
+      }
 
-      if (self->parser_.Complete()) {
-         self->complete_ = true;
-         self->ClearReadDeadline();
-
-         if (!chunk.empty()) {
-            self->bytes_read_ += chunk.size();
-            co_return chunk;
-         }
-
+      if (self->complete_) {
          co_return std::nullopt;
-      }
-
-      if (!chunk.empty()) {
-         self->bytes_read_ += chunk.size();
-         co_return chunk;
-      }
-
-      if (consumed == 0 && !self->pending_.empty()) {
-         self->ClearReadDeadline();
-         throw TransportError{ErrorCode::INVALID_HTTP, "HTTP parser made no progress"};
       }
    }
 }

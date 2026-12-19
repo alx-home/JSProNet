@@ -63,7 +63,10 @@ class WebSocketProtocol::Impl {
 public:
    /** @brief Create the framing context for the requested role. */
    explicit Impl(WebSocketProtocol::Role role)
-      : role_{role} {
+#if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
+      : role_{role}
+#endif
+   {
       wslay_event_callbacks callbacks{};
       callbacks.recv_callback        = Receive;
       callbacks.send_callback        = Send;
@@ -186,9 +189,8 @@ public:
     * @param opcode Frame type.
     */
    void QueueMessage(std::string_view message, wslay_opcode opcode) {
-      bool const is_data = opcode == WSLAY_TEXT_FRAME || opcode == WSLAY_BINARY_FRAME;
-
 #if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
+      bool const is_data = opcode == WSLAY_TEXT_FRAME || opcode == WSLAY_BINARY_FRAME;
       if (is_data && deflate_.enabled_ && deflater_ready_) {
          std::string           compressed = Compress(message);
          wslay_event_msg const item{
@@ -490,13 +492,13 @@ private:
       }
    }
 
+#if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
    WebSocketProtocol::Role role_{WebSocketProtocol::Role::SERVER};
    WebSocketDeflate        deflate_{};
-#if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
-   z_stream deflater_{};
-   z_stream inflater_{};
-   bool     deflater_ready_{false};
-   bool     inflater_ready_{false};
+   z_stream                deflater_{};
+   z_stream                inflater_{};
+   bool                    deflater_ready_{false};
+   bool                    inflater_ready_{false};
 #endif
    wslay_event_context_ptr  context_{};
    std::span<char const>    input_{};

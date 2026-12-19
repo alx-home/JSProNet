@@ -54,6 +54,7 @@ namespace transport {
  */
 class RequestStream : public std::enable_shared_from_this<RequestStream> {
 public:
+   /** @brief Release the stream and its parser. */
    ~RequestStream();
 
    RequestStream(RequestStream const&)            = delete;
@@ -89,9 +90,9 @@ public:
     *
     * @return A non-empty string, or `std::nullopt` once the body is complete.
     *
-    * @throws TransportError with `ErrorCode::TOO_LARGE` when the body exceeds `Limits::body_bytes_`,
-    *         `ErrorCode::TIMEOUT` when the body deadline passes, or `ErrorCode::INVALID_HTTP` on a
-    *         malformed or truncated body.
+    * @throws TransportError with `ErrorCode::TOO_LARGE` when the body exceeds
+    * `Limits::body_bytes_`, `ErrorCode::TIMEOUT` when the body deadline passes, or
+    * `ErrorCode::INVALID_HTTP` on a malformed or truncated body.
     */
    [[nodiscard]] WPromise<std::optional<std::string>> Read();
 
@@ -109,32 +110,105 @@ private:
    friend class HttpRequestReader;
    friend class Server;
 
+   /**
+    * @brief Construct a stream over a socket whose request head is still being read.
+    *
+    * @param socket Connection to stream from.
+    * @param limits Header and body limits.
+    * @param timeouts Deadlines for the header and body phases.
+    */
    RequestStream(
      std::shared_ptr<AsyncSocket> socket,
      Limits                       limits,
      std::optional<Timeouts>      timeouts
    );
 
-   static Promise<void>
-   ReadHeadImpl(std::shared_ptr<RequestStream> self, std::function<bool(HttpRequest const&)> on_continue, std::string prefix);
-   static Promise<std::optional<std::string>> ReadImpl(std::shared_ptr<RequestStream> self);
-   static Promise<std::string> ReadAllImpl(std::shared_ptr<RequestStream> self, std::size_t max_bytes);
+   /**
+    * @brief Read and parse the request head.
+    *
+    * @param self Stream kept alive across suspension.
+    * @param on_continue Decides whether an `Expect: 100-continue` upload is wanted.
+    * @param prefix Bytes already received for the head.
+    *
+    * @return A promise resolved once the head is parsed and `head_` is set.
+    */
+   static Promise<void> ReadHeadImpl(
+     std::shared_ptr<RequestStream>          self,
+     std::function<bool(HttpRequest const&)> on_continue,
+     std::string                             prefix
+   );
 
+   /**
+    * @brief Read the next decoded body fragment.
+    *
+    * @param self Stream kept alive across suspension.
+    *
+    * @return A promise resolved with the next fragment, or `std::nullopt` at body end.
+    */
+   static Promise<std::optional<std::string>> ReadImpl(std::shared_ptr<RequestStream> self);
+
+   /**
+    * @brief Read the whole remaining body up to @p max_bytes.
+    *
+    * @param self Stream kept alive across suspension.
+    * @param max_bytes Largest body accepted before `TOO_LARGE`.
+    *
+    * @return A promise resolved with the remaining body.
+    */
+   static Promise<std::string>
+   ReadAllImpl(std::shared_ptr<RequestStream> self, std::size_t max_bytes);
+
+   /**
+    * @brief Head-reading phase, wrapped for awaiting.
+    *
+    * @param on_continue Decides whether an `Expect: 100-continue` upload is wanted.
+    * @param prefix Bytes already received for the head.
+    *
+    * @return Handle for `ReadHeadImpl`.
+    */
    WPromise<void> ReadHead(std::function<bool(HttpRequest const&)> on_continue, std::string prefix);
 
+   /** @brief Arm the body deadline on the socket before a read. */
    void ArmReadDeadline();
+   /** @brief Clear the body deadline on the socket. */
    void ClearReadDeadline() noexcept;
+   /**
+    * @brief Take bytes already received beyond the request head.
+    *
+    * @return The leftover bytes; the stream retains none.
+    */
    [[nodiscard]] std::string TakeRemaining();
+   /**
+    * @brief Build the upgrade request, carrying the leftover bytes.
+    *
+    * @return The parsed head plus the bytes following it.
+    */
    [[nodiscard]] HttpRequest TakeUpgradeRequest();
+   /**
+    * @brief Decode the next body fragment from the buffered parser input.
+    *
+    * @return A fragment, or `std::nullopt` when more input is needed or the body is complete.
+    *
+    * @throws TransportError when the parser makes no progress or the body is invalid.
+    */
+   [[nodiscard]] std::optional<std::string> TakeChunk();
 
-   std::shared_ptr<AsyncSocket>                         socket_;
-   HttpRequestParser                                    parser_;
-   HttpRequest                                          head_{};
-   std::optional<Timeouts>                              timeouts_;
+   /** @brief Connection the request body is read from. */
+   std::shared_ptr<AsyncSocket> socket_;
+   /** @brief Incremental request parser, in streaming mode. */
+   HttpRequestParser parser_;
+   /** @brief Parsed request head, valid once the head phase finished. */
+   HttpRequest head_{};
+   /** @brief Deadlines for the header and body phases. */
+   std::optional<Timeouts> timeouts_;
+   /** @brief Absolute body deadline, armed on first body read. */
    std::optional<std::chrono::steady_clock::time_point> deadline_{};
-   std::string                                          pending_{};
-   std::size_t                                          bytes_read_{};
-   bool                                                 complete_{false};
+   /** @brief Bytes received but not yet consumed by the parser. */
+   std::string pending_{};
+   /** @brief Decoded body bytes returned to the caller so far. */
+   std::size_t bytes_read_{};
+   /** @brief Whether the whole body has been consumed. */
+   bool complete_{false};
 };
 
 }  // namespace transport

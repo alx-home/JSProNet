@@ -150,17 +150,7 @@ private:
     * @param result llhttp status.
     * @param used Bytes consumed by this step.
     */
-   void AccountResult(llhttp_errno result, std::size_t used) {
-      if (!headers_complete_) {
-         header_bytes_ += used;
-      }
-
-      if (result == HPE_PAUSED_UPGRADE || result == HPE_PAUSED_H2_UPGRADE) {
-         complete_ = true;
-      } else if (result == HPE_PAUSED && !paused_for_headers_ && !paused_for_body_) {
-         complete_ = true;
-      }
-   }
+   void AccountResult(llhttp_errno result, std::size_t used);
 
    /**
     * @brief Translate a fatal llhttp error into an exception.
@@ -186,31 +176,7 @@ private:
     *
     * @throws std::runtime_error if the request is malformed, oversized, or a callback failed.
     */
-   std::size_t FeedChunk(std::span<char const> remainder) {
-      if (paused_for_headers_ || paused_for_body_) {
-         paused_for_headers_ = false;
-         paused_for_body_    = false;
-         llhttp_resume(&parser_);
-      }
-
-      auto const chunk  = ClampChunk(remainder);
-      auto const result = llhttp_execute(&parser_, chunk.data(), chunk.size());
-      auto const used   = ConsumedBytes(result, chunk);
-
-      AccountResult(result, used);
-
-      if (callback_error_) {
-         std::rethrow_exception(callback_error_);
-      }
-
-      ThrowOnError(result);
-
-      if (!complete_ && !headers_complete_ && header_bytes_ == limits_.header_bytes_) {
-         throw TransportError{ErrorCode::TOO_LARGE, "HTTP request headers exceed the size limit"};
-      }
-
-      return used;
-   }
+   std::size_t FeedChunk(std::span<char const> remainder);
 
    /**
     * @brief Append a header fragment, limiting trailer metadata.
@@ -326,41 +292,7 @@ private:
     *
     * @return llhttp callback status.
     */
-   static int HeadersComplete(llhttp_t* parser) noexcept {
-      auto& self = *static_cast<Impl*>(parser->data);
-
-      try {
-         self.request_.method_raw_ =
-           llhttp_method_name(static_cast<llhttp_method_t>(parser->method));
-         self.request_.method_  = MethodFromName(self.request_.method_raw_);
-         self.request_.major_   = parser->http_major;
-         self.request_.minor_   = parser->http_minor;
-         self.request_.upgrade_ = parser->upgrade != 0;
-
-         // A declared Content-Length beyond the limit is refused before the body arrives: waiting
-         // for the bytes would make the server read (and buffer) up to its limit on behalf of a
-         // peer that announced a request it can never be allowed to send, and a peer that never
-         // sends them would hold the connection until the body deadline.
-         if (
-           (parser->flags & F_CONTENT_LENGTH) != 0
-           && parser->content_length > self.limits_.body_bytes_
-         ) {
-            throw TransportError{ErrorCode::TOO_LARGE, "HTTP request body exceeds the size limit"};
-         }
-
-         self.headers_complete_ = true;
-
-         if (self.stream_body_ && parser->upgrade == 0) {
-            self.paused_for_headers_ = true;
-            return static_cast<int>(HPE_PAUSED);
-         }
-
-         return 0;
-      } catch (...) {
-         self.callback_error_ = std::current_exception();
-         return -1;
-      }
-   }
+   static int HeadersComplete(llhttp_t* parser) noexcept;
 
    /**
     * @brief Enforce the body size limit and retain the bytes.
@@ -374,22 +306,7 @@ private:
     *
     * @return llhttp callback status.
     */
-   static int Body(llhttp_t* parser, char const* data, std::size_t length) noexcept {
-      auto& self = *static_cast<Impl*>(parser->data);
-      if (length > self.limits_.body_bytes_ - self.body_bytes_) {
-         try {
-            throw TransportError{ErrorCode::TOO_LARGE, "HTTP request body exceeds the size limit"};
-         } catch (...) {
-            self.callback_error_ = std::current_exception();
-         }
-
-         return -1;
-      }
-
-      self.body_bytes_ += length;
-      self.request_.body_.append(data, length);
-      return 0;
-   }
+   static int Body(llhttp_t* parser, char const* data, std::size_t length) noexcept;
 
    /**
     * @brief Stop parsing at the end of the first request.
@@ -419,6 +336,99 @@ private:
    bool               paused_for_headers_{};
    bool               paused_for_body_{};
 };
+
+void
+HttpRequestParser::Impl::AccountResult(llhttp_errno result, std::size_t used) {
+   if (!headers_complete_) {
+      header_bytes_ += used;
+   }
+
+   if (result == HPE_PAUSED_UPGRADE || result == HPE_PAUSED_H2_UPGRADE) {
+      complete_ = true;
+   } else if (result == HPE_PAUSED && !paused_for_headers_ && !paused_for_body_) {
+      complete_ = true;
+   }
+}
+
+std::size_t
+HttpRequestParser::Impl::FeedChunk(std::span<char const> remainder) {
+   if (paused_for_headers_ || paused_for_body_) {
+      paused_for_headers_ = false;
+      paused_for_body_    = false;
+      llhttp_resume(&parser_);
+   }
+
+   auto const chunk  = ClampChunk(remainder);
+   auto const result = llhttp_execute(&parser_, chunk.data(), chunk.size());
+   auto const used   = ConsumedBytes(result, chunk);
+
+   AccountResult(result, used);
+
+   if (callback_error_) {
+      std::rethrow_exception(callback_error_);
+   }
+
+   ThrowOnError(result);
+
+   if (!complete_ && !headers_complete_ && header_bytes_ == limits_.header_bytes_) {
+      throw TransportError{ErrorCode::TOO_LARGE, "HTTP request headers exceed the size limit"};
+   }
+
+   return used;
+}
+
+int
+HttpRequestParser::Impl::HeadersComplete(llhttp_t* parser) noexcept {
+   auto& self = *static_cast<Impl*>(parser->data);
+
+   try {
+      self.request_.method_raw_ = llhttp_method_name(static_cast<llhttp_method_t>(parser->method));
+      self.request_.method_     = MethodFromName(self.request_.method_raw_);
+      self.request_.major_      = parser->http_major;
+      self.request_.minor_      = parser->http_minor;
+      self.request_.upgrade_    = parser->upgrade != 0;
+
+      // A declared Content-Length beyond the limit is refused before the body arrives: waiting
+      // for the bytes would make the server read (and buffer) up to its limit on behalf of a
+      // peer that announced a request it can never be allowed to send, and a peer that never
+      // sends them would hold the connection until the body deadline.
+      if (
+        (parser->flags & F_CONTENT_LENGTH) != 0 && parser->content_length > self.limits_.body_bytes_
+      ) {
+         throw TransportError{ErrorCode::TOO_LARGE, "HTTP request body exceeds the size limit"};
+      }
+
+      self.headers_complete_ = true;
+
+      if (self.stream_body_ && parser->upgrade == 0) {
+         self.paused_for_headers_ = true;
+         return static_cast<int>(HPE_PAUSED);
+      }
+
+      return 0;
+   } catch (...) {
+      self.callback_error_ = std::current_exception();
+      return -1;
+   }
+}
+
+int
+HttpRequestParser::Impl::Body(llhttp_t* parser, char const* data, std::size_t length) noexcept {
+   auto& self = *static_cast<Impl*>(parser->data);
+   if (length > self.limits_.body_bytes_ - self.body_bytes_) {
+      try {
+         throw TransportError{ErrorCode::TOO_LARGE, "HTTP request body exceeds the size limit"};
+      } catch (...) {
+         self.callback_error_ = std::current_exception();
+      }
+
+      return -1;
+   }
+
+   self.body_bytes_ += length;
+   self.request_.body_.append(data, length);
+   return 0;
+}
 
 HttpRequestParser::HttpRequestParser(Limits limits, bool stream_body)
    : impl_(std::make_unique<Impl>(std::move(limits), stream_body)) {}

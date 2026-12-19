@@ -28,12 +28,15 @@ SOFTWARE.
 #include <jspronet/core/Error.h>
 #include <jspronet/http/HttpResponseParser.h>
 
-#include <algorithm>
+#if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
+#   include <algorithm>
+#endif
 #include <cassert>
 #include <stdexcept>
 #include <utility>
 
 namespace transport {
+#if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
 namespace {
 
 /** @brief Case-insensitive comparison of two HTTP header names. */
@@ -57,6 +60,7 @@ SameHeaderName(std::string_view left, std::string_view right) {
 }
 
 }  // namespace
+#endif
 
 WebSocketStream::WebSocketStream(
   UpgradeKey,

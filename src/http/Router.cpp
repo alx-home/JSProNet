@@ -76,6 +76,32 @@ SplitPath(std::string_view path) {
    return segments;
 }
 
+/** @brief Compile one path segment of a route pattern. */
+Segment
+CompileSegment(std::string_view part, std::size_t index, std::size_t count) {
+   if (part == "*") {
+      if (index + 1 != count) {
+         throw std::invalid_argument("Route wildcard must be the last segment");
+      }
+
+      return Segment{.kind_ = Segment::Kind::WILDCARD, .text_ = "*"};
+   }
+
+   if (!part.empty() && part.front() == ':') {
+      if (part.size() == 1) {
+         throw std::invalid_argument("Route parameter needs a name");
+      }
+
+      return Segment{.kind_ = Segment::Kind::PARAM, .text_ = std::string{part.substr(1)}};
+   }
+
+   if (part.find_first_of(":*") != std::string_view::npos) {
+      throw std::invalid_argument("Route literal segment cannot contain ':' or '*'");
+   }
+
+   return Segment{.kind_ = Segment::Kind::LITERAL, .text_ = std::string{part}};
+}
+
 std::vector<Segment>
 Compile(std::string const& pattern) {
    if (pattern.empty() || pattern.front() != '/') {
@@ -85,23 +111,7 @@ Compile(std::string const& pattern) {
    std::vector<Segment> segments{};
    auto const           raw = SplitPath(pattern);
    for (std::size_t i = 0; i < raw.size(); ++i) {
-      auto const part = raw[i];
-      if (part == "*") {
-         if (i + 1 != raw.size()) {
-            throw std::invalid_argument("Route wildcard must be the last segment");
-         }
-         segments.push_back(Segment{.kind_ = Segment::Kind::WILDCARD, .text_ = "*"});
-      } else if (!part.empty() && part.front() == ':') {
-         if (part.size() == 1) {
-            throw std::invalid_argument("Route parameter needs a name");
-         }
-         segments.push_back(Segment{.kind_ = Segment::Kind::PARAM, .text_ = std::string{part.substr(1)}});
-      } else {
-         if (part.find_first_of(":*") != std::string_view::npos) {
-            throw std::invalid_argument("Route literal segment cannot contain ':' or '*'");
-         }
-         segments.push_back(Segment{.kind_ = Segment::Kind::LITERAL, .text_ = std::string{part}});
-      }
+      segments.push_back(CompileSegment(raw[i], i, raw.size()));
    }
    return segments;
 }
@@ -118,9 +128,9 @@ PathOf(std::string_view target) noexcept {
 /** @brief Whether a compiled route matches the decoded path segments and captures parameters. */
 bool
 MatchSegments(
-  std::vector<Segment> const&    pattern,
+  std::vector<Segment> const&     pattern,
   std::vector<std::string> const& path,
-  RouteParams&                   params
+  RouteParams&                    params
 ) {
    params.values_.clear();
    std::size_t index = 0;
@@ -165,11 +175,73 @@ AllowedHeader(std::vector<std::string> const& methods) {
    return result;
 }
 
+/** @brief Decode the path segments of a request target. */
+std::vector<std::string>
+DecodePath(std::string_view target) {
+   auto const               raw_path = SplitPath(PathOf(target));
+   std::vector<std::string> path{};
+   path.reserve(raw_path.size());
+   for (auto const& segment : raw_path) {
+      path.push_back(PercentDecode(segment, false));
+   }
+
+   return path;
+}
+
+/** @brief Record a method allowed for a matched path, once. */
+void
+RecordAllowed(Router::RouteResult& result, Method allowed) {
+   auto const name = std::string{MethodName(allowed)};
+   if (name.empty()) {
+      return;
+   }
+
+   auto const& methods = result.allowed_methods_;
+   if (std::ranges::find(methods, name) == methods.end()) {
+      result.allowed_methods_.push_back(name);
+   }
+}
+
+/** @brief Whether an already matched route answers the requested method. */
+bool
+MethodMatches(Method route, Method requested, bool& explicit_head) {
+   if (route == requested) {
+      if (route == Method::HEAD) {
+         explicit_head = true;
+      }
+
+      return true;
+   }
+
+   return requested == Method::HEAD && route == Method::GET && !explicit_head;
+}
+
+/** @brief Whether a matching route replaces the handler selected so far. */
+bool
+ShouldSelect(RouteEntry const& route, Method requested, Router::RouteResult const& result) {
+   return !result.handler_ || route.method_ == requested || route.method_ == Method::HEAD;
+}
+
+/** @brief Add `HEAD` to the allowed methods when a `GET` route can answer it implicitly. */
+void
+AddHeadFallback(Router::RouteResult& result, Method requested) {
+   auto const& methods = result.allowed_methods_;
+   auto const  has     = [&methods](std::string_view name) {
+      return std::ranges::find(methods, name) != methods.end();
+   };
+
+   if (requested != Method::HEAD || !has("GET") || has("HEAD")) {
+      return;
+   }
+
+   result.allowed_methods_.emplace_back("HEAD");
+}
+
 }  // namespace
 
 struct Router::Impl {
    std::vector<RouteEntry> routes_{};
-   HttpResponse       not_found_{HttpResponse::Text(Status::NOT_FOUND, "Not Found")};
+   HttpResponse            not_found_{HttpResponse::Text(Status::NOT_FOUND, "Not Found")};
 };
 
 Router::Router()
@@ -230,28 +302,11 @@ Router::NotFound(HttpResponse response) {
 
 Router::RouteResult
 Router::Match(Method method, std::string_view target) const {
-   auto const             path_view = PathOf(target);
-   auto const             raw_path  = SplitPath(path_view);
-   std::vector<std::string> path{};
-   path.reserve(raw_path.size());
-   for (auto const& segment : raw_path) {
-      path.push_back(PercentDecode(segment, false));
-   }
+   auto const path = DecodePath(target);
 
-   RouteResult  result{};
-   bool         path_matched = false;
-   bool         head_route   = false;
-
-   auto const record_allowed = [&result](Method allowed) {
-      auto const name = std::string{MethodName(allowed)};
-      if (
-        !name.empty()
-        && std::find(result.allowed_methods_.begin(), result.allowed_methods_.end(), name)
-             == result.allowed_methods_.end()
-      ) {
-         result.allowed_methods_.push_back(name);
-      }
-   };
+   RouteResult result{};
+   bool        path_matched  = false;
+   bool        explicit_head = false;
 
    for (auto const& route : impl_->routes_) {
       RouteParams params{};
@@ -260,42 +315,25 @@ Router::Match(Method method, std::string_view target) const {
       }
 
       path_matched = true;
-      record_allowed(route.method_);
+      RecordAllowed(result, route.method_);
 
-      bool const explicit_head = route.method_ == Method::HEAD && method == Method::HEAD;
-      bool const get_for_head   = route.method_ == Method::GET && method == Method::HEAD
-                                  && !head_route;
-      if (route.method_ == method || explicit_head || get_for_head) {
-         if (route.method_ == Method::HEAD) {
-            head_route = true;
-         }
-         if (!result.handler_ || route.method_ == method || route.method_ == Method::HEAD) {
-            result.status_  = Status::OK;
-            result.handler_ = route.handler_;
-            result.params_  = std::move(params);
-         }
+      if (
+        !MethodMatches(route.method_, method, explicit_head) || !ShouldSelect(route, method, result)
+      ) {
+         continue;
       }
+
+      result.status_  = Status::OK;
+      result.handler_ = route.handler_;
+      result.params_  = std::move(params);
    }
 
    if (result.handler_) {
       return result;
    }
 
-   if (path_matched) {
-      result.status_ = Status::METHOD_NOT_ALLOWED;
-      if (
-        method == Method::HEAD
-        && std::find(result.allowed_methods_.begin(), result.allowed_methods_.end(), "GET")
-             != result.allowed_methods_.end()
-        && std::find(result.allowed_methods_.begin(), result.allowed_methods_.end(), "HEAD")
-             == result.allowed_methods_.end()
-      ) {
-         result.allowed_methods_.emplace_back("HEAD");
-      }
-      return result;
-   }
-
-   result.status_ = Status::NOT_FOUND;
+   result.status_ = path_matched ? Status::METHOD_NOT_ALLOWED : Status::NOT_FOUND;
+   AddHeadFallback(result, method);
    return result;
 }
 

@@ -23,13 +23,15 @@ SOFTWARE.
 */
 
 #include <jspronet/websocket/WebSocketProtocol.h>
-#include <jspronet/core/Error.h>
 #include <jspronet/http/HttpRequestParser.h>
 #include <jspronet/websocket/WebSocketHandshake.h>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 #include <string>
-#include <vector>
+
+#if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
+#   include <jspronet/core/Error.h>
+#endif
 
 using namespace std::string_literals;
 

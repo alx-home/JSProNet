@@ -764,93 +764,7 @@ Server::ServeImpl(
    }
 
    try {
-      // A session can be dispatched after `Stop()` ran - the accept loop had already handed it to
-      // the pool when the stop landed. Checking here, before the protocol sniff reads, is what
-      // keeps such a session from parking on a socket until its header deadline expires: with no
-      // request to serve and the server shutting down, there is nothing to wait for.
-      if (state->stopping_.load()) {
-         socket->Stop();
-      }
-
-      // Bytes left over from the previous request, handed to the next read. A pipelined peer sends
-      // several requests per segment; dropping the remainder would leave it waiting for answers it
-      // already asked for.
-      std::string pending{};
-
-      // Set when the protocol decision already consumed this connection — either because it was
-      // served as HTTP/2 or because it closed during the sniff. The HTTP/1.1 loop is skipped while
-      // the shared cleanup below still runs.
-      bool skip_http1 = false;
-
-      // One read decides the protocol. An HTTP/2 client opens with a literal preface that llhttp
-      // would reject, so the branch has to happen before the HTTP/1.1 parser ever sees a byte.
-#if JSPRONET_HAS_HTTP2
-      if (!over_limit && state->config_.http2_) {
-         pending = co_await socket->Read();
-
-         if (pending.empty()) {
-            skip_http1 = true;
-         } else if (StartsWithHttp2Preface(pending)) {
-            co_await ServeHttp2(
-              socket,
-              // Each stream's handler runs on a handler-pool worker, so multiplexed requests on one
-              // connection execute in parallel and a slow handler cannot stall the others.
-              [state](HttpRequest const& request) -> WPromise<HttpResponse> {
-                 auto [promise, resolve, reject] = Promise<HttpResponse>::Create();
-                 try {
-                    state->DispatchCompletion([state, request, resolve, reject]() mutable {
-                       try {
-                          (*resolve)(state->HandleHttp2(request));
-                       } catch (...) {
-                          (*reject)(std::current_exception());
-                       }
-                    });
-                 } catch (...) {
-                    (*reject)(std::current_exception());
-                 }
-
-                 return promise;
-              },
-              state->config_.limits_,
-              state->config_.compression_,
-              std::move(pending),
-              [state](HttpRequest const& request, HttpResponse const& response) {
-                 if (state->config_.access_log_) {
-                    state->config_.access_log_(
-                      ExchangeResult{
-                        .status_     = response.status_,
-                        .bytes_      = response.body_.size(),
-                        .keep_alive_ = true,
-                      },
-                      request
-                    );
-                 }
-              }
-            );
-
-            // Not `co_return`: the cleanup below still has to untrack the connection, release the
-            // acceptor slot and update the metrics. Returning early leaves the server thinking a
-            // finished connection is still live, and `Drain()` then waits for it forever.
-            skip_http1 = true;
-         }
-      }
-#endif
-
-      if (!skip_http1) {
-         for (;;) {
-            if (state->stopping_.load()) {
-               break;
-            }
-
-            auto outcome = co_await ExchangeImpl(state, socket, over_limit, std::move(pending));
-            over_limit   = false;  // the 503 is only ever sent once
-            pending      = std::move(outcome.leftover_);
-
-            if (!outcome.keep_alive_) {
-               break;
-            }
-         }
-      }
+      co_await ServeProtocol(state, socket, over_limit);
    } catch (TransportError const& error) {
       // A peer that times out or disappears is normal traffic, not a server failure.
       if (!PeerGone(error.Code())) {
@@ -874,6 +788,155 @@ Server::ServeImpl(
    state->config_.metrics_->Add(Metric::CONNECTIONS_CLOSED);
    state->config_.metrics_->Set(Metric::CONNECTIONS_OPEN, state->acceptor_.Connections());
 }
+
+WPromise<void>
+Server::ServeProtocol(
+  std::shared_ptr<State>       state,
+  std::shared_ptr<AsyncSocket> socket,
+  bool                         over_limit
+) noexcept(false) {
+   auto task = [state = std::move(state), socket = std::move(socket), over_limit]() mutable {
+      return ServeProtocolBody(std::move(state), std::move(socket), over_limit);
+   };
+   return WPromise<void>{std::move(task)};
+}
+
+Promise<void>
+Server::ServeProtocolBody(
+  std::shared_ptr<State>       state,
+  std::shared_ptr<AsyncSocket> socket,
+  bool                         over_limit
+) noexcept(false) {
+   // A session can be dispatched after `Stop()` ran - the accept loop had already handed it to
+   // the pool when the stop landed. Checking here, before the protocol sniff reads, is what keeps
+   // such a session from parking on a socket until its header deadline expires: with no request to
+   // serve and the server shutting down, there is nothing to wait for.
+   if (state->stopping_.load()) {
+      socket->Stop();
+      co_return;
+   }
+
+   std::string pending{};
+
+   // One read decides the protocol. An HTTP/2 client opens with a literal preface that llhttp would
+   // reject, so the branch has to happen before the HTTP/1.1 parser ever sees a byte.
+#if JSPRONET_HAS_HTTP2
+   if (!over_limit && state->config_.http2_) {
+      pending = co_await socket->Read();
+
+      if (pending.empty()) {
+         co_return;
+      }
+
+      if (StartsWithHttp2Preface(pending)) {
+         co_await ServeHttp2Connection(state, socket, std::move(pending));
+         co_return;
+      }
+   }
+#else
+   static_cast<void>(over_limit);
+#endif
+
+   co_await ServeHttp1(state, socket, over_limit, std::move(pending));
+}
+
+WPromise<void>
+Server::ServeHttp1(
+  std::shared_ptr<State>       state,
+  std::shared_ptr<AsyncSocket> socket,
+  bool                         over_limit,
+  std::string                  pending
+) noexcept(false) {
+   auto task = [state  = std::move(state),
+                socket = std::move(socket),
+                over_limit,
+                pending = std::move(pending)]() mutable {
+      return ServeHttp1Loop(std::move(state), std::move(socket), over_limit, std::move(pending));
+   };
+   return WPromise<void>{std::move(task)};
+}
+
+Promise<void>
+Server::ServeHttp1Loop(
+  std::shared_ptr<State>       state,
+  std::shared_ptr<AsyncSocket> socket,
+  bool                         over_limit,
+  std::string                  pending
+) noexcept(false) {
+   for (;;) {
+      if (state->stopping_.load()) {
+         break;
+      }
+
+      auto outcome = co_await ExchangeImpl(state, socket, over_limit, std::move(pending));
+      over_limit   = false;  // the 503 is only ever sent once
+      pending      = std::move(outcome.leftover_);
+
+      if (!outcome.keep_alive_) {
+         break;
+      }
+   }
+}
+
+#if JSPRONET_HAS_HTTP2
+WPromise<void>
+Server::ServeHttp2Connection(
+  std::shared_ptr<State>       state,
+  std::shared_ptr<AsyncSocket> socket,
+  std::string                  pending
+) noexcept(false) {
+   auto task = [state   = std::move(state),
+                socket  = std::move(socket),
+                pending = std::move(pending)]() mutable {
+      return ServeHttp2ConnectionBody(std::move(state), std::move(socket), std::move(pending));
+   };
+   return WPromise<void>{std::move(task)};
+}
+
+Promise<void>
+Server::ServeHttp2ConnectionBody(
+  std::shared_ptr<State>       state,
+  std::shared_ptr<AsyncSocket> socket,
+  std::string                  pending
+) noexcept(false) {
+   co_await ServeHttp2(
+     socket,
+     // Each stream's handler runs on a handler-pool worker, so multiplexed requests on one
+     // connection execute in parallel and a slow handler cannot stall the others.
+     [state](HttpRequest const& request) -> WPromise<HttpResponse> {
+        auto [promise, resolve, reject] = Promise<HttpResponse>::Create();
+        try {
+           state->DispatchCompletion([state, request, resolve, reject]() mutable {
+              try {
+                 (*resolve)(state->HandleHttp2(request));
+              } catch (...) {
+                 (*reject)(std::current_exception());
+              }
+           });
+        } catch (...) {
+           (*reject)(std::current_exception());
+        }
+
+        return promise;
+     },
+     state->config_.limits_,
+     state->config_.compression_,
+     std::move(pending),
+     [state](HttpRequest const& request, HttpResponse const& response) {
+        if (state->config_.access_log_) {
+           state->config_.access_log_(
+             ExchangeResult{
+               .status_     = response.status_,
+               .bytes_      = response.body_.size(),
+               .keep_alive_ = true,
+             },
+             request
+           );
+        }
+     }
+   );
+}
+#endif
 
 WPromise<Server::ExchangeOutcome>
 Server::ExchangeImpl(
