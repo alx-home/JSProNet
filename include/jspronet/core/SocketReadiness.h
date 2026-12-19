@@ -134,6 +134,10 @@ public:
    /**
     * @brief Cancel pending waits and retire the poll snapshot containing the socket.
     *
+    * Allocation failures during cancellation are contained and reported: a wait whose removal
+    * list could not be built stays pending for a later poll or `Stop()`, and a wait whose
+    * dispatch could not be queued is rejected directly on the calling thread.
+    *
     * @param socket Socket whose pending waits should be rejected.
     *
     * @note Already-completed waits cannot be undone. Coordinate their continuations before close.

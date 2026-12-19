@@ -46,6 +46,8 @@ enum class Metric : std::uint8_t {
    CONNECTIONS_ACCEPTED,
    /** @brief Connections refused because the ceiling was reached. */
    CONNECTIONS_SHED,
+   /** @brief Over-limit connections closed without a response (refusal cap reached or TLS). */
+   CONNECTIONS_DROPPED,
    /** @brief Connections closed by the peer, an error or a timeout. */
    CONNECTIONS_CLOSED,
    /** @brief Requests that produced a response. */
@@ -82,6 +84,8 @@ MetricName(Metric metric) noexcept {
          return "connections_accepted";
       case Metric::CONNECTIONS_SHED:
          return "connections_shed";
+      case Metric::CONNECTIONS_DROPPED:
+         return "connections_dropped";
       case Metric::CONNECTIONS_CLOSED:
          return "connections_closed";
       case Metric::REQUESTS_TOTAL:

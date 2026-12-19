@@ -863,27 +863,11 @@ TEST_CASE("Acceptor rejects an invalid listener and tolerates repeated stops", "
    REQUIRE(acceptor.Next().outcome_ == transport::AcceptOutcome::STOPPED);
 }
 
-TEST_CASE("Releasing a slot when none is held reports zero", "[robustness]") {
-   // `Released()` is called from every path out of a connection, including ones that never took
-   // a slot - a server that answered 503 and closed, for instance. Underflowing the counter
-   // there would let the ceiling grow without bound.
-   Pool<true, 1>              pool{"release pool"};
-   transport::SocketReadiness readiness{pool};
-
-   auto const listener = transport::SocketPlatform::Listen(0);
-   REQUIRE(transport::SocketPlatform::Valid(listener));
-
-   transport::Acceptor acceptor{readiness, listener, transport::ConnectionPolicy::Default()};
-
-   REQUIRE(acceptor.Connections() == 0);
-   REQUIRE(acceptor.Released(transport::PeerKey{}) == 0);
-   REQUIRE(acceptor.Connections() == 0);
-
-   acceptor.Stop();
-}
-
-TEST_CASE("Unknown and duplicate releases leave live connections counted", "[robustness]") {
-   Pool<true, 1>              pool{"unknown release pool"};
+TEST_CASE("Duplicate slot releases leave live connections counted", "[robustness]") {
+   // Each admitted connection carries a one-shot slot. Releasing the same slot twice must return
+   // the slot only once: the second call cannot take another live connection's slot or underflow
+   // the counters.
+   Pool<true, 1>              pool{"duplicate release pool"};
    transport::SocketReadiness readiness{pool};
 
    auto const listener = transport::SocketPlatform::Listen(0);
@@ -910,41 +894,29 @@ TEST_CASE("Unknown and duplicate releases leave live connections counted", "[rob
       return client;
    };
 
-   auto const client = connect_one();
-   auto const result = acceptor.Next();
-   REQUIRE(result.outcome_ == transport::AcceptOutcome::CONNECTED);
-   REQUIRE(result.slot_);
-   transport::SocketPlatform::Close(result.socket_);
-   REQUIRE(acceptor.Connections() == 1);
+   auto const first_client = connect_one();
+   auto const first        = acceptor.Next();
+   REQUIRE(first.outcome_ == transport::AcceptOutcome::CONNECTED);
+   REQUIRE(first.slot_);
+   transport::SocketPlatform::Close(first.socket_);
 
-   // Releases for keys that hold no connection must not decrement the live one.
-   auto const unknown = transport::PeerKey{};
-   REQUIRE(unknown != result.peer_);
-   REQUIRE(acceptor.Released(unknown) == 1);
-   REQUIRE(acceptor.Released(unknown) == 1);
-   REQUIRE(acceptor.Connections() == 1);
-
-   // The slot is one-shot: releasing it twice returns the slot once only, and a later peer-key
-   // release for the now-absent peer cannot underflow or steal from another connection.
-   REQUIRE(result.slot_->Release() == 0);
-   REQUIRE_FALSE(result.slot_->Release().has_value());
-   REQUIRE(acceptor.Connections() == 0);
-   REQUIRE(acceptor.Released(result.peer_) == 0);
-   REQUIRE(acceptor.Connections() == 0);
-
-   // Releasing through the peer key first leaves the slot with nothing to give back; its own
-   // release then reports that instead of decrementing someone else.
-   auto const other_client = connect_one();
-   auto const second       = acceptor.Next();
+   auto const second_client = connect_one();
+   auto const second        = acceptor.Next();
    REQUIRE(second.outcome_ == transport::AcceptOutcome::CONNECTED);
    REQUIRE(second.slot_);
    transport::SocketPlatform::Close(second.socket_);
-   REQUIRE(acceptor.Released(second.peer_) == 0);
+   REQUIRE(acceptor.Connections() == 2);
+
+   REQUIRE(first.slot_->Release() == 1);
+   REQUIRE_FALSE(first.slot_->Release().has_value());
+   REQUIRE(acceptor.Connections() == 1);
+
+   REQUIRE(second.slot_->Release() == 0);
    REQUIRE_FALSE(second.slot_->Release().has_value());
    REQUIRE(acceptor.Connections() == 0);
 
-   transport::SocketPlatform::Close(other_client);
-   transport::SocketPlatform::Close(client);
+   transport::SocketPlatform::Close(second_client);
+   transport::SocketPlatform::Close(first_client);
    acceptor.Stop();
 }
 
@@ -3484,4 +3456,87 @@ TEST_CASE("A shed connection does not release the slot it never held", "[server]
 
    transport::SocketPlatform::Close(first);
    REQUIRE(server->Drain(2s) == 0);
+}
+
+TEST_CASE("Over-limit refusals beyond the pending cap are dropped and counted", "[server]") {
+   transport::ServerConfig config{};
+   config.port_                         = 0;
+   config.require_same_origin_          = false;
+   config.policy_.max_connections_      = 0;
+   config.policy_.shed_with_503_        = true;
+   config.policy_.max_pending_refusals_ = 1;
+
+   auto server = transport::Server::Create(config);
+   server->OnRequest([](transport::Server::Request const&) {
+      return transport::HttpResponse::Text(transport::Status::OK, "ok");
+   });
+   auto const running = server->Run();
+
+   struct Shutdown {
+      transport::Server&    server_;
+      WPromise<void> const& running_;
+      ~Shutdown() {
+         server_.Stop();
+         running_.WaitDone();
+      }
+   };
+   Shutdown const shutdown{.server_ = *server, .running_ = running};
+
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = htons(server->Port());
+
+   auto const connect_one = [&] {
+      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      REQUIRE(transport::SocketPlatform::Valid(client));
+      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      transport::SocketPlatform::Nonblocking(client);
+      return client;
+   };
+
+   auto const read_until_eof = [](transport::NativeSocket client) {
+      std::string response{};
+      bool        closed   = false;
+      auto const  deadline = std::chrono::steady_clock::now() + 5s;
+      while (!closed && std::chrono::steady_clock::now() < deadline) {
+         std::array<char, 1024> buffer{};
+         auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
+         if (count > 0) {
+            response.append(buffer.data(), static_cast<std::size_t>(count));
+         } else if (count == 0) {
+            closed = true;
+         } else if (!transport::SocketPlatform::WouldBlock(
+                      transport::SocketPlatform::LastError()
+                    )) {
+            closed = true;
+         } else {
+            std::this_thread::sleep_for(1ms);
+         }
+      }
+      return response;
+   };
+
+   // The first over-limit connection occupies the single refusal permit while it drains its
+   // unread request. The second arrives within that window and is closed without a response.
+   auto const first  = connect_one();
+   auto const second = connect_one();
+
+   auto const first_response  = read_until_eof(first);
+   auto const second_response = read_until_eof(second);
+   transport::SocketPlatform::Close(first);
+   transport::SocketPlatform::Close(second);
+
+   REQUIRE(first_response.starts_with("HTTP/1.1 503"));
+   REQUIRE(second_response.empty());
+
+   auto const deadline = std::chrono::steady_clock::now() + 5s;
+   while (config.metrics_->Get(transport::Metric::CONNECTIONS_DROPPED) == 0
+          && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+   }
+   REQUIRE(config.metrics_->Get(transport::Metric::CONNECTIONS_DROPPED) == 1);
+   REQUIRE(config.metrics_->Get(transport::Metric::CONNECTIONS_SHED) == 2);
+   REQUIRE(config.metrics_->Get(transport::Metric::CONNECTIONS_ACCEPTED) == 2);
+   REQUIRE(server->Connections() == 0);
 }

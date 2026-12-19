@@ -88,17 +88,6 @@ struct PeerKeyHash {
  */
 class ConnectionSlot {
 public:
-   /** @brief Internal accounting state shared with the acceptor; defined in the implementation. */
-   struct State;
-
-   /**
-    * @brief Create a token for one admitted connection.
-    *
-    * @param state Shared accounting state.
-    * @param peer Peer the connection came from.
-    */
-   ConnectionSlot(std::shared_ptr<State> state, PeerKey peer) noexcept;
-
    /** @brief Release the slot if it has not been released yet. */
    ~ConnectionSlot();
 
@@ -111,11 +100,25 @@ public:
     * @brief Return the slot, once.
     *
     * @return The number of live connections after the release, or `std::nullopt` when the slot
-    *         was already released (or its peer is no longer accounted for).
+    *         was already released.
     */
    [[nodiscard]] std::optional<std::size_t> Release() noexcept;
 
 private:
+   friend class Acceptor;
+   friend class ConnectionSlotEnabler;
+
+   /** @brief Internal accounting state shared with the acceptor; defined in the implementation. */
+   struct State;
+
+   /**
+    * @brief Create a token for one admitted connection.
+    *
+    * @param state Shared accounting state; must not be null.
+    * @param peer Peer the connection came from.
+    */
+   ConnectionSlot(std::shared_ptr<State> state, PeerKey peer) noexcept;
+
    std::shared_ptr<State> state_{};
    PeerKey                peer_{};
    std::atomic<bool>      released_{false};
@@ -156,9 +159,8 @@ struct AcceptResult {
     * @brief One-shot slot token for an admitted connection.
     *
     * Present when `outcome_ == CONNECTED` and `!over_limit_`; null otherwise. Passing the token
-    * to the session that owns the connection, or releasing it, returns the slot exactly once.
-    * Callers should release through this token rather than `Acceptor::Released()` so a duplicate
-    * release cannot decrement another connection's slot.
+    * to the session that owns the connection, or releasing it, returns the slot exactly once: a
+    * duplicate release cannot decrement another connection's slot.
     */
    std::shared_ptr<ConnectionSlot> slot_{};
 };
@@ -221,23 +223,6 @@ public:
    [[nodiscard]] WPromise<AcceptResult> WaitNext() noexcept(false);
 
    /**
-    * @brief Record that a connection with the given `peer` closed, freeing a slot.
-    *
-    * Kept for callers that manage connections without the slot token. The global count is only
-    * decremented when the peer has a counted connection to give back, so an unknown or duplicate
-    * peer cannot take another connection's slot. Without a token a second release for the same
-    * peer cannot be told apart from a second connection of that peer closing; prefer releasing
-    * the `ConnectionSlot` from `AcceptResult`.
-    *
-    * @param peer Peer address the connection came from. Passing it is what keeps
-    *        `ConnectionPolicy::max_per_peer_` from locking a peer out forever: the count has to
-    * fall with the connection, not only rise.
-    *
-    * @return The number of live connections after the release, unchanged if the peer had none.
-    */
-   std::size_t Released(PeerKey peer) noexcept;
-
-   /**
     * @brief How long the loop should wait before retrying after `EXHAUSTED`.
     *
     * Starts at `ConnectionPolicy::accept_backoff_initial_` and doubles on every exhaustion up to
@@ -298,6 +283,14 @@ private:
     * @return True when the global or the per-peer maximum is exceeded.
     */
    [[nodiscard]] bool OverLimit(PeerKey peer) noexcept;
+
+   /**
+    * @brief Record that a counted connection from `peer` closed, releasing its slot.
+    *
+    * Internal rollback path for an accepted connection that is about to be refused; runtime
+    * callers release through the one-shot `ConnectionSlot` token carried by `AcceptResult`.
+    */
+   std::size_t Released(PeerKey peer) noexcept;
 
    /** @brief Restore the back-off to its initial value after a successful accept or empty queue. */
    void ResetBackoff() noexcept;

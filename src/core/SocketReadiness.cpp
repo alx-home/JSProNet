@@ -774,23 +774,37 @@ public:
    /**
     * @brief Remove waits and wait for the corresponding poll snapshot to retire.
     *
-    * @param socket Socket whose waits should be cancelled.
+    * Cancellation is called from destructors and other `noexcept` shutdown paths, so allocation
+    * failures are contained here: they are reported and the caller still returns safely. If the
+    * registry cannot allocate the removal list the waits simply stay pending (a later poll or
+    * `Stop()` resolves them); if dispatching a rejection fails the waiter is rejected directly on
+    * the calling thread so it cannot be left pending forever.
     *
-    * @throws std::bad_alloc if the cancelled waits or their rejection cannot be allocated.
+    * @param socket Socket whose waits should be cancelled.
     */
-   void Cancel(NativeSocket socket) noexcept(false) {
-      std::uint64_t       revision{};
-      bool                wake{};
-      std::vector<Waiter> cancelled = registry_.TakeCancelled(socket, revision, wake);
+   void Cancel(NativeSocket socket) noexcept {
+      try {
+         std::uint64_t       revision{};
+         bool                wake{};
+         std::vector<Waiter> cancelled = registry_.TakeCancelled(socket, revision, wake);
 
-      if (wake) {
-         io_->Wake();
-      }
+         if (wake) {
+            io_->Wake();
+         }
 
-      registry_.WaitForRevision(revision);
+         registry_.WaitForRevision(revision);
 
-      for (auto& waiter : cancelled) {
-         completions_.Complete(std::move(waiter), Cancelled());
+         for (auto& waiter : cancelled) {
+            auto const reject = waiter.reject_;
+            try {
+               completions_.Complete(std::move(waiter), Cancelled());
+            } catch (...) {
+               ReportDiagnostic(LogLevel::ERR, "Socket readiness cancellation dispatch failed");
+               (*reject)(Cancelled());
+            }
+         }
+      } catch (...) {
+         ReportDiagnostic(LogLevel::ERR, "Socket readiness cancellation failed");
       }
    }
 

@@ -44,11 +44,59 @@ SOFTWARE.
 #   include <cerrno>
 #   include <chrono>
 #   include <cstdarg>
+#   include <cstddef>
+#   include <cstdlib>
 #   include <fcntl.h>
 #   include <netinet/in.h>
+#   include <new>
 #   include <system_error>
 #   include <sys/socket.h>
 #   include <unistd.h>
+
+// Thread-local switch used by the allocation-failure test below. Replacements forward to malloc and
+// free, so every other test in this binary is unaffected.
+namespace {
+thread_local bool fail_next_allocation = false;
+}
+
+void*
+operator new(std::size_t size) {
+   if (fail_next_allocation) {
+      fail_next_allocation = false;
+      throw std::bad_alloc{};
+   }
+
+   if (void* pointer = std::malloc(size == 0 ? 1 : size)) {
+      return pointer;
+   }
+
+   throw std::bad_alloc{};
+}
+
+void*
+operator new[](std::size_t size) {
+   return ::operator new(size);
+}
+
+void
+operator delete(void* pointer) noexcept {
+   std::free(pointer);
+}
+
+void
+operator delete[](void* pointer) noexcept {
+   std::free(pointer);
+}
+
+void
+operator delete(void* pointer, std::size_t) noexcept {
+   std::free(pointer);
+}
+
+void
+operator delete[](void* pointer, std::size_t) noexcept {
+   std::free(pointer);
+}
 #   include <sys/socket.h>
 #   include <thread>
 
@@ -522,6 +570,73 @@ TEST_CASE("Acceptor classifies accept failures", "[transport]") {
       }
    }
 
+   SECTION("an interrupted fcntl call is retried on the fallback path") {
+      for (int occurrence : {1, 2, 3, 4}) {
+         INFO("fcntl occurrence " << occurrence);
+         auto const         client = connect_one();
+         ForceAccept4Enosys force{};
+         Failure            failure{Call::FCNTL, EINTR, occurrence};
+         auto const         result = acceptor.Next();
+         REQUIRE(result.outcome_ == transport::AcceptOutcome::CONNECTED);
+         REQUIRE(transport::SocketPlatform::Valid(result.socket_));
+         transport::SocketPlatform::Close(result.socket_);
+         transport::SocketPlatform::Close(client);
+      }
+   }
+
+   acceptor.Stop();
+}
+
+TEST_CASE("Acceptor rolls back a connection when slot allocation fails", "[transport]") {
+   Pool<true, 2> pool{"acceptor allocation fault"};
+   auto          poll = transport::MakePollBackend();
+
+   auto const listener = transport::SocketPlatform::Listen(0);
+   REQUIRE(transport::SocketPlatform::Valid(listener));
+
+   sockaddr_in address{};
+   socklen_t   address_length = sizeof(address);
+   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &address_length) == 0);
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+   transport::SocketReadiness readiness{
+     [&pool](std::function<void()> completion) {
+        pool.Dispatch(std::move(completion));
+     },
+     nullptr,
+     poll
+   };
+
+   transport::Acceptor acceptor{readiness, listener};
+
+   auto const connect_one = [&] {
+      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      REQUIRE(transport::SocketPlatform::Valid(client));
+      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      return client;
+   };
+
+   auto const first_client = connect_one();
+   auto const first        = acceptor.Next();
+   REQUIRE(first.outcome_ == transport::AcceptOutcome::CONNECTED);
+   REQUIRE(first.slot_);
+   transport::SocketPlatform::Close(first.socket_);
+   REQUIRE(acceptor.Connections() == 1);
+
+   // The peer already has an accounting entry, so the only allocation Next performs is the
+   // slot token; failing it must close the socket and return both counters to their prior state.
+   auto const second_client = connect_one();
+   fail_next_allocation     = true;
+   REQUIRE_THROWS_AS(acceptor.Next(), std::bad_alloc);
+   fail_next_allocation = false;
+   REQUIRE(acceptor.Connections() == 1);
+
+   // The pre-existing slot still releases normally and the rolled-back connection is not counted.
+   REQUIRE(first.slot_->Release() == 0);
+   REQUIRE(acceptor.Connections() == 0);
+
+   transport::SocketPlatform::Close(second_client);
+   transport::SocketPlatform::Close(first_client);
    acceptor.Stop();
 }
 

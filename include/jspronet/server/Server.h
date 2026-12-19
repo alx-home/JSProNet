@@ -496,6 +496,7 @@ public:
 
 private:
    struct State;
+   struct RefusalPermit;
 
    explicit Server(ServerConfig config) noexcept(false);
 
@@ -560,7 +561,8 @@ private:
      std::shared_ptr<State>          state,
      std::shared_ptr<AsyncSocket>    socket,
      bool                            over_limit,
-     std::shared_ptr<ConnectionSlot> slot
+     std::shared_ptr<ConnectionSlot> slot,
+     std::shared_ptr<RefusalPermit>  refusal
    ) noexcept(false);
 
    /**

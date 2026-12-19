@@ -37,6 +37,7 @@ SOFTWARE.
 #endif
 
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -55,6 +56,19 @@ struct ConnectionSlot::State {
    std::unordered_map<PeerKey, std::size_t, PeerKeyHash> peers_{};
    /** @brief Live admitted connections across all peers. */
    std::size_t connections_{0};
+};
+
+/**
+ * @brief Derived helper that exposes the private `ConnectionSlot` constructor to
+ * `std::make_shared`.
+ *
+ * The enabler idiom keeps slot creation inside a smart pointer without exposing a public
+ * constructor that could be handed a null state.
+ */
+class ConnectionSlotEnabler : public ConnectionSlot {
+public:
+   ConnectionSlotEnabler(std::shared_ptr<State> state, PeerKey peer) noexcept
+      : ConnectionSlot(std::move(state), peer) {}
 };
 
 namespace {
@@ -107,14 +121,50 @@ IsEmpty(int error) noexcept {
  */
 void
 ConfigureAccepted(NativeSocket socket) noexcept(false) {
-   int const status = fcntl(socket, F_GETFL);
-   if (status == -1 || fcntl(socket, F_SETFL, status | O_NONBLOCK) == -1) {
-      throw std::system_error(SocketPlatform::LastError(), std::system_category(), "fcntl");
+   // Signal-heavy processes can interrupt fcntl; retry those just as accept does, and treat only
+   // a persistent or real error as fatal.
+   auto const set_flags = [socket](int command) {
+      for (;;) {
+         auto const result = fcntl(socket, command);
+         if (result != -1) {
+            return result;
+         }
+
+         auto const error = SocketPlatform::LastError();
+         if (SocketPlatform::Interrupted(error)) {
+            continue;
+         }
+
+         throw std::system_error(error, std::system_category(), "fcntl");
+      }
+   };
+
+   auto const status = set_flags(F_GETFL);
+   for (;;) {
+      if (fcntl(socket, F_SETFL, status | O_NONBLOCK) != -1) {
+         break;
+      }
+
+      auto const error = SocketPlatform::LastError();
+      if (SocketPlatform::Interrupted(error)) {
+         continue;
+      }
+
+      throw std::system_error(error, std::system_category(), "fcntl");
    }
 
-   int const descriptor = fcntl(socket, F_GETFD);
-   if (descriptor == -1 || fcntl(socket, F_SETFD, descriptor | FD_CLOEXEC) == -1) {
-      throw std::system_error(SocketPlatform::LastError(), std::system_category(), "fcntl");
+   auto const descriptor = set_flags(F_GETFD);
+   for (;;) {
+      if (fcntl(socket, F_SETFD, descriptor | FD_CLOEXEC) != -1) {
+         break;
+      }
+
+      auto const error = SocketPlatform::LastError();
+      if (SocketPlatform::Interrupted(error)) {
+         continue;
+      }
+
+      throw std::system_error(error, std::system_category(), "fcntl");
    }
 }
 #endif
@@ -212,9 +262,7 @@ ConnectionSlot::Release() noexcept {
 
    std::scoped_lock lock{state->mutex_};
    auto const       it = state->peers_.find(peer_);
-   if (it == state->peers_.end()) {
-      return std::nullopt;
-   }
+   assert(it != state->peers_.end());
 
    if (--it->second == 0) {
       state->peers_.erase(it);
@@ -256,13 +304,9 @@ Acceptor::Stop() noexcept {
       return;
    }
 
-   try {
-      readiness_.Cancel(listener_);
-   } catch (...) {
-      // Cancellation allocates the rejection delivered to the waiter. A failure here must not
-      // terminate a noexcept shutdown path; the stopped flag still stops further accepts.
-      ReportDiagnostic(LogLevel::WARNING, "Acceptor failed to cancel listener readiness");
-   }
+   // Cancel is noexcept and contains allocation failures internally; the stopped flag still
+   // stops every later accept attempt.
+   readiness_.Cancel(listener_);
 }
 
 std::size_t
@@ -274,9 +318,7 @@ Acceptor::Released(PeerKey peer) noexcept {
    // connection's slot.
    std::scoped_lock lock{state->mutex_};
    auto const       it = state->peers_.find(peer);
-   if (it == state->peers_.end()) {
-      return state->connections_;
-   }
+   assert(it != state->peers_.end());
 
    // Decremented first: a peer whose last connection closes must be able to connect again, and
    // a map entry that reached zero is erased rather than kept, so a long-running server does not
@@ -303,10 +345,11 @@ Acceptor::OverLimit(PeerKey peer) noexcept {
    }
 
    auto const it = state->peers_.find(peer);
+   assert(it != state->peers_.end());
    // `TryAccept` already counted the connection being admitted, so the peer holds its maximum
    // exactly when that count has gone past it: `max_per_peer_` connections are allowed, not one
    // fewer.
-   return it != state->peers_.end() && it->second > policy_.max_per_peer_;
+   return it->second > policy_.max_per_peer_;
 }
 
 void
@@ -375,10 +418,6 @@ Acceptor::TryAccept(NativeSocket& socket, PeerKey& peer) noexcept(false) {
 
 AcceptResult
 Acceptor::Next() noexcept(false) {
-   if (Stopped()) {
-      return AcceptResult{.outcome_ = AcceptOutcome::STOPPED};
-   }
-
    // Drain the backlog: with a level-triggered poller a full queue makes every cycle return at
    // once, so take everything pending instead of one connection per wake-up. The loop only
    // repeats for connections discarded outright, and that repetition is bounded so a flood cannot
@@ -430,7 +469,7 @@ Acceptor::Next() noexcept(false) {
 
       std::shared_ptr<ConnectionSlot> slot{};
       try {
-         slot = std::make_shared<ConnectionSlot>(accounting_, peer);
+         slot = std::make_shared<ConnectionSlotEnabler>(accounting_, peer);
       } catch (...) {
          static_cast<void>(Released(peer));
          SocketPlatform::Close(client);

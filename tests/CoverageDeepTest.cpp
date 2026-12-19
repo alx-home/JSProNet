@@ -624,6 +624,49 @@ TEST_CASE("OpenSSL client TLS engine reports every configuration error", "[cover
       REQUIRE(mutual);
    }
 }
+
+TEST_CASE("Over-limit TLS connections are dropped without a clear response", "[coverage][tls]") {
+   TempPemFiles            files;
+   transport::ServerConfig config{};
+   config.port_                    = 0;
+   config.require_same_origin_     = false;
+   config.policy_.max_connections_ = 0;
+   config.tls_                     = transport::MakeOpenSslTlsEngine(
+     transport::OpenSslServerConfig{
+       .certificate_chain_file_ = files.cert1_.string(),
+       .private_key_file_       = files.key1_.string(),
+     }
+   );
+   auto server = transport::Server::Create(config);
+   server->OnRequest([](transport::Server::Request const&) {
+      return transport::HttpResponse::Text(transport::Status::OK, "ok");
+   });
+   auto const        running = server->Run();
+   ServerGuard const guard{*server, running};
+
+   auto const client = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+   REQUIRE(transport::SocketPlatform::Valid(client));
+   sockaddr_in address{};
+   address.sin_family      = AF_INET;
+   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port        = htons(server->Port());
+   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   SetSocketTimeout(client, 2000);
+
+   std::array<char, 1024> buffer{};
+   auto const             count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
+   transport::SocketPlatform::Close(client);
+   REQUIRE(count <= 0);
+
+   auto const deadline = std::chrono::steady_clock::now() + 5s;
+   while (config.metrics_->Get(transport::Metric::CONNECTIONS_DROPPED) == 0
+          && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+   }
+   REQUIRE(config.metrics_->Get(transport::Metric::CONNECTIONS_DROPPED) == 1);
+   REQUIRE(config.metrics_->Get(transport::Metric::CONNECTIONS_SHED) == 1);
+   REQUIRE(config.metrics_->Get(transport::Metric::CONNECTIONS_ACCEPTED) == 1);
+}
 #endif
 
 #if !(defined(JSPRONET_HAS_SCHANNEL) && JSPRONET_HAS_SCHANNEL)
@@ -2047,6 +2090,33 @@ private:
 };
 
 }  // namespace
+
+TEST_CASE("SocketReadiness cancellation survives a failing dispatcher", "[coverage][core]") {
+   transport::SocketPlatform runtime{};
+   Pool<true, 2>             pool{"gap failing dispatcher"};
+   auto const                fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+   REQUIRE(transport::SocketPlatform::Valid(fd));
+
+   std::atomic<bool> fail{false};
+   auto              dispatcher = [&](std::function<void()> completion) {
+      if (fail.load()) {
+         throw std::runtime_error("dispatcher unavailable");
+      }
+      pool.Dispatch(std::move(completion));
+   };
+
+   auto backend = std::make_shared<ScriptedBackend>(ScriptedBackend::Mode::READY);
+   transport::SocketReadiness readiness{dispatcher, nullptr, backend};
+   auto                       wait = readiness.Wait(fd, transport::SocketReadiness::Event::READ);
+   fail.store(true);
+   REQUIRE_NOTHROW(readiness.Cancel(fd));
+   REQUIRE(wait.Done());
+   REQUIRE(wait.Rejected());
+   REQUIRE_FALSE(RejectionText(wait).empty());
+
+   readiness.Stop();
+   transport::SocketPlatform::Close(fd);
+}
 
 TEST_CASE("SocketReadiness covers scripted backend outcomes", "[coverage][core]") {
    transport::SocketPlatform runtime{};

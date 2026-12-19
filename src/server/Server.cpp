@@ -553,6 +553,35 @@ struct Server::State {
    std::atomic<std::size_t> refusing_{0};
 };
 
+/**
+ * @brief RAII permit for one in-flight over-limit connection.
+ *
+ * The permit is allocated before the counter is incremented and armed once the connection is
+ * admitted into the refusal budget, so allocation failure cannot leak a counter slot and every
+ * exit path - normal completion, transport failure or a stopped queue - returns it exactly once.
+ */
+struct Server::RefusalPermit {
+   std::shared_ptr<State> state_{};
+   bool                   armed_{false};
+
+   explicit RefusalPermit(std::shared_ptr<State> state) noexcept
+      : state_{std::move(state)} {}
+
+   RefusalPermit(RefusalPermit const&)            = delete;
+   RefusalPermit& operator=(RefusalPermit const&) = delete;
+   RefusalPermit(RefusalPermit&&)                 = delete;
+   RefusalPermit& operator=(RefusalPermit&&)      = delete;
+
+   /** @brief Mark the permit as owning one unit of the refusal counter. */
+   void Arm() noexcept { armed_ = true; }
+
+   ~RefusalPermit() {
+      if (armed_) {
+         state_->refusing_.fetch_sub(1, std::memory_order_acq_rel);
+      }
+   }
+};
+
 Server::Request::Request(
   HttpRequest                     request,
   std::shared_ptr<PlainTransport> transport,
@@ -747,7 +776,8 @@ Server::ServeImpl(
   std::shared_ptr<State>          state,
   std::shared_ptr<AsyncSocket>    socket,
   bool                            over_limit,
-  std::shared_ptr<ConnectionSlot> slot
+  std::shared_ptr<ConnectionSlot> slot,
+  std::shared_ptr<RefusalPermit>  refusal
 ) noexcept(false) {
    {
       // Tracked before anything can block. This is what makes forced shutdown possible:
@@ -781,9 +811,7 @@ Server::ServeImpl(
    if (slot) {
       static_cast<void>(slot->Release());
    }
-   if (over_limit) {
-      state->refusing_.fetch_sub(1, std::memory_order_acq_rel);
-   }
+   refusal.reset();
 
    state->config_.metrics_->Add(Metric::CONNECTIONS_CLOSED);
    state->config_.metrics_->Set(Metric::CONNECTIONS_OPEN, state->acceptor_.Connections());
@@ -1455,16 +1483,44 @@ Server::StartSessionBody(
 
    // Over-limit connections hold no admitted slot. They get their own in-flight ceiling so a
    // flood cannot keep unbounded sessions alive outside `max_connections_`.
-   bool refusal_counted = false;
+   std::shared_ptr<RefusalPermit> refusal{};
    if (over_limit) {
+      auto& metrics = *state->config_.metrics_;
+
+      // A 503 in clear would mean nothing to a TLS peer (it sees a record error, not a response)
+      // and a handshake would let excess connections burn work outside the ceiling.
+      if (state->config_.tls_->Secured()) {
+         metrics.Add(Metric::CONNECTIONS_ACCEPTED);
+         metrics.Add(Metric::CONNECTIONS_SHED);
+         metrics.Add(Metric::CONNECTIONS_DROPPED);
+
+         SocketPlatform::Close(handle);
+         co_return;
+      }
+
+      try {
+         // Allocate the permit before touching the counter: if allocation fails there is nothing
+         // to roll back and the handle is simply closed.
+         refusal = std::make_shared<RefusalPermit>(state);
+      } catch (...) {
+         SocketPlatform::Close(handle);
+         co_return;
+      }
+
       auto const limit  = state->config_.policy_.max_pending_refusals_;
       auto const before = state->refusing_.fetch_add(1, std::memory_order_acq_rel);
       if (limit != 0 && before >= limit) {
          state->refusing_.fetch_sub(1, std::memory_order_acq_rel);
+
+         metrics.Add(Metric::CONNECTIONS_ACCEPTED);
+         metrics.Add(Metric::CONNECTIONS_SHED);
+         metrics.Add(Metric::CONNECTIONS_DROPPED);
+
          SocketPlatform::Close(handle);
          co_return;
       }
-      refusal_counted = true;
+
+      refusal->Arm();
    }
 
    try {
@@ -1510,13 +1566,8 @@ Server::StartSessionBody(
          SocketPlatform::Close(handle);
       }
 
-      if (slot) {
-         static_cast<void>(slot->Release());
-      }
-      if (refusal_counted) {
-         state->refusing_.fetch_sub(1, std::memory_order_acq_rel);
-      }
-
+      slot.reset();
+      refusal.reset();
       co_return;
    }
 
@@ -1535,25 +1586,26 @@ Server::StartSessionBody(
    // runs synchronously up to its first suspension, and a handler that blocks there would
    // otherwise block the accept thread itself.
    try {
-      // The slot travels with the session: releasing it gives back both the global and the
-      // per-peer accounting exactly once, and losing it would leave the peer counted as connected
-      // forever - which `max_per_peer_` would then turn into a permanent lockout.
-      state->DispatchCompletion([state, socket, over_limit, slot = std::move(slot)]() {
-         WPromise<void> session{[state, socket, over_limit, slot]() {
-            return ServeImpl(state, socket, over_limit, slot);
-         }};
-         std::move(session).Detach();
-      });
+      // The slot and permit travel with the session: releasing them gives back both the accounting
+      // and the refusal budget exactly once, on every exit path.
+      state->DispatchCompletion(
+        [state, socket, over_limit, slot = std::move(slot), refusal = std::move(refusal)]() {
+           try {
+              WPromise<void> session{[state, socket, over_limit, slot, refusal]() {
+                 return ServeImpl(state, socket, over_limit, slot, refusal);
+              }};
+              std::move(session).Detach();
+           } catch (...) {
+              // A failed task allocation must not terminate the worker; stopping the socket also
+              // lets the captures unwind and release their slot and refusal permit.
+              socket->Stop();
+           }
+        }
+      );
    } catch (QueueStopped const&) {
-      // Shutting down: the connection is not going to be served, so close it here.
+      // Shutting down: the connection is not going to be served, so close it here. The lambda
+      // captures were destroyed during unwinding and already returned the slot and permit.
       socket->Stop();
-      if (slot) {
-         static_cast<void>(slot->Release());
-      }
-
-      if (refusal_counted) {
-         state->refusing_.fetch_sub(1, std::memory_order_acq_rel);
-      }
    }
 }
 
