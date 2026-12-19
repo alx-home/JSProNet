@@ -917,7 +917,7 @@ Server::ServeHttp2ConnectionBody(
            (*reject)(std::current_exception());
         }
 
-        return promise;
+        return std::move(promise);
      },
      state->config_.limits_,
      state->config_.compression_,
