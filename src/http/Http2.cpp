@@ -178,14 +178,20 @@ public:
       {
          std::scoped_lock lock{mutex_};
          try {
-            if (!invalid_stream_) {
+            if (!invalid_stream_ && !closed_stream_violation_) {
                ScanFrames(data);
             }
 
-            if (invalid_stream_) {
+            if (invalid_stream_ || closed_stream_violation_) {
                protocol_error = true;
 
-               if (nghttp2_session_terminate_session(session_, NGHTTP2_PROTOCOL_ERROR) == 0) {
+               // RFC 9113 5.1: DATA or HEADERS received after the stream closed (RST_STREAM or
+               // END_STREAM) is a STREAM_CLOSED error. With closed streams not retained by
+               // nghttp2, the frame scanner is what remembers the stream was closed, so the
+               // connection error is raised here on its behalf.
+               auto const error =
+                 closed_stream_violation_ ? NGHTTP2_STREAM_CLOSED : NGHTTP2_PROTOCOL_ERROR;
+               if (nghttp2_session_terminate_session(session_, error) == 0) {
                   FlushLocked();
                }
 
@@ -325,15 +331,32 @@ private:
                                    | static_cast<std::uint32_t>(scan_header_[8]);
             scan_remaining_      = length;
 
-            if (type == NGHTTP2_HEADERS && stream_id != 0) {
+            if (stream_id != 0 && type != NGHTTP2_PRIORITY) {
                auto const id = static_cast<std::int32_t>(stream_id);
-               if (id > highest_stream_id_) {
-                  highest_stream_id_ = id;
-                  RememberOpened(id);
-               } else if (!pending_.contains(id) && !WasOpened(id)) {
-                  // Lower than a stream already accepted and never opened before: this is a new
-                  // stream whose identifier goes backwards, not a trailer on an existing one.
-                  invalid_stream_ = true;
+
+               if (type == NGHTTP2_RST_STREAM && WasOpened(id)) {
+                  // The peer reset the stream: frames that follow in the same read are already
+                  // addressed to a closed stream, before nghttp2 has reported the close.
+                  RememberClosed(id);
+               }
+
+               if (type == NGHTTP2_HEADERS) {
+                  if (WasClosed(id)) {
+                     closed_stream_violation_ = true;
+                     return;
+                  }
+
+                  if (id > highest_stream_id_) {
+                     highest_stream_id_ = id;
+                     RememberOpened(id);
+                  } else if (!pending_.contains(id) && !WasOpened(id)) {
+                     // Lower than a stream already accepted and never opened before: this is a new
+                     // stream whose identifier goes backwards, not a trailer on an existing one.
+                     invalid_stream_ = true;
+                     return;
+                  }
+               } else if (type == NGHTTP2_DATA && WasClosed(id)) {
+                  closed_stream_violation_ = true;
                   return;
                }
             }
@@ -476,6 +499,9 @@ private:
 
       auto& self = *static_cast<Http2Connection*>(user_data);
       self.pending_.erase(stream_id);
+      // Closed streams are destroyed by nghttp2 (no_closed_streams), so the frame scanner relies
+      // on this record to answer late DATA/HEADERS with STREAM_CLOSED.
+      self.RememberClosed(stream_id);
       return 0;
    }
 
@@ -847,9 +873,84 @@ private:
    bool opened_ranges_overflowed_{false};
    /** @brief Set when a new stream identifier went backwards. */
    bool invalid_stream_{false};
+   /** @brief Set when DATA or HEADERS targets a stream that already closed. */
+   bool closed_stream_violation_{false};
+
+   /**
+    * @brief Client stream identifiers that were closed, as increasing ranges of step two.
+    *
+    * nghttp2 is configured not to retain closed streams to keep long-lived connections small, so
+    * it silently ignores DATA/HEADERS that arrive after a stream closed. RFC 9113 5.1 requires a
+    * STREAM_CLOSED error for those frames; remembering which identifiers closed (compactly, with
+    * the same range representation as `opened_ranges_`) lets the frame scanner detect them.
+    * Concurrent active streams bound the number of gaps between closed ranges, so normal traffic
+    * stays at a handful of ranges.
+    */
+   std::vector<StreamRange> closed_ranges_{};
+   /** @brief Set once closed ranges could not be recorded; later frames are left to nghttp2. */
+   bool closed_ranges_overflowed_{false};
 
    /** @brief Maximum ranges remembered per connection, about eight kilobytes. */
    static constexpr std::size_t MAX_OPENED_RANGES = 1024;
+   /** @brief Maximum closed-stream ranges remembered per connection. */
+   static constexpr std::size_t MAX_CLOSED_RANGES = 1024;
+
+   /** @brief Record that a client stream closed, merging adjacent ranges of step two. */
+   void RememberClosed(std::int32_t id) noexcept {
+      if (id <= 0 || (id & 1) == 0 || closed_ranges_overflowed_ || WasClosed(id)) {
+         return;
+      }
+
+      // Fast path: sequential completions extend the last range.
+      if (!closed_ranges_.empty() && std::int64_t{id} - closed_ranges_.back().last_ == 2) {
+         closed_ranges_.back().last_ = id;
+         return;
+      }
+
+      auto const pos = std::lower_bound(
+        closed_ranges_.begin(),
+        closed_ranges_.end(),
+        id,
+        [](StreamRange const& range, std::int32_t value) {
+           return range.first_ < value;
+        }
+      );
+
+      auto const previous_joins =
+        pos != closed_ranges_.begin() && std::int64_t{std::prev(pos)->last_} + 2 == id;
+      auto const next_joins = pos != closed_ranges_.end() && std::int64_t{id} + 2 == pos->first_;
+
+      if (previous_joins && next_joins) {
+         std::prev(pos)->last_ = pos->last_;
+         closed_ranges_.erase(pos);
+      } else if (previous_joins) {
+         std::prev(pos)->last_ = id;
+      } else if (next_joins) {
+         pos->first_ = id;
+      } else {
+         if (closed_ranges_.size() >= MAX_CLOSED_RANGES) {
+            // Hostile closure patterns only: stop tracking rather than grow without bound.
+            closed_ranges_overflowed_ = true;
+            return;
+         }
+
+         closed_ranges_.insert(pos, StreamRange{.first_ = id, .last_ = id});
+      }
+   }
+
+   /** @brief Whether a client stream identifier has already closed. */
+   [[nodiscard]] bool WasClosed(std::int32_t id) const noexcept {
+      auto const it = std::lower_bound(
+        closed_ranges_.begin(),
+        closed_ranges_.end(),
+        id,
+        [](StreamRange const& range, std::int32_t value) {
+           return range.last_ < value;
+        }
+      );
+
+      return it != closed_ranges_.end() && it->first_ <= id && ((id - it->first_) % 2) == 0;
+   }
 
    /** @brief Record the highest stream identifier accepted so far. */
    void RememberOpened(std::int32_t id) noexcept {

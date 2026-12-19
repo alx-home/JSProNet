@@ -59,6 +59,15 @@ namespace {
 thread_local bool fail_next_allocation = false;
 }
 
+// At -O3 GCC inlines these replacements into the standard containers and then mistakes the
+// malloc-backed pointer returned by our operator new for one from the built-in operator new,
+// reporting `free` called on a mismatched allocation (-Wmismatched-new-delete). The pairing below
+// is deliberate and correct.
+#   if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11
+#      pragma GCC diagnostic push
+#      pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#   endif
+
 void*
 operator new(std::size_t size) {
    if (fail_next_allocation) {
@@ -97,6 +106,10 @@ void
 operator delete[](void* pointer, std::size_t) noexcept {
    std::free(pointer);
 }
+
+#   if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11
+#      pragma GCC diagnostic pop
+#   endif
 #   include <sys/socket.h>
 #   include <thread>
 

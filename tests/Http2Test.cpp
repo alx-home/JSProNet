@@ -362,6 +362,97 @@ SendAll(transport::NativeSocket socket, std::string_view data) {
    REQUIRE(sent == data.size());
 }
 
+/** @brief Serialise one HTTP/2 frame with a 9-byte header. */
+std::string
+MakeHttp2Frame(
+  std::uint8_t     type,
+  std::uint8_t     flags,
+  std::uint32_t    stream_id,
+  std::string_view payload
+) {
+   std::string bytes{};
+   bytes.reserve(9 + payload.size());
+   bytes.push_back(static_cast<char>((payload.size() >> 16) & 0xFF));
+   bytes.push_back(static_cast<char>((payload.size() >> 8) & 0xFF));
+   bytes.push_back(static_cast<char>(payload.size() & 0xFF));
+   bytes.push_back(static_cast<char>(type));
+   bytes.push_back(static_cast<char>(flags));
+   bytes.push_back(static_cast<char>((stream_id >> 24) & 0xFF));
+   bytes.push_back(static_cast<char>((stream_id >> 16) & 0xFF));
+   bytes.push_back(static_cast<char>((stream_id >> 8) & 0xFF));
+   bytes.push_back(static_cast<char>(stream_id & 0xFF));
+   bytes.append(payload);
+   return bytes;
+}
+
+/** @brief Whether the byte stream contains a GOAWAY frame carrying @p expected as error code. */
+bool
+HasGoawayError(std::string_view bytes, std::uint32_t expected) noexcept {
+   std::size_t offset = 0;
+   while (offset + 9 <= bytes.size()) {
+      auto const length =
+        (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[offset])) << 16)
+        | (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[offset + 1])) << 8)
+        | static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[offset + 2]));
+      auto const type = static_cast<unsigned char>(bytes[offset + 3]);
+      if (offset + 9 + length > bytes.size()) {
+         return false;
+      }
+      if (type == 0x07 && length >= 8) {
+         auto const error =
+           (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[offset + 13])) << 24)
+           | (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[offset + 14])) << 16)
+           | (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[offset + 15])) << 8)
+           | static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[offset + 16]));
+         return error == expected;
+      }
+      offset += 9 + length;
+   }
+
+   return false;
+}
+
+/** @brief Read until @p needle shows up in the received bytes, or the deadline expires. */
+std::string
+ReadUntilContains(transport::NativeSocket socket, std::string_view needle) {
+   std::string            seen{};
+   std::array<char, 4096> buffer{};
+   auto const             deadline = std::chrono::steady_clock::now() + 5s;
+
+   while (seen.find(needle) == std::string::npos && std::chrono::steady_clock::now() < deadline) {
+      auto const count = recv(socket, buffer.data(), static_cast<int>(buffer.size()), 0);
+      if (count > 0) {
+         seen.append(buffer.data(), static_cast<std::size_t>(count));
+      } else {
+         std::this_thread::sleep_for(1ms);
+      }
+   }
+
+   return seen;
+}
+
+/** @brief Read whatever the server sends until it closes the connection, or the deadline expires.
+ */
+std::string
+ReadUntilClosed(transport::NativeSocket socket) {
+   std::string            seen{};
+   std::array<char, 4096> buffer{};
+   auto const             deadline = std::chrono::steady_clock::now() + 5s;
+
+   while (std::chrono::steady_clock::now() < deadline) {
+      auto const count = recv(socket, buffer.data(), static_cast<int>(buffer.size()), 0);
+      if (count > 0) {
+         seen.append(buffer.data(), static_cast<std::size_t>(count));
+      } else if (count == 0) {
+         break;
+      } else {
+         std::this_thread::sleep_for(1ms);
+      }
+   }
+
+   return seen;
+}
+
 /**
  * @brief Drive one client session against the server until `done` reports it finished.
  *
@@ -888,6 +979,75 @@ TEST_CASE("An HTTP/2 stream identifier that goes backwards is a connection error
       offset += 9 + length;
    }
    REQUIRE(found_goaway);
+
+   transport::SocketPlatform::Close(socket);
+   REQUIRE(server->Drain(2s) == 0);
+   running.WaitDone();
+}
+
+TEST_CASE("An HTTP/2 DATA frame after RST_STREAM is a STREAM_CLOSED connection error", "[http2]") {
+   // RFC 9113 5.1 (closed state): frames received after a RST_STREAM are a STREAM_CLOSED error.
+   // nghttp2 does not retain closed streams here (no_closed_streams), so it would silently drop
+   // the frame; the frame scanner has to raise the error on its behalf. This is h2spec 5.1 #8.
+   transport::ServerConfig config{};
+   config.port_ = 0;
+
+   auto server = transport::Server::Create(config);
+   server->OnRequest([](transport::Server::Request const&) {
+      return transport::HttpResponse::Text(transport::Status::OK, "ok");
+   });
+
+   auto const running = server->Run();
+   auto const socket  = Connect(*server);
+
+   std::string const headers = std::string{"\x82\x86\x84\x01\x09localhost", 14};
+
+   std::string bytes{transport::HTTP2_PREFACE};
+   bytes += MakeHttp2Frame(0x04, 0x00, 0, {});       // SETTINGS
+   bytes += MakeHttp2Frame(0x01, 0x05, 1, headers);  // HEADERS, END_STREAM | END_HEADERS
+   bytes += MakeHttp2Frame(0x03, 0x00, 1, std::string_view{"\x00\x00\x00\x08", 4});  // RST_STREAM
+   bytes += MakeHttp2Frame(0x00, 0x00, 1, "x");  // DATA on the reset stream
+   SendAll(socket, bytes);
+
+   auto const seen = ReadUntilClosed(socket);
+   REQUIRE(HasGoawayError(seen, 0x05));  // STREAM_CLOSED
+
+   transport::SocketPlatform::Close(socket);
+   REQUIRE(server->Drain(2s) == 0);
+   running.WaitDone();
+}
+
+TEST_CASE(
+  "An HTTP/2 HEADERS frame on a closed stream is a STREAM_CLOSED connection error",
+  "[http2]"
+) {
+   // RFC 9113 5.1: a HEADERS frame after the stream completed (request END_STREAM received and
+   // response sent) is a STREAM_CLOSED connection error. h2spec 5.1 #12 covers this shape; it is
+   // the path where the stream closed through nghttp2's OnStreamClose callback rather than the
+   // scanner's inline RST_STREAM handling.
+   transport::ServerConfig config{};
+   config.port_ = 0;
+
+   auto server = transport::Server::Create(config);
+   server->OnRequest([](transport::Server::Request const&) {
+      return transport::HttpResponse::Text(transport::Status::OK, "ok");
+   });
+
+   auto const running = server->Run();
+   auto const socket  = Connect(*server);
+
+   std::string const headers = std::string{"\x82\x86\x84\x01\x09localhost", 14};
+
+   std::string first{transport::HTTP2_PREFACE};
+   first += MakeHttp2Frame(0x04, 0x00, 0, {});
+   first += MakeHttp2Frame(0x01, 0x05, 1, headers);
+   SendAll(socket, first);
+
+   REQUIRE(ReadUntilContains(socket, "ok").find("ok") != std::string::npos);
+
+   SendAll(socket, MakeHttp2Frame(0x01, 0x05, 1, headers));
+   auto const seen = ReadUntilClosed(socket);
+   REQUIRE(HasGoawayError(seen, 0x05));  // STREAM_CLOSED
 
    transport::SocketPlatform::Close(socket);
    REQUIRE(server->Drain(2s) == 0);
