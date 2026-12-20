@@ -373,12 +373,10 @@ A complete server: plain HTTP requests get a text response, WebSocket upgrades b
 #include <jspronet/core/SocketReadiness.h>
 #include <jspronet/websocket/WebSocketStream.h>
 
-#include <chrono>
 #include <exception>
 #include <iostream>
 #include <memory>
 #include <mutex>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -399,52 +397,53 @@ Promise<void> Serve(std::shared_ptr<transport::AsyncSocket> socket) {
 	}
 }
 
-// Tracks open sockets so that shutdown can stop them and wait for their sessions.
+// Tracks sessions so that shutdown can stop their sockets and wait for them to finish.
 class Sessions {
 public:
 	void Start(std::shared_ptr<transport::AsyncSocket> socket) {
-		{
-			std::scoped_lock lock{mutex_};
-			std::erase_if(sockets_, [](auto const& weak) { return weak.expired(); });
-			sockets_.push_back(socket);
-		}
-
-		Promise<void>{[socket] { return Serve(socket); }}
-			.Catch([](std::exception_ptr const& error) {
-				try {
-					std::rethrow_exception(error);
-				} catch (std::exception const& e) {
+		auto session = MakePromise(Serve, socket)
+				.Catch([](std::exception const& e) {
 					std::cerr << "session ended: " << e.what() << std::endl;
-				}
-			})
-			.Detach();
+				});
+
+		std::scoped_lock lock{mutex_};
+		std::erase_if(sessions_, [](auto const& entry) { return entry.promise.Done(); });
+		sessions_.push_back(Session{socket, std::move(session)});
 	}
 
 	void StopAll() {
 		std::scoped_lock lock{mutex_};
-		for (auto const& weak : sockets_) {
-			if (auto socket = weak.lock()) {
+		for (auto const& entry : sessions_) {
+			if (auto socket = entry.socket.lock()) {
 				socket->Stop();
 			}
 		}
 	}
 
 	void WaitAll() {
-		for (;;) {
-			{
-				std::scoped_lock lock{mutex_};
-				std::erase_if(sockets_, [](auto const& weak) { return weak.expired(); });
-				if (sockets_.empty()) {
-					return;
-				}
+		std::vector<Promise<void>> sessions;
+		{
+			std::scoped_lock lock{mutex_};
+			sessions.reserve(sessions_.size());
+			for (auto& entry : sessions_) {
+				sessions.push_back(std::move(entry.promise));
 			}
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			sessions_.clear();
+		}
+
+		for (auto const& session : sessions) {
+			session.WaitDone();
 		}
 	}
 
 private:
-	std::mutex                                         mutex_;
-	std::vector<std::weak_ptr<transport::AsyncSocket>> sockets_;
+	struct Session {
+		std::weak_ptr<transport::AsyncSocket> socket;
+		Promise<void>                         promise;
+	};
+
+	std::mutex           mutex_;
+	std::vector<Session> sessions_;
 };
 
 // Waits on the poller for pending connections, then starts one session per accepted socket.
@@ -477,9 +476,7 @@ struct ServerShutdown {
 
 	~ServerShutdown() {
 		readiness.Stop();
-		while (!accept.Done()) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
-		}
+		accept.WaitDone();
 		sessions.StopAll();
 		sessions.WaitAll();
 	}
@@ -526,7 +523,7 @@ ws.onmessage = (event) => {
 Notes:
 
 - The pool runs every continuation. `SocketReadiness` owns the poller thread and, on Windows, starts Winsock, so create it before calling `Listen`.
-- `Serve` and `AcceptLoop` are JSProCpp coroutines. Start one by wrapping the call, as in `Promise<void>{[socket] { return Serve(socket); }}` or `MakePromise(Serve, socket)`, which you can also `co_await` from another coroutine. Never `co_await` the `Promise<void>` returned by a direct call such as `Serve(socket)`: JSProCpp does not support it, and Debug builds stop on the assertion `self.resolver_`. Specify the `Promise` result type explicitly for Clang.
+- `Serve` and `AcceptLoop` are JSProCpp coroutines. Start one with `MakePromise(Serve, socket)`, which returns a `Promise<void>` you can store, wait on with `WaitDone()`, or `co_await` from another coroutine. Never `co_await` the `Promise<void>` returned by a direct call such as `Serve(socket)`: JSProCpp does not support it, and Debug builds stop on the assertion `self.resolver_`. Specify the `Promise` result type explicitly for Clang.
 - `SocketPlatform::Socket` owns the listener and accepted handles. `Adopt` takes ownership only on success, after which `Release()` transfers the accepted handle to it.
 - `ServerShutdown` runs automatically on scope exit, including exception unwinding. It stops the poller and waits for the accept loop before stopping and waiting for sessions, so no session can be added after shutdown starts draining them. See [Lifetime and shutdown](#lifetime-and-shutdown).
 
@@ -1149,7 +1146,7 @@ The pool outlives the readiness service, which outlives every socket, stream and
 
 [Basic usage](#basic-usage) puts these steps in a scope-bound shutdown guard. Two more rules:
 
-- Destroying an unfinished `Promise` that was not detached waits for it to finish. Keep such handles until `Done()`, as `main` does with `accept`, or `Detach()` them.
+- Destroying an unfinished `Promise` that was not detached waits for it to finish. Keep such handles and call `WaitDone()`, as `ServerShutdown` does with `accept`, or `Detach()` them.
 - `AsyncSocket` and `WebSocketStream` keep themselves alive while operations are pending, but they do not keep `SocketReadiness` alive.
 
 ## Error reference
@@ -1257,9 +1254,9 @@ Register a `StreamingRequestHandler` with `Server::OnRequest` (an overload of th
 ```cpp
 #include <jspronet/http/RequestStream.h>
 
-server->OnRequest([](transport::Server::Request const& request, transport::RequestStream& body) {
+server->OnRequest([](transport::Server::Request const&, transport::RequestStream& body) {
    return Promise<transport::HttpResponse>{
-     [&body, path = std::string{request.Path()}]() -> Promise<transport::HttpResponse> {
+     [&body]() -> Promise<transport::HttpResponse> {
         std::uint64_t total = 0;
         while (auto chunk = co_await body.Read()) {   // chunk is std::string
            total += chunk->size();                    // process or hash it here
