@@ -439,7 +439,8 @@ SchannelCredentials::Acquire(
   bool           server,
   PCCERT_CONTEXT certificate,
   HCERTSTORE     store,
-  bool           manual_validation
+  bool           manual_validation,
+  DWORD          protocol_flags
 ) {
    auto credentials          = std::make_shared<SchannelCredentials>();
    credentials->certificate_ = certificate;
@@ -508,11 +509,19 @@ SchannelCredentials::Acquire(
       );
    };
 
-   auto const protocols = server
-                            ? static_cast<DWORD>(SP_PROT_TLS1_2_SERVER | SP_PROT_TLS1_3_SERVER)
-                            : static_cast<DWORD>(SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT);
-   auto       status    = try_acquire(protocols);
+   auto const default_protocols =
+     server ? static_cast<DWORD>(SP_PROT_TLS1_2_SERVER | SP_PROT_TLS1_3_SERVER)
+            : static_cast<DWORD>(SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT);
+   auto status = try_acquire(protocol_flags != 0 ? protocol_flags : default_protocols);
    if (status != SEC_E_OK) {
+      if (protocol_flags != 0) {
+         throw TransportError{
+           ErrorCode::TLS,
+           "Unable to acquire Schannel credentials for the configured TLS versions: "
+             + SchannelError(status)
+         };
+      }
+
       auto const fallback        = server ? static_cast<DWORD>(SP_PROT_TLS1_2_SERVER)
                                           : static_cast<DWORD>(SP_PROT_TLS1_2_CLIENT);
       auto const fallback_status = try_acquire(fallback);
@@ -732,7 +741,8 @@ SchannelTransport::SchannelTransport(
   Limits                               limits,
   Timeouts                             timeouts
 )
-   : credentials_{std::move(credentials)}
+   : negotiated_alpn_{std::move(handshake.negotiated_alpn_)}
+   , credentials_{std::move(credentials)}
    , context_{std::move(handshake.context_)}
    , inner_{std::move(inner)}
    , limits_{std::move(limits)}
@@ -791,27 +801,41 @@ Promise<SchannelHandshakeResult>
 AcceptSchannel(
   std::shared_ptr<SchannelCredentials> credentials,
   std::shared_ptr<ITransport>          inner,
-  Timeouts                             timeouts
+  Timeouts                             timeouts,
+  std::vector<std::string>             alpn_protocols
 ) {
    return Promise<SchannelHandshakeResult>{
-     [credentials, inner, timeouts]() -> Promise<SchannelHandshakeResult> {
+     [credentials, inner, timeouts, alpn_protocols = std::move(alpn_protocols)]()
+       -> Promise<SchannelHandshakeResult> {
         inner->SetReadDeadline(
           timeouts.header_ > Duration::zero() ? timeouts.header_ : Duration{30'000}
         );
-        auto              context = std::make_shared<SchannelContext>();
+        auto              context      = std::make_shared<SchannelContext>();
+        auto              alpn_storage = BuildAlpnProtocols(alpn_protocols);
         std::vector<BYTE> input{};
+        bool              first = true;
 
         for (;;) {
            if (input.empty()) {
               co_await ReadInto(inner, input);
            }
 
-           std::array<SecBuffer, 2> input_buffers{};
+           std::array<SecBuffer, 3> input_buffers{};
            input_buffers[0].BufferType = SECBUFFER_TOKEN;
            input_buffers[0].cbBuffer   = static_cast<ULONG>(input.size());
            input_buffers[0].pvBuffer   = input.data();
            input_buffers[1].BufferType = SECBUFFER_EMPTY;
+           input_buffers[2].BufferType = SECBUFFER_EMPTY;
            SecBufferDesc input_desc{SECBUFFER_VERSION, 2, input_buffers.data()};
+
+           if (first && !alpn_storage.empty()) {
+              input_buffers[1].BufferType = SECBUFFER_APPLICATION_PROTOCOLS;
+              input_buffers[1].cbBuffer   = static_cast<ULONG>(alpn_storage.size());
+              input_buffers[1].pvBuffer   = alpn_storage.data();
+              input_desc.cBuffers         = 3;
+           }
+
+           first = false;
 
            OutputBuffers output{};
            unsigned long attributes = 0;
@@ -849,7 +873,20 @@ AcceptSchannel(
               QueryStreamSizes(*context, "Schannel server");
               inner->SetReadDeadline(Duration::zero());
 
-              SchannelHandshakeResult result{};
+              SchannelHandshakeResult           result{};
+              SecPkgContext_ApplicationProtocol protocol{};
+              if (
+                QueryContextAttributesW(
+                  &context->handle_, SECPKG_ATTR_APPLICATION_PROTOCOL, &protocol
+                ) == SEC_E_OK
+                && protocol.ProtoNegoStatus == SecApplicationProtocolNegotiationStatus_Success
+                && protocol.ProtocolIdSize > 0
+              ) {
+                 result.negotiated_alpn_.assign(
+                   reinterpret_cast<char const*>(protocol.ProtocolId), protocol.ProtocolIdSize
+                 );
+              }
+
               result.context_  = std::move(context);
               result.leftover_ = std::move(input);
 

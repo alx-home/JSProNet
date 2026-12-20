@@ -35,6 +35,7 @@ SOFTWARE.
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace transport {
@@ -128,6 +129,14 @@ public:
     * @return True once the transport is shutting down.
     */
    [[nodiscard]] virtual bool Stopped() const noexcept = 0;
+
+   /**
+    * @brief Application protocol negotiated by TLS (ALPN), if any.
+    *
+    * For example `h2` or `http/1.1`. Empty for plain transports and for TLS connections where no
+    * protocol was negotiated or the transport does not expose one.
+    */
+   [[nodiscard]] virtual std::string_view NegotiatedProtocol() const noexcept { return {}; }
 
 protected:
    /** @brief Construct through a derived class only. */

@@ -33,30 +33,90 @@ SOFTWARE.
 #   include "../tls/SchannelTransport.h"
 
 #   include <memory>
+#   include <mutex>
 #   include <string>
 #   include <utility>
+#   include <vector>
 
 namespace transport {
+namespace {
 
-struct SchannelTlsEngine::Impl {
-   std::shared_ptr<detail::SchannelCredentials> credentials_{};
-};
+/** @brief Build the Schannel protocol mask for an inclusive [min, max] range. */
+DWORD
+ProtocolFlags(SchannelServerConfig const& config) {
+   constexpr DWORD ALL = SP_PROT_TLS1_2_SERVER | SP_PROT_TLS1_3_SERVER;
+   auto const      min = config.min_protocol_;
+   auto const      max = config.max_protocol_;
 
-SchannelTlsEngine::SchannelTlsEngine(SchannelServerConfig config) {
+   if (min == "1.2" && max == "1.3") {
+      return ALL;
+   }
+
+   if (min == "1.2" && max == "1.2") {
+      return SP_PROT_TLS1_2_SERVER;
+   }
+
+   if (min == "1.3" && max == "1.3") {
+      return SP_PROT_TLS1_3_SERVER;
+   }
+
+   throw TransportError{
+     ErrorCode::TLS,
+     "Unsupported TLS version range '" + min + "'..'" + max
+       + "' (expected 1.2..1.3, 1.2..1.2 "
+         "or 1.3..1.3)"
+   };
+}
+
+std::shared_ptr<detail::SchannelCredentials>
+LoadCredentials(SchannelServerConfig const& config, DWORD flags) {
    if (config.pfx_file_.empty()) {
       throw TransportError{
         ErrorCode::TLS, "Schannel server TLS requires a PKCS#12 (.pfx) certificate file"
       };
    }
 
-   auto loaded         = detail::LoadPfxCertificate(config.pfx_file_, config.pfx_password_);
-   impl_               = std::make_shared<Impl>();
-   impl_->credentials_ = detail::SchannelCredentials::Acquire(
-     true, loaded.ReleaseCertificate(), loaded.ReleaseStore(), false
+   auto loaded = detail::LoadPfxCertificate(config.pfx_file_, config.pfx_password_);
+   return detail::SchannelCredentials::Acquire(
+     true, loaded.ReleaseCertificate(), loaded.ReleaseStore(), false, flags
    );
 }
 
+}  // namespace
+
+struct SchannelTlsEngine::Impl {
+   SchannelServerConfig                         config_{};
+   DWORD                                        protocol_flags_{0};
+   mutable std::mutex                           mutex_;
+   std::shared_ptr<detail::SchannelCredentials> credentials_{};
+};
+
+SchannelTlsEngine::SchannelTlsEngine(SchannelServerConfig config) {
+   auto const flags = ProtocolFlags(config);
+
+   impl_                  = std::make_shared<Impl>();
+   impl_->config_         = std::move(config);
+   impl_->protocol_flags_ = flags;
+   impl_->credentials_    = LoadCredentials(impl_->config_, flags);
+}
+
 SchannelTlsEngine::~SchannelTlsEngine() = default;
+
+bool
+SchannelTlsEngine::Reload() noexcept(false) {
+   if (!impl_) {
+      throw TransportError{
+        ErrorCode::UNSUPPORTED, "Schannel TLS backend is not built in this configuration"
+      };
+   }
+
+   // Load the new material outside the lock: a failure throws here and the active credentials
+   // stay untouched.
+   auto             fresh = LoadCredentials(impl_->config_, impl_->protocol_flags_);
+   std::scoped_lock lock{impl_->mutex_};
+   impl_->credentials_ = std::move(fresh);
+   return true;
+}
 
 Promise<std::shared_ptr<ITransport>>
 SchannelTlsEngine::Wrap(
@@ -65,23 +125,34 @@ SchannelTlsEngine::Wrap(
   Limits           limits,
   Timeouts         timeouts
 ) noexcept(false) {
-   if (!impl_ || !impl_->credentials_) {
+   std::shared_ptr<detail::SchannelCredentials> credentials{};
+   std::vector<std::string>                     alpn{};
+   if (impl_) {
+      std::scoped_lock lock{impl_->mutex_};
+      credentials = impl_->credentials_;
+      alpn        = impl_->config_.alpn_protocols_;
+   }
+
+   if (!credentials) {
       return Promise<std::shared_ptr<ITransport>>::template Reject<TransportError>(
         ErrorCode::UNSUPPORTED, "Schannel TLS backend is not built in this configuration"
       );
    }
 
-   auto impl     = impl_;
    auto retained = readiness.Retain();
    return Promise<std::shared_ptr<ITransport>>{
-     [impl, readiness = std::move(retained), socket, limits, timeouts]() mutable
-       -> Promise<std::shared_ptr<ITransport>> {
+     [credentials,
+      alpn      = std::move(alpn),
+      readiness = std::move(retained),
+      socket,
+      limits,
+      timeouts]() mutable -> Promise<std::shared_ptr<ITransport>> {
         auto inner = PlainTransport::Adopt(std::move(readiness), socket, limits, timeouts);
 
         try {
-           auto handshake = co_await detail::AcceptSchannel(impl->credentials_, inner, timeouts);
+           auto handshake = co_await detail::AcceptSchannel(credentials, inner, timeouts, alpn);
            co_return std::make_shared<detail::SchannelTransport>(
-             impl->credentials_, std::move(handshake), inner, limits, timeouts
+             credentials, std::move(handshake), inner, limits, timeouts
            );
         } catch (...) {
            inner->Stop();
@@ -112,6 +183,13 @@ SchannelTlsEngine::SchannelTlsEngine(SchannelServerConfig) {
 }
 
 SchannelTlsEngine::~SchannelTlsEngine() = default;
+
+bool
+SchannelTlsEngine::Reload() noexcept(false) {
+   throw TransportError{
+     ErrorCode::UNSUPPORTED, "Schannel TLS backend is not built in this configuration"
+   };
+}
 
 Promise<std::shared_ptr<ITransport>>
 SchannelTlsEngine::Wrap(SocketReadiness&, NativeSocket, Limits, Timeouts) noexcept(false) {

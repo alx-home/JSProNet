@@ -163,6 +163,22 @@ OpenSslTransport::~OpenSslTransport() {
    }
 }
 
+std::string_view
+OpenSslTransport::NegotiatedProtocol() const noexcept {
+   if (ssl_ == nullptr) {
+      return {};
+   }
+
+   unsigned char const* data   = nullptr;
+   unsigned int         length = 0;
+   SSL_get0_alpn_selected(ssl_, &data, &length);
+   if (data == nullptr || length == 0) {
+      return {};
+   }
+
+   return std::string_view{reinterpret_cast<char const*>(data), length};
+}
+
 void
 OpenSslTransport::Stop() noexcept {
    if (stopped_.exchange(true)) {

@@ -105,6 +105,29 @@ jobs:
             exit 1
           fi
 
+      - name: Stress hardened policy target (HTTP/1.1 and WebSocket)
+        run: |
+          set -euo pipefail
+          SECRET="$(python3 -c 'import os; print(os.urandom(24).hex())')"
+          ./build-security/security_server_secure --port 18082 --secret "$SECRET" \
+            --rps 100000 --burst 100000 --quiet \
+            > security-stress-report/secure-stress.out 2> security-stress-report/secure-stress.err &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+          for _ in $(seq 1 50); do
+            if grep -q listening security-stress-report/secure-stress.out 2>/dev/null; then
+              break
+            fi
+            sleep 0.1
+          done
+          h2load --h1 -n 1000 -c 20 -H "X-JSProNet-Auth: $SECRET" \
+            http://127.0.0.1:18082/health > security-stress-report/secure-h2load.txt 2>&1
+          grep -q "succeeded: 1000" security-stress-report/secure-h2load.txt
+          printf 'hello-secure' | websocat -1 --header="X-JSProNet-Auth: $SECRET" \
+            --header="Origin: https://localhost" ws://127.0.0.1:18082/ \
+            > security-stress-report/secure-websocat.txt
+          grep -q "hello-secure" security-stress-report/secure-websocat.txt
+
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

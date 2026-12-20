@@ -42,6 +42,7 @@ SOFTWARE.
 #   include <memory>
 #   include <mutex>
 #   include <string>
+#   include <string_view>
 #   include <vector>
 
 namespace transport::detail {
@@ -67,8 +68,13 @@ struct SchannelCredentials {
     * Acquire a Schannel credential handle. Ownership of @p certificate and @p store transfers to
     * the returned object even when acquisition fails.
     */
-   [[nodiscard]] static std::shared_ptr<SchannelCredentials>
-   Acquire(bool server, PCCERT_CONTEXT certificate, HCERTSTORE store, bool manual_validation);
+   [[nodiscard]] static std::shared_ptr<SchannelCredentials> Acquire(
+     bool           server,
+     PCCERT_CONTEXT certificate,
+     HCERTSTORE     store,
+     bool           manual_validation,
+     DWORD          protocol_flags = 0
+   );
 };
 
 /** @brief Certificate and store imported from a PKCS#12 file. */
@@ -160,12 +166,15 @@ public:
    SchannelTransport(SchannelTransport const&)            = delete;
    SchannelTransport& operator=(SchannelTransport const&) = delete;
 
-   Promise<std::size_t> Read(std::span<char> buffer) noexcept(false) override;
-   Promise<std::string> ReadString() noexcept(false) override;
-   Promise<void>        Write(std::span<char const> data) noexcept(false) override;
-   void                 SetReadDeadline(Duration budget) noexcept override;
-   void                 Stop() noexcept override;
-   [[nodiscard]] bool   Stopped() const noexcept override { return stopped_.load(); }
+   Promise<std::size_t>           Read(std::span<char> buffer) noexcept(false) override;
+   Promise<std::string>           ReadString() noexcept(false) override;
+   Promise<void>                  Write(std::span<char const> data) noexcept(false) override;
+   void                           SetReadDeadline(Duration budget) noexcept override;
+   void                           Stop() noexcept override;
+   [[nodiscard]] bool             Stopped() const noexcept override { return stopped_.load(); }
+   [[nodiscard]] std::string_view NegotiatedProtocol() const noexcept override {
+      return negotiated_alpn_;
+   }
 
 private:
    static Promise<std::size_t>
@@ -173,6 +182,7 @@ private:
    static Promise<std::string> ReadStringImpl(std::shared_ptr<SchannelTransport> self);
    static Promise<void>        WriteImpl(std::shared_ptr<SchannelTransport> self, std::string data);
 
+   std::string                          negotiated_alpn_{};
    std::shared_ptr<SchannelCredentials> credentials_{};
    std::shared_ptr<SchannelContext>     context_{};
    std::shared_ptr<ITransport>          inner_{};
@@ -191,7 +201,8 @@ private:
 [[nodiscard]] Promise<SchannelHandshakeResult> AcceptSchannel(
   std::shared_ptr<SchannelCredentials> credentials,
   std::shared_ptr<ITransport>          inner,
-  Timeouts                             timeouts
+  Timeouts                             timeouts,
+  std::vector<std::string>             alpn_protocols = {}
 );
 
 /** @brief Establish a TLS connection over an established plain transport (client side). */

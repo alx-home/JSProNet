@@ -156,6 +156,26 @@ struct ServerConfig {
    std::shared_ptr<Metrics> metrics_{std::make_shared<Metrics>()};
 
    /**
+    * @brief Maximum number of requests executing concurrently; further requests get `503`.
+    *
+    * Zero means unlimited. The budget covers handler execution (HTTP/1.1 buffered and streaming,
+    * upgrades and HTTP/2 streams), not idle keep-alive connections, and is released however the
+    * exchange ends.
+    */
+   std::size_t max_in_flight_requests_{0};
+
+   /**
+    * @brief Accept a HAProxy PROXY protocol v1 header on every incoming connection.
+    *
+    * When enabled, the first bytes of each connection must be a single `PROXY ...\r\n` line (max
+    * 107 bytes). The advertised source address becomes the request peer used by guards, access
+    * logs and rate limiting; the connection's real address is ignored for identity. Only enable
+    * this when every client reaching the listener is a trusted load balancer or proxy that strips
+    * client-supplied headers; a direct client could otherwise choose its own address.
+    */
+   bool proxy_protocol_{false};
+
+   /**
     * @brief Time source for every deadline in this server.
     *
     * Defaults to `MakeSystemClock()`. Replacing it makes timeouts testable without sleeping: a fake

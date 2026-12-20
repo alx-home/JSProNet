@@ -28,6 +28,7 @@ SOFTWARE.
 
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace transport {
 
@@ -37,6 +38,12 @@ struct SchannelServerConfig {
    std::string pfx_file_{};
    /** @brief Password protecting @ref pfx_file_; empty for an unprotected file. */
    std::string pfx_password_{};
+   /** @brief Lowest TLS version accepted: `"1.2"` (default) or `"1.3"`. */
+   std::string min_protocol_{"1.2"};
+   /** @brief Highest TLS version accepted: `"1.2"` or `"1.3"` (default). */
+   std::string max_protocol_{"1.3"};
+   /** @brief ALPN protocols advertised in order of preference (default `http/1.1`). */
+   std::vector<std::string> alpn_protocols_{"http/1.1"};
 };
 
 /**
@@ -76,6 +83,14 @@ public:
 
    /** @brief Whether the backend is compiled in; false for the stub build. */
    [[nodiscard]] bool Secured() const noexcept override { return true; }
+
+   /**
+    * @brief Re-import the PKCS#12 file and swap the credentials used for new connections.
+    *
+    * @throws TransportError when the file is missing or invalid; the previous credentials remain
+    *         active in that case.
+    */
+   bool Reload() noexcept(false) override;
 
 private:
    struct Impl;

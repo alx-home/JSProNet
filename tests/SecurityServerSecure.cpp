@@ -58,17 +58,30 @@ std::map<std::string, std::string, std::less<>> const RESOURCES = {
 };
 
 bool
-Parse(int argc, char** argv, std::uint16_t& port, std::string& secret, bool& quiet) {
+Parse(
+  int            argc,
+  char**         argv,
+  std::uint16_t& port,
+  std::string&   secret,
+  bool&          quiet,
+  std::uint32_t& requests_per_second,
+  std::uint32_t& request_burst
+) {
    for (int i = 1; i < argc; ++i) {
       auto const flag = std::string_view{argv[i]};
       if (flag == "--port" && i + 1 < argc) {
          port = static_cast<std::uint16_t>(std::strtoul(argv[++i], nullptr, 10));
       } else if (flag == "--secret" && i + 1 < argc) {
          secret = argv[++i];
+      } else if (flag == "--rps" && i + 1 < argc) {
+         requests_per_second = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+      } else if (flag == "--burst" && i + 1 < argc) {
+         request_burst = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
       } else if (flag == "--quiet") {
          quiet = true;
       } else {
-         std::cerr << "usage: security_server_secure [--port N] [--secret S] [--quiet]\n";
+         std::cerr << "usage: security_server_secure [--port N] [--secret S] [--rps N] "
+                      "[--burst N] [--quiet]\n";
          return false;
       }
    }
@@ -80,10 +93,12 @@ Parse(int argc, char** argv, std::uint16_t& port, std::string& secret, bool& qui
 
 int
 main(int argc, char** argv) {
-   std::uint16_t port   = 18081;
-   std::string   secret = DEFAULT_SECRET;
-   bool          quiet  = false;
-   if (!Parse(argc, argv, port, secret, quiet)) {
+   std::uint16_t port                = 18081;
+   std::string   secret              = DEFAULT_SECRET;
+   bool          quiet               = false;
+   std::uint32_t requests_per_second = 20;
+   std::uint32_t request_burst       = 40;
+   if (!Parse(argc, argv, port, secret, quiet, requests_per_second, request_burst)) {
       return 2;
    }
 
@@ -91,12 +106,14 @@ main(int argc, char** argv) {
    // The shared secret is handed over before the listener is created; allowed_hosts_ carries
    // the authorities this target answers to.
    transport::SecurityOptions options{};
-   options.exposure_           = transport::Exposure::REVERSE_PROXY;
-   options.port_               = port;
-   options.allowed_hosts_      = {"localhost", "127.0.0.1"};
-   options.shared_secret_      = secret;
-   options.auto_ban_threshold_ = 50;
-   options.auto_ban_duration_  = std::chrono::seconds{30};
+   options.exposure_            = transport::Exposure::REVERSE_PROXY;
+   options.port_                = port;
+   options.allowed_hosts_       = {"localhost", "127.0.0.1"};
+   options.shared_secret_       = secret;
+   options.auto_ban_threshold_  = 50;
+   options.auto_ban_duration_   = std::chrono::seconds{30};
+   options.requests_per_second_ = requests_per_second;
+   options.request_burst_       = request_burst;
 
    std::shared_ptr<transport::SecurityPolicy> policy{};
    try {

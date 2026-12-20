@@ -133,6 +133,11 @@ AsyncSocket::Stop() {
    }
 }
 
+std::string_view
+AsyncSocket::NegotiatedProtocol() const noexcept {
+   return transport_ ? transport_->NegotiatedProtocol() : std::string_view{};
+}
+
 Promise<std::string>
 AsyncSocket::ReadImpl(std::shared_ptr<AsyncSocket> self) {
    Operation operation{*self, self->reading_};

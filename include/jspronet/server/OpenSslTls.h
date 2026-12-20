@@ -28,6 +28,7 @@ SOFTWARE.
 
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace transport {
 
@@ -37,6 +38,20 @@ struct OpenSslServerConfig {
    std::string certificate_chain_file_{};
    /** @brief PEM file with the certificate's private key. */
    std::string private_key_file_{};
+   /** @brief Lowest TLS version accepted: `"1.0"`, `"1.1"`, `"1.2"` (default) or `"1.3"`. */
+   std::string min_version_{"1.2"};
+   /** @brief Highest TLS version accepted; empty keeps the library default (normally TLS 1.3). */
+   std::string max_version_{};
+   /** @brief OpenSSL cipher list for TLS 1.2 and below; empty keeps the library default. */
+   std::string cipher_list_{};
+   /** @brief OpenSSL cipher suites for TLS 1.3; empty keeps the library default. */
+   std::string ciphersuites_{};
+   /** @brief PEM CA bundle for client certificates; non-empty enables client-certificate checks. */
+   std::string client_ca_file_{};
+   /** @brief Whether a client certificate is mandatory when @ref client_ca_file_ is set. */
+   bool require_client_cert_{false};
+   /** @brief ALPN protocols advertised in order of preference (default `http/1.1`). */
+   std::vector<std::string> alpn_protocols_{"http/1.1"};
 };
 
 /**
@@ -75,6 +90,17 @@ public:
 
    /** @brief Whether the backend is compiled in; false for the stub build. */
    [[nodiscard]] bool Secured() const noexcept override { return true; }
+
+   /**
+    * @brief Reload the certificate chain and key from the configured PEM files.
+    *
+    * Builds a new context and swaps it in for connections accepted afterwards; established
+    * connections keep the context they handshook with.
+    *
+    * @throws TransportError when the files are unreadable or invalid; the previous context stays
+    *         active in that case.
+    */
+   bool Reload() noexcept(false) override;
 
 private:
    struct Impl;

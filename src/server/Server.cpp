@@ -297,6 +297,90 @@ ValidateOrigin(HttpRequest const& request, ServerConfig const& config) noexcept(
    };
 }
 
+/**
+ * @brief Parse a HAProxy PROXY protocol v1 header line (without the CRLF).
+ *
+ * Accepted forms: `PROXY TCP4 <src> <dst> <sport> <dport>`, `PROXY TCP6 <src> <dst> <sport>
+ * <dport>` and `PROXY UNKNOWN[ ...]`. The source address is validated as an IP literal of the
+ * advertised family; an UNKNOWN header leaves `source` empty so the connection's real peer is kept.
+ *
+ * @param line   Header line without CRLF.
+ * @param source Receives the client source address when the header carries one.
+ *
+ * @return True when the header is valid.
+ */
+bool
+ParseProxyProtocolV1(std::string_view line, std::string& source) {
+   if (!line.starts_with("PROXY ")) {
+      return false;
+   }
+
+   auto const rest     = line.substr(6);
+   auto const protocol = rest.substr(0, rest.find(' '));
+   if (protocol == "UNKNOWN") {
+      return true;
+   }
+
+   bool const is_v4 = protocol == "TCP4";
+   bool const is_v6 = protocol == "TCP6";
+   if (!is_v4 && !is_v6) {
+      return false;
+   }
+
+   std::vector<std::string_view> fields{};
+   auto                          remaining = rest;
+   while (!remaining.empty()) {
+      auto const separator = remaining.find(' ');
+      auto const field     = remaining.substr(0, separator);
+
+      if (!field.empty()) {
+         fields.push_back(field);
+      }
+
+      if (separator == std::string_view::npos) {
+         break;
+      }
+
+      remaining.remove_prefix(separator + 1);
+   }
+
+   if (fields.size() != 5) {
+      return false;
+   }
+
+   auto const valid_port = [](std::string_view text) {
+      if (text.empty() || text.size() > 5) {
+         return false;
+      }
+
+      return std::ranges::all_of(text, [](char c) {
+         return c >= '0' && c <= '9';
+      });
+   };
+
+   if (!valid_port(fields[3]) || !valid_port(fields[4])) {
+      return false;
+   }
+
+   std::string const text{fields[1]};
+   if (is_v4) {
+      in_addr v4{};
+
+      if (inet_pton(AF_INET, text.c_str(), &v4) != 1) {
+         return false;
+      }
+   } else {
+      in6_addr v6{};
+
+      if (inet_pton(AF_INET6, text.c_str(), &v6) != 1) {
+         return false;
+      }
+   }
+
+   source = text;
+   return true;
+}
+
 }  // namespace
 
 /** @brief Everything the server owns, kept out of the header so the ABI stays small. */
@@ -539,7 +623,28 @@ struct Server::State {
     *
     * @return The handler's response, or the client error the authority check produced.
     */
-   HttpResponse HandleHttp2(HttpRequest const& request, std::string_view peer) const {
+   HttpResponse HandleHttp2(HttpRequest const& request, std::string_view peer) {
+      struct Permit {
+         State* state_;
+         ~Permit() { state_->LeaveRequest(); }
+      };
+
+      if (!TryEnterRequest()) {
+         auto response = HttpResponse::Text(Status::SERVICE_UNAVAILABLE, "Service Unavailable");
+         response.SetHeader("Retry-After", "1");
+         response.SetHeader("Connection", "close");
+
+         if (config_.response_filter_) {
+            try {
+               config_.response_filter_(request, response, peer);
+            } catch (...) {
+            }
+         }
+
+         return response;
+      }
+
+      Permit permit{this};
       try {
          // The same authority check as the HTTP/1.1 path: HTTP/2 carries it as `:authority`,
          // which the driver turns into a `Host` header. nghttp2 already resets a stream that omits
@@ -577,8 +682,39 @@ struct Server::State {
       return response;
    }
 
-   std::atomic<bool> stopping_{false};
-   std::atomic<bool> drained_{false};
+   /**
+    * @brief Admit one handler execution against `max_in_flight_requests_`.
+    *
+    * @return True when admitted (the caller must call LeaveRequest); false when the budget is
+    *         exhausted.
+    */
+   [[nodiscard]] bool TryEnterRequest() noexcept {
+      auto const limit = config_.max_in_flight_requests_;
+      if (limit == 0) {
+         in_flight_.fetch_add(1, std::memory_order_relaxed);
+         return true;
+      }
+
+      auto current = in_flight_.load(std::memory_order_relaxed);
+      while (current < limit) {
+         if (
+           in_flight_.compare_exchange_weak(
+             current, current + 1, std::memory_order_acq_rel, std::memory_order_relaxed
+           )
+         ) {
+            return true;
+         }
+      }
+
+      return false;
+   }
+
+   /** @brief Release one admitted handler execution. */
+   void LeaveRequest() noexcept { in_flight_.fetch_sub(1, std::memory_order_acq_rel); }
+
+   std::atomic<std::size_t> in_flight_{0};
+   std::atomic<bool>        stopping_{false};
+   std::atomic<bool>        drained_{false};
    /** @brief Over-limit connections currently being answered with 503, outside the admitted slots.
     */
    std::atomic<std::size_t> refusing_{0};
@@ -887,17 +1023,62 @@ Server::ServeProtocolBody(
 
    std::string pending{};
 
+   // PROXY protocol v1: the load balancer's header precedes every other byte on the connection.
+   if (state->config_.proxy_protocol_ && !over_limit) {
+      while (pending.find("\r\n") == std::string::npos) {
+         auto chunk = co_await socket->Read();
+         if (chunk.empty()) {
+            co_return;
+         }
+
+         pending += chunk;
+         if (pending.size() > 107) {
+            break;
+         }
+      }
+
+      auto const line_end = pending.find("\r\n");
+      if (line_end == std::string::npos || line_end > 107) {
+         co_await socket->Write(
+           HttpResponse::Text(Status::BAD_REQUEST, "Invalid PROXY protocol header").Serialize()
+         );
+
+         co_return;
+      }
+
+      auto const  line = std::string_view{pending}.substr(0, line_end);
+      std::string source{};
+      if (!ParseProxyProtocolV1(line, source)) {
+         co_await socket->Write(
+           HttpResponse::Text(Status::BAD_REQUEST, "Invalid PROXY protocol header").Serialize()
+         );
+
+         co_return;
+      }
+
+      if (!source.empty()) {
+         peer = std::move(source);
+      }
+
+      pending.erase(0, line_end + 2);
+   }
+
    // One read decides the protocol. An HTTP/2 client opens with a literal preface that llhttp would
-   // reject, so the branch has to happen before the HTTP/1.1 parser ever sees a byte.
+   // reject, so the branch has to happen before the HTTP/1.1 parser ever sees a byte. Over TLS, an
+   // ALPN negotiation of `h2` selects HTTP/2 directly; cleartext `h2c` requires `http2_`.
 #if JSPRONET_HAS_HTTP2
-   if (!over_limit && state->config_.http2_) {
-      pending = co_await socket->Read();
+   auto const negotiated = socket->NegotiatedProtocol();
+   bool const alpn_h2    = negotiated == "h2";
+   if (!over_limit && (alpn_h2 || (state->config_.http2_ && negotiated.empty()))) {
+      if (pending.empty()) {
+         pending = co_await socket->Read();
+      }
 
       if (pending.empty()) {
          co_return;
       }
 
-      if (StartsWithHttp2Preface(pending)) {
+      if (alpn_h2 || StartsWithHttp2Preface(pending)) {
          co_await ServeHttp2Connection(state, socket, std::move(pending), std::move(peer));
          co_return;
       }
@@ -1121,6 +1302,24 @@ Server::ExchangeStreamingBody(
    auto const    request_copy = stream->Headers();
    Request const wrapped{request_copy, nullptr, 0, peer, state->config_.limits_};
 
+   struct InFlightPermit {
+      std::shared_ptr<State> state_;
+      ~InFlightPermit() { state_->LeaveRequest(); }
+   };
+
+   if (!state->TryEnterRequest()) {
+      auto response = HttpResponse::Text(Status::SERVICE_UNAVAILABLE, "Service Unavailable");
+      response.SetHeader("Retry-After", "1");
+
+      static_cast<void>(co_await WriteResponse(
+        state, socket, request_copy, std::move(response), false, std::move(peer)
+      ));
+
+      co_return ExchangeOutcome{};
+   }
+
+   InFlightPermit const permit{state};
+
    std::optional<TransportError> handler_failure{};
    HttpResponse                  response{};
    try {
@@ -1232,6 +1431,35 @@ Server::TryUpgradeStreamingBody(
          co_return std::optional<ExchangeOutcome>{ExchangeOutcome{}};
       }
    }
+
+   struct InFlightPermit {
+      std::shared_ptr<State> state_;
+      ~InFlightPermit() { state_->LeaveRequest(); }
+   };
+
+   if (!state->TryEnterRequest()) {
+      auto response = HttpResponse::Text(Status::SERVICE_UNAVAILABLE, "Service Unavailable");
+
+      response.SetHeader("Retry-After", "1");
+      response.SetHeader("Connection", "close");
+
+      if (state->config_.response_filter_) {
+         try {
+            state->config_.response_filter_(head, response, peer);
+         } catch (...) {
+         }
+      }
+
+      ReportExchange(
+        state->config_.access_log_, head, response.status_, response.Serialize().size(), false, peer
+      );
+
+      co_await socket->Write(response.Serialize());
+
+      co_return std::optional<ExchangeOutcome>{ExchangeOutcome{}};
+   }
+
+   InFlightPermit const permit{state};
 
    Request const wrapped{stream->TakeUpgradeRequest(), nullptr, 0, peer, state->config_.limits_};
    co_await state->on_upgrade_(wrapped, socket);
@@ -1357,6 +1585,42 @@ Server::ExchangeBody(
    if (!request) {
       co_return ExchangeOutcome{};
    }
+
+   // In-flight budget: applied once the request is complete (an idle keep-alive connection does
+   // not consume a slot while waiting for bytes), released however the handler ends.
+   struct InFlightPermit {
+      std::shared_ptr<State> state_;
+      ~InFlightPermit() { state_->LeaveRequest(); }
+   };
+
+   if (!state->TryEnterRequest()) {
+      auto response = HttpResponse::Text(Status::SERVICE_UNAVAILABLE, "Service Unavailable");
+
+      response.SetHeader("Retry-After", "1");
+      response.SetHeader("Connection", "close");
+
+      if (state->config_.response_filter_) {
+         try {
+            state->config_.response_filter_(*request, response, peer);
+         } catch (...) {
+         }
+      }
+
+      ReportExchange(
+        state->config_.access_log_,
+        *request,
+        response.status_,
+        response.Serialize().size(),
+        false,
+        peer
+      );
+
+      co_await socket->Write(response.Serialize());
+
+      co_return ExchangeOutcome{};
+   }
+
+   InFlightPermit const permit{state};
 
    if (request->upgrade_ && state->on_upgrade_) {
       co_return co_await ExchangeUpgrade(state, socket, *request, std::move(peer));

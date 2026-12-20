@@ -40,6 +40,7 @@ SOFTWARE.
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <stdexcept>
 #include <utility>
 
@@ -599,6 +600,124 @@ HardenedPolicy() noexcept {
    return policy;
 }
 
+RotatingLogSink::RotatingLogSink(
+  std::string path,
+  std::size_t max_bytes,
+  std::size_t max_files
+) noexcept(false)
+   : path_{std::move(path)}
+   , max_bytes_{max_bytes}
+   , max_files_{max_files} {
+   if (path_.empty()) {
+      throw std::invalid_argument("RotatingLogSink requires a file path");
+   }
+
+   std::error_code error{};
+   auto const      parent = std::filesystem::path{path_}.parent_path();
+   if (!parent.empty()) {
+      std::filesystem::create_directories(parent, error);
+   }
+
+   file_.open(path_, std::ios::app | std::ios::binary);
+   healthy_ = file_.is_open();
+   if (healthy_) {
+      auto const existing = std::filesystem::file_size(path_, error);
+      size_               = error ? 0 : static_cast<std::size_t>(existing);
+   }
+}
+
+RotatingLogSink::~RotatingLogSink() {
+   std::scoped_lock lock{mutex_};
+   if (file_.is_open()) {
+      file_.flush();
+      file_.close();
+   }
+}
+
+bool
+RotatingLogSink::RotateLocked() noexcept {
+   file_.flush();
+   file_.close();
+
+   std::error_code error{};
+   if (max_files_ > 0) {
+      auto const oldest = path_ + "." + std::to_string(max_files_);
+      std::filesystem::remove(oldest, error);
+
+      for (std::size_t index = max_files_; index > 1; --index) {
+         auto const target = path_ + "." + std::to_string(index);
+         auto const source = path_ + "." + std::to_string(index - 1);
+         error.clear();
+         std::filesystem::remove(target, error);
+         if (std::filesystem::exists(source, error)) {
+            std::filesystem::rename(source, target, error);
+         }
+      }
+
+      error.clear();
+      std::filesystem::remove(path_ + ".1", error);
+      std::filesystem::rename(path_, path_ + ".1", error);
+   } else {
+      std::filesystem::remove(path_, error);
+   }
+
+   file_.open(path_, std::ios::app | std::ios::binary);
+   size_ = 0;
+   if (!file_.is_open()) {
+      healthy_ = false;
+      return false;
+   }
+
+   healthy_ = true;
+   ++rotations_;
+   return true;
+}
+
+void
+RotatingLogSink::Write(std::string_view line) noexcept {
+   std::scoped_lock lock{mutex_};
+   if (!healthy_) {
+      return;
+   }
+
+   auto const needed = line.size() + 1;
+   if (max_bytes_ > 0 && size_ > 0 && size_ + needed > max_bytes_) {
+      if (!RotateLocked()) {
+         return;
+      }
+   }
+
+   file_.write(line.data(), static_cast<std::streamsize>(line.size()));
+   file_.put('\n');
+   if (!file_.good()) {
+      healthy_ = false;
+      return;
+   }
+
+   size_ += needed;
+   file_.flush();
+}
+
+void
+RotatingLogSink::Flush() noexcept {
+   std::scoped_lock lock{mutex_};
+   if (file_.is_open()) {
+      file_.flush();
+   }
+}
+
+std::size_t
+RotatingLogSink::Rotations() const noexcept {
+   std::scoped_lock lock{mutex_};
+   return rotations_;
+}
+
+bool
+RotatingLogSink::Healthy() const noexcept {
+   std::scoped_lock lock{mutex_};
+   return healthy_;
+}
+
 SecurityPolicy::SecurityPolicy(SecurityOptions options) noexcept(false) {
    local_token_      = RandomTokenHex(32);
    explicit_origins_ = !options.allowed_origins_.empty();
@@ -737,6 +856,17 @@ SecurityPolicy::SecurityPolicy(SecurityOptions options) noexcept(false) {
       }
    } else {
       allowed_origins_ = options_.allowed_origins_;
+   }
+
+   if (options_.log_access_ && !options_.log_file_.empty()) {
+      file_sink_ = std::make_shared<RotatingLogSink>(
+        options_.log_file_, options_.log_max_bytes_, options_.log_max_files_
+      );
+      auto const       sink = file_sink_;
+      std::scoped_lock lock{log_mutex_};
+      log_sink_ = [sink](std::string_view line) {
+         sink->Write(line);
+      };
    }
 }
 
@@ -1528,8 +1658,9 @@ Secure(ServerConfig& config, SecurityOptions options) noexcept(false) {
    config.require_same_origin_ = !settled.allow_originless_upgrades_;
 
 #if JSPRONET_HAS_HTTP2
-   // Cleartext HTTP/2 belongs in front of the application, on the TLS-terminating proxy.
-   config.http2_ = false;
+   // Cleartext HTTP/2 (h2c) belongs in front of the application, on the TLS-terminating proxy. Over
+   // TLS, HTTP/2 is only reachable when ALPN negotiated `h2`; `DIRECT` keeps it enabled for that.
+   config.http2_ = policy->IsTls();
 #endif
 
    auto const shared = policy;

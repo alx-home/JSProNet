@@ -35,14 +35,19 @@ SOFTWARE.
 #   include <openssl/ssl.h>
 
 #   include <memory>
+#   include <mutex>
 #   include <stdexcept>
 #   include <string>
 #   include <utility>
+#   include <vector>
 
 namespace transport {
 
 struct OpenSslTlsEngine::Impl {
-   SSL_CTX* ctx_{nullptr};
+   OpenSslServerConfig        config_{};
+   std::vector<unsigned char> alpn_wire_{};
+   mutable std::mutex         mutex_{};
+   SSL_CTX*                   ctx_{nullptr};
    ~Impl() {
       if (ctx_ != nullptr) {
          SSL_CTX_free(ctx_);
@@ -63,16 +68,84 @@ Fail(SSL_CTX* ctx, std::string const& action) {
    throw TransportError{ErrorCode::TLS, message};
 }
 
-}  // namespace
-#   endif
+int
+ParseTlsVersion(std::string const& version) {
+   if (version == "1.0") {
+      return TLS1_VERSION;
+   }
 
-OpenSslTlsEngine::OpenSslTlsEngine(OpenSslServerConfig config) {
-#   if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
+   if (version == "1.1") {
+      return TLS1_1_VERSION;
+   }
+
+   if (version == "1.2") {
+      return TLS1_2_VERSION;
+   }
+
+   if (version == "1.3") {
+      return TLS1_3_VERSION;
+   }
+
+   throw TransportError{ErrorCode::TLS, "Unsupported TLS version '" + version + "'"};
+}
+
+std::vector<unsigned char>
+BuildAlpnWire(std::vector<std::string> const& protocols) {
+   std::vector<unsigned char> wire{};
+   for (auto const& protocol : protocols) {
+      if (protocol.empty() || protocol.size() > 255) {
+         throw TransportError{ErrorCode::TLS, "Invalid ALPN protocol name"};
+      }
+
+      wire.push_back(static_cast<unsigned char>(protocol.size()));
+      wire.insert(wire.end(), protocol.begin(), protocol.end());
+   }
+
+   return wire;
+}
+
+int
+AlpnSelect(
+  SSL* /*ssl*/,
+  unsigned char const** out,
+  unsigned char*        outlen,
+  unsigned char const*  in,
+  unsigned int          inlen,
+  void*                 arg
+) {
+   auto const* wire = static_cast<std::vector<unsigned char> const*>(arg);
+   if (wire == nullptr || wire->empty()) {
+      return SSL_TLSEXT_ERR_NOACK;
+   }
+
+   if (
+     SSL_select_next_proto(
+       const_cast<unsigned char**>(out),
+       outlen,
+       wire->data(),
+       static_cast<unsigned int>(wire->size()),
+       in,
+       inlen
+     )
+     == OPENSSL_NPN_NEGOTIATED
+   ) {
+      return SSL_TLSEXT_ERR_OK;
+   }
+
+   return SSL_TLSEXT_ERR_NOACK;
+}
+
+SSL_CTX*
+BuildContext(OpenSslServerConfig const& config, std::vector<unsigned char>& alpn_wire) {
    if (config.certificate_chain_file_.empty() || config.private_key_file_.empty()) {
       throw TransportError{
         ErrorCode::TLS, "OpenSSL server TLS requires a certificate chain and private key file"
       };
    }
+
+   auto const min_version =
+     ParseTlsVersion(config.min_version_.empty() ? std::string{"1.2"} : config.min_version_);
+   int const max_version = config.max_version_.empty() ? 0 : ParseTlsVersion(config.max_version_);
 
    SSL_CTX* ctx = SSL_CTX_new(TLS_server_method());
    if (ctx == nullptr) {
@@ -81,8 +154,12 @@ OpenSslTlsEngine::OpenSslTlsEngine(OpenSslServerConfig config) {
       };
    }
 
-   if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1) {
-      Fail(ctx, "Unable to require TLS 1.2");
+   if (SSL_CTX_set_min_proto_version(ctx, min_version) != 1) {
+      Fail(ctx, "Unable to set the minimum TLS version");
+   }
+
+   if (max_version != 0 && SSL_CTX_set_max_proto_version(ctx, max_version) != 1) {
+      Fail(ctx, "Unable to set the maximum TLS version");
    }
 
    SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION | SSL_OP_CIPHER_SERVER_PREFERENCE);
@@ -90,6 +167,19 @@ OpenSslTlsEngine::OpenSslTlsEngine(OpenSslServerConfig config) {
      ctx,
      SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_RELEASE_BUFFERS
    );
+
+   if (
+     !config.cipher_list_.empty() && SSL_CTX_set_cipher_list(ctx, config.cipher_list_.c_str()) != 1
+   ) {
+      Fail(ctx, "Unable to apply the configured cipher list");
+   }
+
+   if (
+     !config.ciphersuites_.empty()
+     && SSL_CTX_set_ciphersuites(ctx, config.ciphersuites_.c_str()) != 1
+   ) {
+      Fail(ctx, "Unable to apply the configured TLS 1.3 cipher suites");
+   }
 
    if (SSL_CTX_use_certificate_chain_file(ctx, config.certificate_chain_file_.c_str()) != 1) {
       Fail(ctx, "Unable to load certificate chain '" + config.certificate_chain_file_ + "'");
@@ -103,8 +193,32 @@ OpenSslTlsEngine::OpenSslTlsEngine(OpenSslServerConfig config) {
       Fail(ctx, "Private key does not match the certificate");
    }
 
-   impl_       = std::make_shared<Impl>();
-   impl_->ctx_ = ctx;
+   if (!config.client_ca_file_.empty()) {
+      if (SSL_CTX_load_verify_locations(ctx, config.client_ca_file_.c_str(), nullptr) != 1) {
+         Fail(ctx, "Unable to load client CA bundle '" + config.client_ca_file_ + "'");
+      }
+
+      int const mode =
+        SSL_VERIFY_PEER | (config.require_client_cert_ ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0);
+      SSL_CTX_set_verify(ctx, mode, nullptr);
+   }
+
+   if (!alpn_wire.empty()) {
+      SSL_CTX_set_alpn_select_cb(ctx, AlpnSelect, &alpn_wire);
+   }
+
+   return ctx;
+}
+
+}  // namespace
+#   endif
+
+OpenSslTlsEngine::OpenSslTlsEngine(OpenSslServerConfig config) {
+#   if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
+   impl_             = std::make_shared<Impl>();
+   impl_->config_    = std::move(config);
+   impl_->alpn_wire_ = BuildAlpnWire(impl_->config_.alpn_protocols_);
+   impl_->ctx_       = BuildContext(impl_->config_, impl_->alpn_wire_);
 #   else
    static_cast<void>(config);
    throw TransportError{
@@ -115,6 +229,31 @@ OpenSslTlsEngine::OpenSslTlsEngine(OpenSslServerConfig config) {
 
 OpenSslTlsEngine::~OpenSslTlsEngine() = default;
 
+bool
+OpenSslTlsEngine::Reload() noexcept(false) {
+#   if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
+   if (!impl_) {
+      throw TransportError{
+        ErrorCode::UNSUPPORTED, "OpenSSL TLS backend is not built in this configuration"
+      };
+   }
+
+   // Build the new context outside the lock: a failure throws and the active context is kept.
+   SSL_CTX*         fresh = BuildContext(impl_->config_, impl_->alpn_wire_);
+   std::scoped_lock lock{impl_->mutex_};
+   std::swap(impl_->ctx_, fresh);
+   if (fresh != nullptr) {
+      SSL_CTX_free(fresh);
+   }
+
+   return true;
+#   else
+   throw TransportError{
+     ErrorCode::UNSUPPORTED, "OpenSSL TLS backend is not built in this configuration"
+   };
+#   endif
+}
+
 Promise<std::shared_ptr<ITransport>>
 OpenSslTlsEngine::Wrap(
   SocketReadiness& readiness,
@@ -123,20 +262,29 @@ OpenSslTlsEngine::Wrap(
   Timeouts         timeouts
 ) noexcept(false) {
 #   if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
-   if (!impl_ || impl_->ctx_ == nullptr) {
+   SSL_CTX* ctx = nullptr;
+   if (impl_) {
+      std::scoped_lock lock{impl_->mutex_};
+      ctx = impl_->ctx_;
+      if (ctx != nullptr) {
+         SSL_CTX_up_ref(ctx);
+      }
+   }
+
+   if (ctx == nullptr) {
       return Promise<std::shared_ptr<ITransport>>::template Reject<TransportError>(
         ErrorCode::UNSUPPORTED, "OpenSSL TLS backend is not built in this configuration"
       );
    }
 
-   auto impl     = impl_;
    auto retained = readiness.Retain();
    return Promise<std::shared_ptr<ITransport>>{
-     [impl, readiness = std::move(retained), socket, limits, timeouts]() mutable
+     [ctx, readiness = std::move(retained), socket, limits, timeouts]() mutable
        -> Promise<std::shared_ptr<ITransport>> {
         SocketPlatform::Nonblocking(socket);
 
-        SSL* ssl = SSL_new(impl->ctx_);
+        SSL* ssl = SSL_new(ctx);
+        SSL_CTX_free(ctx);
         if (ssl == nullptr) {
            throw TransportError{
              ErrorCode::TLS, "Unable to create TLS server session: " + detail::OpenSslError()
@@ -190,7 +338,6 @@ std::shared_ptr<ITlsEngine>
 MakeOpenSslTlsEngine(OpenSslServerConfig config) noexcept(false) {
    return std::make_shared<OpenSslTlsEngine>(std::move(config));
 }
-
 }  // namespace transport
 
 #else
@@ -206,6 +353,13 @@ OpenSslTlsEngine::OpenSslTlsEngine(OpenSslServerConfig) {
 }
 
 OpenSslTlsEngine::~OpenSslTlsEngine() = default;
+
+bool
+OpenSslTlsEngine::Reload() noexcept(false) {
+   throw TransportError{
+     ErrorCode::UNSUPPORTED, "OpenSSL TLS backend is not built in this configuration"
+   };
+}
 
 Promise<std::shared_ptr<ITransport>>
 OpenSslTlsEngine::Wrap(SocketReadiness&, NativeSocket, Limits, Timeouts) noexcept(false) {

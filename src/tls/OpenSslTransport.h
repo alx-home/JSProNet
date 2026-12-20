@@ -37,6 +37,7 @@ SOFTWARE.
 #   include <mutex>
 #   include <optional>
 #   include <string>
+#   include <string_view>
 #   include <vector>
 
 namespace transport::detail {
@@ -75,6 +76,7 @@ public:
    void                 SetReadDeadline(Duration budget) noexcept override;
    void                 Stop() noexcept override;
    [[nodiscard]] bool   Stopped() const noexcept override { return stopped_.load(); }
+   [[nodiscard]] std::string_view NegotiatedProtocol() const noexcept override;
 
 private:
    static Promise<std::size_t>

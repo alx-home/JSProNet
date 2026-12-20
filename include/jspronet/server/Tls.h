@@ -118,6 +118,20 @@ public:
     *         runs in, and lets a test assert the seam is wired.
     */
    [[nodiscard]] virtual bool Secured() const noexcept = 0;
+
+   /**
+    * @brief Reload the certificate and key material from the configured files.
+    *
+    * Connections accepted after a successful reload use the new material; established connections
+    * keep the context they handshook with. The default implementation reports that the engine does
+    * not support reloading.
+    *
+    * @return True when new material was loaded and swapped in.
+    *
+    * @throws std::exception (TransportError on the built-in engines) when the new material is
+    *         unreadable or invalid; the previous material then stays active.
+    */
+   virtual bool Reload() noexcept(false) { return false; }
 };
 
 /**

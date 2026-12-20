@@ -1,0 +1,314 @@
+# JSProNet production security deployment guide
+
+This guide covers exposing a JSProNet server to the internet, with or without a reverse proxy.
+All controls are implemented in the library (`transport::Secure`, `SecurityPolicy`) and tested in
+`tests/SecurityTest.cpp`; this document is the operational counterpart.
+
+## 1. Choose an exposure profile
+
+| Profile | Listener | TLS | Admission |
+|---|---|---|---|
+| `Exposure::LOCAL` (default) | `127.0.0.1` only | none | Loopback only. Browsers need a session cookie + a loopback/`app://` origin; originless non-browser clients are admitted; ephemeral token for native tools. |
+| `Exposure::REVERSE_PROXY` | `127.0.0.1` behind a proxy | terminated by the proxy | Shared secret required on every HTTP request and WebSocket upgrade (`X-JSProNet-Auth` from a trusted proxy peer, `Authorization: Bearer`, or `?token=`), or a valid session cookie. |
+| `Exposure::DIRECT` | `0.0.0.0` by default | mandatory (`Secured()` TLS engine) | Same shared-secret rules as `REVERSE_PROXY`, HSTS, `Secure` cookies, forwarded headers never trusted. |
+
+```cpp
+transport::ServerConfig config{};
+auto policy = transport::Secure(config, transport::SecurityOptions{
+   .exposure_      = transport::Exposure::REVERSE_PROXY,
+   .port_          = 8080,
+   .allowed_hosts_ = {"vfrnav.example.com"},
+   .shared_secret_ = secret, // >= 16 chars, from a secret store / environment
+});
+auto server = transport::Server::Create(config);
+server->OnRequest(/* ... */);
+```
+
+`Secure` also applies hardened limits (body 64 KiB, WS message 1 MiB, header 5 s, idle 30 s,
+256 connections, 64 per peer, pending refusals 64), disables cleartext HTTP/2 (`h2c`), and wires
+`request_guard_`, `response_filter_` and `access_log_`.
+
+## 2. Reverse proxy templates
+
+### Caddy
+
+```caddyfile
+vfrnav.example.com {
+    rate_limit {
+        zone vfrnav {
+            key {remote_host}
+            events 40
+            window 1s
+        }
+    }
+    reverse_proxy 127.0.0.1:8080 {
+        # Overwrite any client-supplied value: the backend trusts only this header from loopback.
+        header_up X-JSProNet-Auth {$VFRNAV_SECRET}
+        header_up X-Forwarded-For {remote_host}
+    }
+}
+```
+
+### nginx
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+limit_req_zone $binary_remote_addr zone=vfrnav:10m rate=20r/s;
+
+server {
+    listen 443 ssl http2;
+    server_name vfrnav.example.com;
+    ssl_certificate     /etc/ssl/vfrnav/fullchain.pem;
+    ssl_certificate_key /etc/ssl/vfrnav/privkey.pem;
+
+    client_max_body_size 64k;
+    limit_req zone=vfrnav burst=40 nodelay;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade           $http_upgrade;
+        proxy_set_header Connection        $connection_upgrade;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header X-JSProNet-Auth   "REPLACE_WITH_SECRET";
+    }
+}
+```
+
+### Traefik (middleware + file provider)
+
+```yaml
+http:
+  middlewares:
+    vfrnav-auth-header:
+      headers:
+        customRequestHeaders:
+          X-JSProNet-Auth: "REPLACE_WITH_SECRET"
+    vfrnav-ratelimit:
+      rateLimit:
+        average: 20
+        burst: 40
+  routers:
+    vfrnav:
+      rule: Host(`vfrnav.example.com`)
+      entryPoints: [websecure]
+      tls:
+        certResolver: le
+      middlewares: [vfrnav-ratelimit, vfrnav-auth-header]
+      service: vfrnav
+  services:
+    vfrnav:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:8080
+```
+
+Proxy rules that must hold:
+
+- The backend listens only on `127.0.0.1`; the firewall blocks the backend port externally.
+- The proxy **overwrites** `X-JSProNet-Auth` (never forwards a client value) and sets `Host`.
+- `X-Forwarded-For` is overwritten from the real socket address; `trusted_proxy_hops_` (default 1)
+  selects entries from the right so client-supplied prefixes are ignored.
+- Proxy body and rate limits are at least as strict as the backend's.
+- Terminate client-facing HTTP/2/HTTP/3 at the proxy; `h2c` to the backend is disabled by `Secure`.
+
+## 3. Direct exposure
+
+```cpp
+transport::SecurityOptions options{};
+options.exposure_      = transport::Exposure::DIRECT;
+options.allowed_hosts_ = {"vfrnav.example.com"};
+options.port_          = 8443;
+options.shared_secret_ = secret;
+#if defined(_WIN32)
+options.tls_ = transport::MakeSchannelTlsEngine(transport::SchannelServerConfig{
+  .pfx_file_       = "C:/certs/vfrnav.pfx",
+  .pfx_password_   = pfxPassword,
+  .min_protocol_   = "1.2",
+  .max_protocol_   = "1.3",
+  .alpn_protocols_ = {"http/1.1"},
+});
+#else
+options.tls_ = transport::MakeOpenSslTlsEngine(transport::OpenSslServerConfig{
+  .certificate_chain_file_ = "/etc/ssl/vfrnav/fullchain.pem",
+  .private_key_file_       = "/etc/ssl/vfrnav/privkey.pem",
+  .min_version_            = "1.2",
+  .cipher_list_            = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256",
+  .alpn_protocols_         = {"http/1.1"},
+});
+#endif
+auto policy = transport::Secure(config, options);
+```
+
+First browser visit: `https://vfrnav.example.com:8443/?token=<secret>` — the response sets an
+`HttpOnly; SameSite=Strict; Secure` session cookie and subsequent requests/upgrades use the cookie.
+For automation, send `Authorization: Bearer <secret>`.
+
+Edge DDoS protection, IP reputation/ban lists and provider-level rate limiting remain external
+to the library even in `DIRECT` mode; the in-process limiter and the `Ban()` API protect the
+application, not the network link.
+
+## 4. TLS certificate reload and version policy
+
+Both built-in engines keep their configuration and support hot reload of certificate material:
+
+- OpenSSL: `OpenSslServerConfig::certificate_chain_file_` / `private_key_file_`,
+  `min_version_` (`1.0`/`1.1`/`1.2`/`1.3`, default `1.2`), `max_version_`, `cipher_list_`,
+  `ciphersuites_`, `client_ca_file_` + `require_client_cert_` (mTLS), `alpn_protocols_`.
+- Schannel: `SchannelServerConfig::pfx_file_` / `pfx_password_`, `min_protocol_` / `max_protocol_`
+  (`1.2`..`1.3`, `1.2`..`1.2` or `1.3`..`1.3`), `alpn_protocols_`.
+
+Reload after a certificate renewal:
+
+```cpp
+try {
+   if (policy->ReloadTls()) {
+      // New connections use the new certificate; existing connections finish on the old one.
+   }
+} catch (std::exception const& e) {
+   // Invalid/missing file: previous certificate remains active. Log and alert.
+}
+```
+
+Operational runbook:
+
+1. Write the renewed certificate atomically (write temp file, `fsync`, rename) so a reload never
+   observes a half-written PEM/PFX.
+2. Trigger `ReloadTls()` (or restart the process if the application does not expose a trigger).
+3. Verify with `openssl s_client -connect host:port -servername host` or
+   `curl -vI https://host` that the new serial is served.
+4. Keep private keys and the shared secret readable only by the service account (mode 0600 /
+   restrictive ACL).
+
+Certificate validation on failure: `ReloadTls()` throws `TransportError` and leaves the previous
+material in place; it never falls back to cleartext.
+
+## 5. Secret rotation runbook
+
+`SecurityPolicy::RotateSecret(newSecret)` replaces the active secret and keeps the previous one
+accepted until the next rotation (max two accepted: current + previous). `ActiveSecretCount()`
+reports how many are accepted. Sessions issued before the rotation stay valid until they expire or
+are revoked (`RevokeAllSessions()`).
+
+1. Generate a new secret: `python -c "import os; print(os.urandom(32).hex())"` (minimum 16 chars).
+2. Update the proxy/backend configuration to send the new secret (or add it as a second header in a
+   rolling deployment).
+3. Call `policy->RotateSecret(newSecret)` on the running server.
+4. Confirm requests succeed on the new value; after all clients/proxies use it, call
+   `RotateSecret()` once more with a fresh value or restart to drop the old one if needed.
+   (Two rotations permanently discard the original secret.)
+5. If compromise is suspected: `RevokeAllSessions()` immediately after rotation and audit the
+   access log for `401`/`403`/`429` bursts.
+
+## 6. Access logs
+
+`SecurityPolicy::LogAccess` emits one JSON line per exchange:
+
+```json
+{"ts":1797779725152,"event":"http_access","method":"GET","target":"/health","status":200,"bytes":959,"keep_alive":false,"client":"203.0.113.7"}
+```
+
+- `token=` query values are replaced with `[redacted]`; headers, cookies and secrets are never logged.
+- By default lines go to `stderr` or a sink installed with `SetAccessLogSink`.
+- File output with size-based rotation: set `SecurityOptions::log_file_`,
+  `log_max_bytes_` (default 10 MiB, 0 disables rotation) and `log_max_files_` (default 5).
+  Rotation renames `access.log` → `access.log.1` … up to `access.log.<max_files_>`.
+- Ship/rotate the file with your usual log collector; the in-process rotator is a convenience for
+  single-node deployments.
+
+## 7. Concurrency, limits and bans
+
+- `ServerConfig::max_in_flight_requests_` (0 = unlimited): concurrent handler executions beyond
+  this are answered `503 Service Unavailable` with `Retry-After: 1` and `Connection: close`.
+  Idle keep-alive connections do not consume a slot; the slot is released however the handler ends.
+- `ServerConfig::proxy_protocol_`: accepts a HAProxy PROXY protocol **v1** header as the first line
+  on each connection (max 107 bytes) and uses its source address as the peer for guards, logs and
+  rate limiting. Enable only when every client reaching the listener is a trusted L4 load balancer
+  that strips client headers. Note: in `REVERSE_PROXY` profile the proxy-injected secret header is
+  trusted only from peers listed in `trusted_proxies_`; when PROXY protocol replaces the peer with
+  the real client address, use bearer/query tokens or `DIRECT`/`LOCAL` semantics instead (normally
+  `{"127.0.0.1","::1"}` with PROXY protocol disabled).
+- `ServerConfig::limits_` (from `Secure` → `HardenedLimits`): header 8 KiB, body 64 KiB, trailer
+  4 KiB, WebSocket message 1 MiB (wire and inflated after permessage-deflate), WebSocket output
+  queue 1 MiB, read buffer 8 KiB. `Server::Request::ConfiguredLimits()` passes them to
+  `WebSocketStream::Accept(socket, request.Raw(), request.ConfiguredLimits())`.
+- `SecurityOptions` rate limits: `requests_per_second_` (20), `request_burst_` (40),
+  `max_rate_limit_clients_` (1024); sessions `session_ttl_` (12 h sliding) and
+  `session_absolute_ttl_` (24 h cap); `auto_ban_threshold_` (0 = off), `auto_ban_duration_`,
+  `auto_ban_window_`; manual `Ban`/`Unban`/`IsBanned`.
+- `SecurityPolicy::GetStats()` exposes counters: allowed, auth failures, origin refusals, rate
+  limited, banned refusals, secret rotations, active sessions, banned clients.
+
+## 8. Verification and CI
+
+Already in the repository:
+
+- `security_test` (`tests/SecurityTest.cpp`): 27 cases, 462 assertions covering cryptographic
+  primitives, exposure profiles, sessions, authorization/origin matrix, rate limiter, forwarded
+  header spoofing and /64 aggregation, security headers, request ids, access-log redaction, secret
+  rotation, bans/auto-ban, proxy-trust rules, WebSocket message/deflate limits, rotating log sink,
+  in-flight budget, PROXY protocol v1, and TLS reload/version validation.
+- Existing regression suites: `robustness_test`, `features_test`, `transport_integration_test`,
+  `websocket_protocol_test`, `types_test`.
+- `.github/workflows/build.yml`: Debug, Linux tests with compression + HTTP/2, ASan + UBSan, TSan.
+- `.github/workflows/security.yml`: slowhttptest, nikto, nmap, h2spec, h2load, websocat and raw
+  probes against `security_server`, plus raw probes (`scripts/security_probes_secure.py`) against
+  `security_server_secure` (built with `transport::Secure`), cookie enforcement, response hardening,
+  WebSocket oversize and rate-limit checks, and an HTTP/1.1 `h2load` + `websocat` stress pass.
+- Fuzz harnesses (`-DJSPRONET_BUILD_FUZZERS=ON -DCMAKE_CXX_COMPILER=clang++`):
+  `FuzzHttpRequestParser`, `FuzzWebSocketHandshake`, `FuzzWebSocketProtocol`,
+  `FuzzSecurityParsers`. Run each for at least 24 hours before a public launch and on every change
+  to parsers or `Security.cpp`.
+- `scripts/security_probes_secure.py` can be run locally against a built
+  `security_server_secure --port N --secret S`.
+
+Before opening the port, run the external suite against the release build with your actual
+`SecurityOptions` (hosts, origins, secret length, rate limits), confirm all probes pass and the
+server log contains no secret, then commission an independent penetration test.
+
+## 9. Penetration-test checklist
+
+- [ ] `Host` header allow-list: foreign/missing/duplicate `Host` rejected (`400`/`421`).
+- [ ] HTTP request smuggling shapes: duplicate/conflicting `Content-Length`, `Transfer-Encoding`
+      with `Content-Length`, obs-fold, bare LF, NUL bytes, absolute-form targets.
+- [ ] Oversized header/body/trailer/chunked bodies refused without buffering past limits.
+- [ ] Slowloris / slow POST / slow read: deadlines close connections; server stays responsive.
+- [ ] WebSocket: unmasked client frames, fragmented messages, compression bomb beyond inflated
+      limit, oversized message -> 1009 close and connection teardown; server survives.
+- [ ] WebSocket origin policy: foreign `Origin` refused even with valid cookie/secret; missing
+      origin allowed only when configured; CSWSH attempts fail.
+- [ ] Auth: missing/wrong/rotated secret -> `401`; forged/expired/revoked session cookie -> `401`;
+      `?token=` redacted from logs; bearer/header/query acceptance matrix.
+- [ ] Rate limiting per client (XFF ignored unless from trusted proxy; spoofed prefix ignored),
+      `/64` aggregation, `429` + `Retry-After`; bans/auto-ban return `403`.
+- [ ] In-flight budget returns `503` + `Retry-After` and releases slots.
+- [ ] Response headers on every response (including errors): CSP, X-Frame-Options, nosniff,
+      Referrer-Policy, COOP/CORP, Permissions-Policy, Cache-Control, HSTS on TLS, X-Request-Id.
+- [ ] TLS: TLS 1.0/1.1 refused, 1.2/1.3 accepted as configured; certificate reload picks up the new
+      certificate without downtime (`ReloadTls`), failed reload keeps old certificate; mTLS rejects
+      missing/untrusted client certificates (OpenSSL engine with `client_ca_file_`).
+- [ ] HTTP/2 over TLS: ALPN selects `h2` and requests are served over HTTP/2 (build with
+      `JSPRONET_HTTP2=ON`); `h2c` refused by `Secure`; HTTP/1.1 fallback works.
+- [ ] PROXY protocol: spoofed/malformed headers rejected with `400`; client address propagated.
+- [ ] Access log: JSON valid, secrets absent, rotation works, permission of log file restrictive.
+- [ ] Direct exposure: port scan shows only TLS port; certificate chain valid; no debug endpoints.
+- [ ] Sanitizer runs (ASan/UBSan/TSan) and fuzzers clean; dependency versions current (llhttp,
+      wslay, nghttp2, OpenSSL/Schannel).
+
+## 10. Known limitations
+
+- mTLS is implemented in the OpenSSL engine (`client_ca_file_` / `require_client_cert_`); the
+  Schannel server engine currently does not request client certificates.
+- HTTP/2 over TLS is negotiated through ALPN (`h2`) by the OpenSSL engine when built with
+  `JSPRONET_HTTP2=ON`. If HTTP/2 is not compiled in, configure `alpn_protocols_ = {"http/1.1"}` so
+  clients never select a protocol the server does not serve.
+- PROXY protocol support is v1 only and is intended for a trusted L4 load balancer in front of the
+  listener.
+- In-process rate limiting/bans protect the application; volumetric DDoS protection must be at the
+  network edge or provider.
+- Sessions are in-memory; a restart invalidates them. Multi-instance deployments need sticky
+  sessions at the proxy or an external session store (not provided).

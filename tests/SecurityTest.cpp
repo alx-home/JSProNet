@@ -22,7 +22,9 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
+#include <jspronet/core/Error.h>
 #include <jspronet/core/SocketPlatform.h>
+#include <jspronet/server/SchannelTls.h>
 #include <jspronet/server/Security.h>
 #include <jspronet/server/Server.h>
 #include <jspronet/websocket/WebSocketProtocol.h>
@@ -42,15 +44,19 @@ SOFTWARE.
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -90,6 +96,16 @@ public:
    }
 
    [[nodiscard]] bool Secured() const noexcept override { return true; }
+
+   bool Reload() noexcept(false) override {
+      reloaded_.store(true);
+      return true;
+   }
+
+   [[nodiscard]] bool Reloaded() const noexcept { return reloaded_.load(); }
+
+private:
+   std::atomic<bool> reloaded_{false};
 };
 
 bool
@@ -1580,4 +1596,228 @@ TEST_CASE(
      probe.Request("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
    REQUIRE(StatusCodeOf(alive) == 200);
    REQUIRE(BodyOf(alive) == "alive");
+}
+
+namespace {
+
+/** @brief Unique temporary directory removed when the guard goes out of scope. */
+struct TempDirectory {
+   std::filesystem::path path_{};
+   explicit TempDirectory(std::string_view prefix) {
+      auto const token = RandomTokenHex(8);
+      path_ = std::filesystem::temp_directory_path() / (std::string{prefix} + "-" + token);
+      std::filesystem::create_directories(path_);
+   }
+   ~TempDirectory() {
+      std::error_code error{};
+      std::filesystem::remove_all(path_, error);
+   }
+};
+
+std::string
+ReadFile(std::string const& path) {
+   std::ifstream file{path, std::ios::binary};
+   return std::string{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
+}
+
+}  // namespace
+
+TEST_CASE("RotatingLogSink rotates files and bounds their count", "[security]") {
+   TempDirectory const directory{"vfrnav-log"};
+   auto const          log_path = (directory.path_ / "access.log").string();
+
+   RotatingLogSink sink{log_path, 120, 2};
+   REQUIRE(sink.Healthy());
+   REQUIRE(sink.Path() == log_path);
+
+   for (int i = 0; i < 12; ++i) {
+      sink.Write("line-" + std::to_string(i) + "-" + std::string(30, 'x'));
+   }
+
+   REQUIRE(sink.Healthy());
+   REQUIRE(sink.Rotations() >= 1);
+   REQUIRE(std::filesystem::exists(log_path));
+   REQUIRE(std::filesystem::exists(log_path + ".1"));
+   REQUIRE(std::filesystem::exists(log_path + ".2"));
+   // At most `max_files_` rotated files are kept.
+   REQUIRE_FALSE(std::filesystem::exists(log_path + ".3"));
+
+   // The active file contains the most recent line.
+   auto const active = ReadFile(log_path);
+   REQUIRE(active.find("line-11-") != std::string::npos);
+   REQUIRE(active.size() <= 120);
+
+   // Rotation never splits a line: the oldest kept rotation holds earlier lines, while the oldest
+   // lines were discarded once `max_files_` rotations piled up.
+   auto const rotated = ReadFile(log_path + ".1") + ReadFile(log_path + ".2");
+   REQUIRE(rotated.find("line-3-") != std::string::npos);
+   REQUIRE(rotated.find("line-11-") == std::string::npos);
+   REQUIRE(rotated.find("line-0-") == std::string::npos);
+}
+
+TEST_CASE("The policy writes access records to a rotating log file", "[security]") {
+   TempDirectory const directory{"vfrnav-access"};
+   auto const          log_path = (directory.path_ / "logs" / "access.log").string();
+
+   SecurityOptions options = ProxyOptions();
+   options.log_file_       = log_path;
+   options.log_max_bytes_  = 256;
+   options.log_max_files_  = 3;
+   SecurityPolicy policy{options};
+
+   auto const request = MakeRequest(
+     Method::GET, "/ws?token=" + PROXY_SECRET + "&x=1", {{"X-JSProNet-Auth", PROXY_SECRET}}
+   );
+
+   for (int i = 0; i < 10; ++i) {
+      policy.LogAccess(
+        ExchangeResult{
+          .status_ = Status::OK, .bytes_ = 100, .keep_alive_ = true, .peer_ = "127.0.0.1"
+        },
+        request,
+        "127.0.0.1"
+      );
+   }
+
+   auto const active = ReadFile(log_path);
+   REQUIRE(active.find("\"event\":\"http_access\"") != std::string::npos);
+   REQUIRE(active.find("\"target\":\"/ws?token=[redacted]&x=1\"") != std::string::npos);
+   REQUIRE(active.find(PROXY_SECRET) == std::string::npos);
+   REQUIRE(std::filesystem::exists(log_path + ".1"));
+}
+
+TEST_CASE("TLS reload and version policy", "[security]") {
+   SECTION("ReloadTls delegates to the configured engine") {
+      SecurityOptions options{};
+      options.exposure_      = Exposure::DIRECT;
+      options.allowed_hosts_ = {"vfrnav.example.com"};
+      options.shared_secret_ = PROXY_SECRET;
+      options.port_          = 8443;
+      auto const stub        = std::make_shared<StubTlsEngine>();
+      options.tls_           = stub;
+
+      SecurityPolicy policy{options};
+      REQUIRE(policy.ReloadTls());
+      REQUIRE(stub->Reloaded());
+
+      // A local policy has no TLS engine to reload.
+      SecurityPolicy local{SecurityOptions{}};
+      REQUIRE_FALSE(local.ReloadTls());
+   }
+
+   SECTION("Schannel rejects an unsupported TLS version range") {
+#if defined(JSPRONET_HAS_SCHANNEL) && JSPRONET_HAS_SCHANNEL
+      SchannelServerConfig config{};
+      config.pfx_file_     = "unused-in-this-test.pfx";
+      config.min_protocol_ = "1.0";
+      config.max_protocol_ = "1.2";
+      REQUIRE_THROWS_AS(MakeSchannelTlsEngine(config), TransportError);
+
+      config.min_protocol_ = "1.3";
+      config.max_protocol_ = "1.2";
+      REQUIRE_THROWS_AS(MakeSchannelTlsEngine(config), TransportError);
+#endif
+   }
+}
+
+TEST_CASE(
+  "The in-flight concurrency budget answers 503 when saturated",
+  "[security][integration]"
+) {
+   SecurityOptions options{};
+   options.port_                = 0;
+   options.request_burst_       = 50;
+   options.requests_per_second_ = 50;
+
+   ServerConfig config{};
+   static_cast<void>(Secure(config, options));
+   config.max_in_flight_requests_ = 1;
+
+   auto const server_owner = Server::Create(config);
+   Server&    server       = *server_owner;
+   server.OnRequest([](Server::Request const&) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{300});
+      return HttpResponse::Text(Status::OK, "slow");
+   });
+
+   auto const        running = server.Run();
+   ServerGuard const guard{.server_ = server, .running_ = running};
+   auto const        port = server.Port();
+   REQUIRE(port != 0);
+
+   // First request occupies the single in-flight slot while its handler sleeps.
+   RawConnection first{port};
+   first.Send("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+   std::this_thread::sleep_for(std::chrono::milliseconds{80});
+
+   // Second concurrent request is shed with 503 + Retry-After.
+   RawConnection second{port};
+   auto const    busy =
+     second.Request("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+   REQUIRE(StatusCodeOf(busy) == 503);
+   REQUIRE(HeaderFromWire(busy, "Retry-After") == "1");
+
+   // The first request still completes normally, proving the slot was not leaked.
+   auto const slow = first.ReadResponse();
+   REQUIRE(StatusCodeOf(slow) == 200);
+   REQUIRE(BodyOf(slow) == "slow");
+
+   // Once the handler returned, a new request is admitted again.
+   std::this_thread::sleep_for(std::chrono::milliseconds{50});
+   RawConnection after{port};
+   auto const ok = after.Request("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+   REQUIRE(StatusCodeOf(ok) == 200);
+   REQUIRE(BodyOf(ok) == "slow");
+}
+
+TEST_CASE("PROXY protocol v1 supplies the client address", "[security][integration]") {
+   SecurityOptions options{};
+   options.port_                = 0;
+   options.request_burst_       = 100;
+   options.requests_per_second_ = 100;
+
+   ServerConfig config{};
+   static_cast<void>(Secure(config, options));
+   config.proxy_protocol_ = true;
+
+   auto const server_owner = Server::Create(config);
+   Server&    server       = *server_owner;
+   server.OnRequest([](Server::Request const& request) {
+      return HttpResponse::Text(Status::OK, std::string{request.Peer()});
+   });
+
+   auto const        running = server.Run();
+   ServerGuard const guard{.server_ = server, .running_ = running};
+   auto const        port = server.Port();
+   REQUIRE(port != 0);
+
+   RawConnection proxied{port};
+   auto const    response = proxied.Request(
+     "PROXY TCP4 203.0.113.7 127.0.0.1 12345 48578\r\n"
+     "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+   );
+   REQUIRE(StatusCodeOf(response) == 200);
+   REQUIRE(BodyOf(response) == "203.0.113.7");
+
+   // IPv6 source as well.
+   RawConnection proxied_v6{port};
+   auto const    response_v6 = proxied_v6.Request(
+     "PROXY TCP6 2001:db8::1 ::1 12345 48578\r\n"
+     "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+   );
+   REQUIRE(StatusCodeOf(response_v6) == 200);
+   REQUIRE(BodyOf(response_v6) == "2001:db8::1");
+
+   // A connection that does not start with a valid PROXY header is refused.
+   RawConnection invalid{port};
+   auto const    refused =
+     invalid.Request("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+   REQUIRE(StatusCodeOf(refused) == 400);
+
+   RawConnection invalid_port{port};
+   auto const    refused_port = invalid_port.Request(
+     "PROXY TCP4 203.0.113.7 127.0.0.1 notaport 48578\r\n"
+     "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+   );
+   REQUIRE(StatusCodeOf(refused_port) == 400);
 }

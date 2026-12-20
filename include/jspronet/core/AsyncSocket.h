@@ -129,6 +129,9 @@ public:
     */
    void Stop();
 
+   /** @brief Application protocol negotiated by TLS (ALPN), or empty when none/plain. */
+   [[nodiscard]] std::string_view NegotiatedProtocol() const noexcept;
+
 private:
    /**
     * @brief Construct from an existing transport, bypassing the plain-socket path.

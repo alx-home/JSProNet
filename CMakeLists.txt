@@ -574,7 +574,7 @@ if(JSPRONET_BUILD_FUZZERS)
     if(JSPRONET_HAS_LIBFUZZER)
         # One executable per harness. They are not registered with CTest: a fuzzer runs for as long
         # as it is told to, which does not fit a test runner, and the CI job drives them directly.
-        foreach(harness FuzzHttpRequestParser FuzzWebSocketHandshake FuzzWebSocketProtocol)
+        foreach(harness FuzzHttpRequestParser FuzzWebSocketHandshake FuzzWebSocketProtocol FuzzSecurityParsers)
             add_executable(${harness} fuzz/${harness}.cpp)
             target_link_libraries(${harness} PRIVATE JSProNet)
             target_compile_options(${harness} PRIVATE -fsanitize=fuzzer,address,undefined -g)

@@ -35,6 +35,7 @@ SOFTWARE.
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -129,6 +130,57 @@ enum class Exposure : std::uint8_t {
 /** @brief Connection ceiling and shedding policy for an internet-facing listener. */
 [[nodiscard]] ConnectionPolicy HardenedPolicy() noexcept;
 
+/**
+ * @brief Append-only access-log file with size-based rotation.
+ *
+ * Lines are written to `path`. When the file would exceed `max_bytes_`, the current file is
+ * renamed to `path.1`, older rotations shift up to `path.<max_files_>`, and the oldest is removed.
+ * Thread-safe. A failure to open or rotate never throws: `Healthy()` turns false and lines are
+ * dropped, so logging cannot take the server down.
+ */
+class RotatingLogSink {
+public:
+   /**
+    * @param path      Log file path; parent directories are created.
+    * @param max_bytes Rotate when a write would take the file past this size (0 disables rotation).
+    * @param max_files Number of rotated files kept alongside the active one (0 keeps none).
+    */
+   explicit RotatingLogSink(
+     std::string path,
+     std::size_t max_bytes = 10 * 1024 * 1024,
+     std::size_t max_files = 5
+   ) noexcept(false);
+   ~RotatingLogSink();
+
+   RotatingLogSink(RotatingLogSink const&)            = delete;
+   RotatingLogSink& operator=(RotatingLogSink const&) = delete;
+
+   /** @brief Append one line (a trailing newline is added). */
+   void Write(std::string_view line) noexcept;
+
+   /** @brief Flush buffered data to disk. */
+   void Flush() noexcept;
+
+   [[nodiscard]] std::string const& Path() const noexcept { return path_; }
+   /** @brief Number of rotations performed since construction. */
+   [[nodiscard]] std::size_t Rotations() const noexcept;
+   /** @brief Whether the active file is open and accepting writes. */
+   [[nodiscard]] bool Healthy() const noexcept;
+
+private:
+   bool RotateLocked() noexcept;
+
+   std::string        path_;
+   std::string        temporary_;
+   std::size_t        max_bytes_{};
+   std::size_t        max_files_{};
+   mutable std::mutex mutex_;
+   std::ofstream      file_{};
+   std::size_t        size_{0};
+   std::size_t        rotations_{0};
+   bool               healthy_{false};
+};
+
 /** @brief Deployment options consumed by `SecurityPolicy` and `Secure`. */
 struct SecurityOptions {
    /** @brief Profile; defaults to `LOCAL`. */
@@ -190,6 +242,12 @@ struct SecurityOptions {
    std::size_t max_banned_clients_{1024};
    /** @brief Whether the policy emits structured JSON access log lines. */
    bool log_access_{true};
+   /** @brief Optional access-log file path; empty writes to `stderr` or the installed sink. */
+   std::string log_file_{};
+   /** @brief Rotate the access-log file when a write would exceed this size (0 disables). */
+   std::size_t log_max_bytes_{10 * 1024 * 1024};
+   /** @brief Number of rotated access-log files kept. */
+   std::size_t log_max_files_{5};
    /** @brief Send `Cache-Control: no-store` on every response. */
    bool no_store_{true};
    /** @brief Bound port, used to derive the allowed browser origins. */
@@ -229,6 +287,15 @@ public:
    [[nodiscard]] bool IsTls() const noexcept {
       return options_.tls_ != nullptr && options_.tls_->Secured();
    }
+
+   /**
+    * @brief Reload certificate/key material on the configured TLS engine.
+    *
+    * @return True when new material was loaded; false when no reloadable engine is configured.
+    *
+    * @throws std::exception when the reload fails (the previous material stays active).
+    */
+   bool ReloadTls() noexcept(false) { return options_.tls_ != nullptr && options_.tls_->Reload(); }
    /** @brief Whether every request must present the secret or a session (`REVERSE_PROXY`/`DIRECT`).
     */
    [[nodiscard]] bool RequiresSecret() const noexcept {
@@ -459,6 +526,7 @@ private:
    mutable std::mutex                                         secret_mutex_;
    mutable std::mutex                                         log_mutex_;
    std::function<void(std::string_view)>                      log_sink_{};
+   std::shared_ptr<RotatingLogSink>                           file_sink_{};
    mutable std::atomic<std::uint64_t>                         requests_allowed_{0};
    mutable std::atomic<std::uint64_t>                         auth_failures_total_{0};
    mutable std::atomic<std::uint64_t>                         origin_refusals_{0};
