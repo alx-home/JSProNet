@@ -110,7 +110,7 @@ jobs:
             | tee coverage/summary.txt
 
       - name: Upload coverage artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: jspronet-coverage
           if-no-files-found: error
@@ -315,7 +315,7 @@ jobs:
           test -n "$(ls -A release-artifacts)"
 
       - name: Upload release library artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: jspronet-release-linux-gcc
           path: release-artifacts/
@@ -377,7 +377,7 @@ jobs:
           test -n "$(ls -A release-artifacts)"
 
       - name: Upload release library artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: jspronet-release-linux-clang
           path: release-artifacts/
@@ -476,7 +476,7 @@ jobs:
         shell: cmd
 
       - name: Upload Windows release artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: jspronet-release-windows-clang-cl
           path: release-artifacts-windows/
@@ -630,7 +630,7 @@ jobs:
         shell: cmd
 
       - name: Upload Windows release artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: jspronet-release-windows-msvc
           path: release-artifacts-msvc/
