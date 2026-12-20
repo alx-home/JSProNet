@@ -58,19 +58,99 @@ using ssize_t = SSIZE_T;
 #   include <nghttp2/nghttp2.h>
 
 #   include <array>
+#   include <bit>
+#   include <chrono>
 #   include <condition_variable>
+#   include <cstddef>
+#   include <cstdint>
+#   include <cstring>
+#   include <functional>
 #   include <map>
+#   include <memory>
 #   include <mutex>
 #   include <optional>
-#   include <chrono>
-#   include <cstring>
 #   include <set>
+#   include <span>
 #   include <string>
+#   include <string_view>
+#   include <utility>
 #   include <vector>
 
 namespace {
 
 using namespace std::chrono_literals;
+
+constexpr std::chrono::seconds      SHORT_WAIT{5};
+constexpr std::chrono::seconds      LONG_WAIT{10};
+constexpr std::chrono::seconds      DRAIN_WAIT{2};
+constexpr std::chrono::milliseconds POLL_SLEEP{1};
+constexpr std::size_t               READ_CHUNK_BYTES               = 4096;
+constexpr std::size_t               EXCHANGE_CHUNK_BYTES           = 8192;
+constexpr std::size_t               COMPRESS_BODY_BYTES            = 8192;
+constexpr std::size_t               LARGE_POST_BYTES               = 40'000;
+constexpr std::size_t               SMALL_BODY_LIMIT               = 64;
+constexpr std::size_t               OVER_LIMIT_POST_BYTES          = 4096;
+constexpr std::size_t               HEADER_LIMIT_BYTES             = 256;
+constexpr std::size_t               PADDING_HEADER_BYTES           = 1024;
+constexpr std::size_t               FRAME_HEADER_BYTES             = 9;
+constexpr std::size_t               SETTINGS_FRAME_BYTES           = 9;
+constexpr std::size_t               HEADERS_BLOCK_BYTES            = 14;
+constexpr std::uint8_t              H2_TYPE_DATA                   = 0x00;
+constexpr std::uint8_t              H2_TYPE_HEADERS                = 0x01;
+constexpr std::uint8_t              H2_TYPE_RST_STREAM             = 0x03;
+constexpr std::uint8_t              H2_TYPE_SETTINGS               = 0x04;
+constexpr std::uint8_t              H2_TYPE_GOAWAY                 = 0x07;
+constexpr std::uint8_t              H2_FLAG_END_STREAM             = 0x01;
+constexpr std::uint8_t              H2_FLAG_END_HEADERS            = 0x04;
+constexpr std::uint8_t              H2_FLAG_END_STREAM_END_HEADERS = 0x05;
+constexpr std::uint8_t              H2_ERROR_PROTOCOL_ERROR        = 0x01;
+constexpr std::uint8_t              H2_ERROR_STREAM_CLOSED         = 0x05;
+constexpr std::uint32_t             BYTE_MASK                      = 0xFFU;
+constexpr std::uint32_t             FRAME_LENGTH_MASK              = 0xFFFFFFU;
+constexpr unsigned                  BITS_PER_BYTE                  = 8;
+constexpr std::size_t               GOAWAY_ERROR_OFFSET            = 4;
+constexpr std::size_t               GOAWAY_ERROR_BYTES             = 4;
+constexpr std::uint32_t             H2_STREAM_ID_MASK              = 0x7FFFFFFFU;
+constexpr std::uint32_t             FIRST_REQUEST_STREAM_ID        = 1;
+constexpr std::uint32_t             THIRD_REQUEST_STREAM_ID        = 3;
+constexpr std::uint32_t             FIFTH_REQUEST_STREAM_ID        = 5;
+constexpr std::size_t               MAX_CONCURRENT_STREAM_THREADS  = 4;
+constexpr std::size_t               CLIENT_STREAM_COUNT            = 3;
+
+/** @brief View a pointer as a pointer to another byte type without `reinterpret_cast`. */
+template <typename T, typename U>
+[[nodiscard]] T*
+BytePtr(U* pointer) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(pointer);
+   return std::bit_cast<T*>(raw);
+}
+
+/** @brief View an IPv4 socket address as the generic `sockaddr` the socket API takes. */
+sockaddr*
+SockAddr(sockaddr_in& address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(&address);
+   return std::bit_cast<sockaddr*>(raw);
+}
+
+/** @brief Read a big-endian unsigned integer from @p bytes. */
+std::uint32_t
+BigEndianValue(std::span<char const> bytes) noexcept {
+   std::uint32_t value = 0;
+   for (auto const byte : bytes) {
+      value = (value << BITS_PER_BYTE) | static_cast<unsigned char>(byte);
+   }
+   return value;
+}
+
+/** @brief Append @p value as a big-endian integer of @p BYTES bytes to @p out. */
+template <std::size_t BYTES>
+void
+AppendBigEndian(std::string& out, std::uint32_t value) {
+   for (std::size_t i = 0; i < BYTES; ++i) {
+      auto const shift = static_cast<unsigned>(BITS_PER_BYTE * (BYTES - 1 - i));
+      out.push_back(static_cast<char>((value >> shift) & BYTE_MASK));
+   }
+}
 
 /** @brief The client half of the exchange: an nghttp2 client session plus what it received. */
 class Client {
@@ -96,6 +176,8 @@ public:
 
    Client(Client const&)            = delete;
    Client& operator=(Client const&) = delete;
+   Client(Client&&)                 = delete;
+   Client& operator=(Client&&)      = delete;
 
    /** @brief Queue a request for a path. */
    void Get(
@@ -123,23 +205,31 @@ public:
       std::vector<nghttp2_nv> views{};
       for (auto& [name, value] : storage) {
          nghttp2_nv view{};
-         view.name     = reinterpret_cast<std::uint8_t*>(name.data());
-         view.value    = reinterpret_cast<std::uint8_t*>(value.data());
+         view.name     = BytePtr<std::uint8_t>(name.data());
+         view.value    = BytePtr<std::uint8_t>(value.data());
          view.namelen  = name.size();
          view.valuelen = value.size();
          view.flags    = NGHTTP2_NV_FLAG_NONE;
          views.push_back(view);
       }
 
-      // The body, if any, is owned by the session until the provider reports EOF, so it is leaked
-      // into it deliberately and released by `ReadRequestBody`.
-      auto* provider          = new nghttp2_data_provider{};
-      provider->read_callback = body.empty() ? &NoBody : &ReadRequestBody;
-      provider->source.ptr = body.empty() ? nullptr : new RequestBody{.body_ = body, .offset_ = 0};
+      // The body, if any, is owned by the session until the provider reports EOF. `state` keeps it
+      // alive until the submission succeeded, then releases it into the session.
+      auto                         provider = std::make_unique<nghttp2_data_provider>();
+      std::unique_ptr<RequestBody> state{};
+      provider->read_callback = &NoBody;
+      if (!body.empty()) {
+         provider->read_callback = &ReadRequestBody;
+         state                   = std::make_unique<RequestBody>(RequestBody{.body_ = body});
+         provider->source.ptr    = state.get();
+      }
 
       stream_id_ =
-        nghttp2_submit_request(session_, nullptr, views.data(), views.size(), provider, this);
+        nghttp2_submit_request(session_, nullptr, views.data(), views.size(), provider.get(), this);
       REQUIRE(stream_id_ > 0);
+      if (state) {
+         [[maybe_unused]] auto* const released = state.release();
+      }
    }
 
    /** @brief Identifier of the most recently queued request stream. */
@@ -166,7 +256,7 @@ public:
          if (written <= 0 || buffer == nullptr) {
             break;
          }
-         output.append(reinterpret_cast<char const*>(buffer), static_cast<std::size_t>(written));
+         output.append(BytePtr<char const>(buffer), static_cast<std::size_t>(written));
       }
 
       return output;
@@ -174,9 +264,9 @@ public:
 
    /** @brief Feed bytes from the server. */
    void Consume(std::string_view data) {
-      auto const consumed = nghttp2_session_mem_recv(
-        session_, reinterpret_cast<std::uint8_t const*>(data.data()), data.size()
-      );
+      auto const bytes = std::span{data};
+      auto const consumed =
+        nghttp2_session_mem_recv(session_, BytePtr<std::uint8_t const>(bytes.data()), data.size());
       REQUIRE(consumed >= 0);
    }
 
@@ -217,13 +307,14 @@ private:
       auto const take      = std::min(length, remaining);
 
       if (take > 0) {
-         std::memcpy(buffer, state.body_.data() + state.offset_, take);
+         auto const slice = std::span{state.body_}.subspan(state.offset_, take);
+         std::memcpy(buffer, slice.data(), take);
          state.offset_ += take;
       }
 
       if (state.offset_ >= state.body_.size()) {
          *data_flags |= NGHTTP2_DATA_FLAG_EOF;
-         delete &state;
+         auto const owned = std::unique_ptr<RequestBody>{&state};
       }
 
       return static_cast<nghttp2_ssize>(take);
@@ -254,13 +345,13 @@ private:
      void* user_data
    ) {
       auto&      self  = *static_cast<Client*>(user_data);
-      auto const field = std::string_view{reinterpret_cast<char const*>(name), namelen};
+      auto const field = std::string_view{BytePtr<char const>(name), namelen};
 
       if (field == ":status") {
-         self.status_.assign(reinterpret_cast<char const*>(value), valuelen);
+         self.status_.assign(BytePtr<char const>(value), valuelen);
       } else if (field.empty() || field.front() != ':') {
          self.headers_.emplace_back(
-           std::string{field}, std::string{reinterpret_cast<char const*>(value), valuelen}
+           std::string{field}, std::string{BytePtr<char const>(value), valuelen}
          );
       }
 
@@ -276,8 +367,8 @@ private:
      void*               user_data
    ) {
       auto& self = *static_cast<Client*>(user_data);
-      self.body_.append(reinterpret_cast<char const*>(data), length);
-      self.stream_bodies_[stream_id].append(reinterpret_cast<char const*>(data), length);
+      self.body_.append(BytePtr<char const>(data), length);
+      self.stream_bodies_[stream_id].append(BytePtr<char const>(data), length);
 
       return 0;
    }
@@ -338,7 +429,7 @@ Connect(transport::Server& server) {
 
    auto const socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
    REQUIRE(transport::SocketPlatform::Valid(socket));
-   REQUIRE(connect(socket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   REQUIRE(connect(socket, SockAddr(address), sizeof(address)) == 0);
    transport::SocketPlatform::Nonblocking(socket);
 
    return socket;
@@ -347,15 +438,17 @@ Connect(transport::Server& server) {
 /** @brief Send everything, waiting out a full send buffer rather than dropping bytes. */
 void
 SendAll(transport::NativeSocket socket, std::string_view data) {
-   auto const  deadline = std::chrono::steady_clock::now() + 10s;
+   auto const  bytes    = std::span{data};
+   auto const  deadline = std::chrono::steady_clock::now() + LONG_WAIT;
    std::size_t sent     = 0;
 
-   while (sent < data.size() && std::chrono::steady_clock::now() < deadline) {
-      auto const count = send(socket, data.data() + sent, static_cast<int>(data.size() - sent), 0);
+   while (sent < bytes.size() && std::chrono::steady_clock::now() < deadline) {
+      auto const count =
+        send(socket, bytes.subspan(sent).data(), static_cast<int>(bytes.size() - sent), 0);
       if (count > 0) {
          sent += static_cast<std::size_t>(count);
       } else {
-         std::this_thread::sleep_for(1ms);
+         std::this_thread::sleep_for(POLL_SLEEP);
       }
    }
 
@@ -371,16 +464,12 @@ MakeHttp2Frame(
   std::string_view payload
 ) {
    std::string bytes{};
-   bytes.reserve(9 + payload.size());
-   bytes.push_back(static_cast<char>((payload.size() >> 16) & 0xFF));
-   bytes.push_back(static_cast<char>((payload.size() >> 8) & 0xFF));
-   bytes.push_back(static_cast<char>(payload.size() & 0xFF));
+   bytes.reserve(FRAME_HEADER_BYTES + payload.size());
+   auto const length = static_cast<std::uint32_t>(payload.size());
+   AppendBigEndian<3>(bytes, length & FRAME_LENGTH_MASK);
    bytes.push_back(static_cast<char>(type));
    bytes.push_back(static_cast<char>(flags));
-   bytes.push_back(static_cast<char>((stream_id >> 24) & 0xFF));
-   bytes.push_back(static_cast<char>((stream_id >> 16) & 0xFF));
-   bytes.push_back(static_cast<char>((stream_id >> 8) & 0xFF));
-   bytes.push_back(static_cast<char>(stream_id & 0xFF));
+   AppendBigEndian<4>(bytes, stream_id & H2_STREAM_ID_MASK);
    bytes.append(payload);
    return bytes;
 }
@@ -388,25 +477,23 @@ MakeHttp2Frame(
 /** @brief Whether the byte stream contains a GOAWAY frame carrying @p expected as error code. */
 bool
 HasGoawayError(std::string_view bytes, std::uint32_t expected) noexcept {
+   auto const  view   = std::span{bytes};
    std::size_t offset = 0;
-   while (offset + 9 <= bytes.size()) {
-      auto const length =
-        (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[offset])) << 16)
-        | (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[offset + 1])) << 8)
-        | static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[offset + 2]));
-      auto const type = static_cast<unsigned char>(bytes[offset + 3]);
-      if (offset + 9 + length > bytes.size()) {
+   while (offset + FRAME_HEADER_BYTES <= view.size()) {
+      auto const header = view.subspan(offset, FRAME_HEADER_BYTES);
+      auto const length = BigEndianValue(header.subspan(0, 3));
+      auto const type   = static_cast<unsigned char>(header.subspan(3).front());
+      auto const total  = FRAME_HEADER_BYTES + static_cast<std::size_t>(length);
+      if (offset + total > view.size()) {
          return false;
       }
-      if (type == 0x07 && length >= 8) {
+      if (type == H2_TYPE_GOAWAY && length >= GOAWAY_ERROR_OFFSET + GOAWAY_ERROR_BYTES) {
+         auto const payload = view.subspan(offset + FRAME_HEADER_BYTES, length);
          auto const error =
-           (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[offset + 13])) << 24)
-           | (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[offset + 14])) << 16)
-           | (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[offset + 15])) << 8)
-           | static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[offset + 16]));
+           BigEndianValue(payload.subspan(GOAWAY_ERROR_OFFSET, GOAWAY_ERROR_BYTES));
          return error == expected;
       }
-      offset += 9 + length;
+      offset += total;
    }
 
    return false;
@@ -415,16 +502,16 @@ HasGoawayError(std::string_view bytes, std::uint32_t expected) noexcept {
 /** @brief Read until @p needle shows up in the received bytes, or the deadline expires. */
 std::string
 ReadUntilContains(transport::NativeSocket socket, std::string_view needle) {
-   std::string            seen{};
-   std::array<char, 4096> buffer{};
-   auto const             deadline = std::chrono::steady_clock::now() + 5s;
+   std::string                        seen{};
+   std::array<char, READ_CHUNK_BYTES> buffer{};
+   auto const                         deadline = std::chrono::steady_clock::now() + SHORT_WAIT;
 
    while (seen.find(needle) == std::string::npos && std::chrono::steady_clock::now() < deadline) {
       auto const count = recv(socket, buffer.data(), static_cast<int>(buffer.size()), 0);
       if (count > 0) {
          seen.append(buffer.data(), static_cast<std::size_t>(count));
       } else {
-         std::this_thread::sleep_for(1ms);
+         std::this_thread::sleep_for(POLL_SLEEP);
       }
    }
 
@@ -435,9 +522,9 @@ ReadUntilContains(transport::NativeSocket socket, std::string_view needle) {
  */
 std::string
 ReadUntilClosed(transport::NativeSocket socket) {
-   std::string            seen{};
-   std::array<char, 4096> buffer{};
-   auto const             deadline = std::chrono::steady_clock::now() + 5s;
+   std::string                        seen{};
+   std::array<char, READ_CHUNK_BYTES> buffer{};
+   auto const                         deadline = std::chrono::steady_clock::now() + SHORT_WAIT;
 
    while (std::chrono::steady_clock::now() < deadline) {
       auto const count = recv(socket, buffer.data(), static_cast<int>(buffer.size()), 0);
@@ -446,7 +533,7 @@ ReadUntilClosed(transport::NativeSocket socket) {
       } else if (count == 0) {
          break;
       } else {
-         std::this_thread::sleep_for(1ms);
+         std::this_thread::sleep_for(POLL_SLEEP);
       }
    }
 
@@ -476,8 +563,8 @@ RunExchange(
    auto const socket = Connect(server);
    SendAll(socket, client.TakeOutput());
 
-   std::array<char, 8192> buffer{};
-   auto const             deadline = std::chrono::steady_clock::now() + 10s;
+   std::array<char, EXCHANGE_CHUNK_BYTES> buffer{};
+   auto const                             deadline = std::chrono::steady_clock::now() + LONG_WAIT;
 
    while (!done() && std::chrono::steady_clock::now() < deadline) {
       auto const count = recv(socket, buffer.data(), static_cast<int>(buffer.size()), 0);
@@ -490,12 +577,12 @@ RunExchange(
             SendAll(socket, out);
          }
       } else {
-         std::this_thread::sleep_for(1ms);
+         std::this_thread::sleep_for(POLL_SLEEP);
       }
    }
 
    transport::SocketPlatform::Close(socket);
-   REQUIRE(server.Drain(2s) == 0);
+   REQUIRE(server.Drain(DRAIN_WAIT) == 0);
    running.WaitDone();
 
    // Reported before the assertion so a timeout says what did arrive: a stream that was reset looks
@@ -583,7 +670,7 @@ TEST_CASE("HTTP/2 streams of one connection execute in parallel on workers", "[h
    // for it. A server that ran handlers sequentially on the connection would make `/slow` time out.
    transport::ServerConfig config{};
    config.port_    = 0;
-   config.threads_ = 4;
+   config.threads_ = MAX_CONCURRENT_STREAM_THREADS;
 
    std::mutex              gate_mutex{};
    std::condition_variable gate{};
@@ -593,7 +680,7 @@ TEST_CASE("HTTP/2 streams of one connection execute in parallel on workers", "[h
    server->OnRequest([&](transport::Server::Request const& request) {
       if (request.Target() == "/slow") {
          std::unique_lock lock{gate_mutex};
-         bool const       parallel = gate.wait_for(lock, std::chrono::seconds{5}, [&] {
+         bool const       parallel = gate.wait_for(lock, SHORT_WAIT, [&] {
             return fast_done;
          });
          return transport::HttpResponse::Text(
@@ -643,7 +730,7 @@ TEST_CASE("An HTTP/2 response is compressed like an HTTP/1.1 one", "[http2]") {
    config.port_ = 0;
 
    // Repetitive, and well over the default 1 KiB threshold.
-   std::string const body(8192, 'a');
+   std::string const body(COMPRESS_BODY_BYTES, 'a');
 
    auto server = transport::Server::Create(config);
    server->OnRequest([&body](transport::Server::Request const&) {
@@ -713,7 +800,7 @@ TEST_CASE("An HTTP/2 request body reaches the handler", "[http2]") {
    auto const authority = "localhost:" + std::to_string(server->Port());
 
    // Larger than one 16 KiB frame, so the body genuinely arrives in several DATA frames.
-   auto const body = std::string(40000, 'x');
+   auto const body = std::string(LARGE_POST_BYTES, 'x');
 
    Client client{};
    client.Get("/post", authority, "POST", {}, body);
@@ -731,7 +818,7 @@ TEST_CASE("An HTTP/2 body over the limit is refused without being buffered", "[h
    // has to happen as the data arrives: a limit checked after the body is complete is not a limit.
    transport::ServerConfig config{};
    config.port_               = 0;
-   config.limits_.body_bytes_ = 64;
+   config.limits_.body_bytes_ = SMALL_BODY_LIMIT;
 
    bool handler_called = false;
 
@@ -747,7 +834,7 @@ TEST_CASE("An HTTP/2 body over the limit is refused without being buffered", "[h
    auto const authority = "localhost:" + std::to_string(server->Port());
 
    Client client{};
-   client.Get("/post", authority, "POST", {}, std::string(4096, 'y'));
+   client.Get("/post", authority, "POST", {}, std::string(OVER_LIMIT_POST_BYTES, 'y'));
 
    RunExchange(*server, running, client, [&client] {
       return client.Done();
@@ -763,7 +850,7 @@ TEST_CASE("An HTTP/2 header block over the limit is refused", "[http2]") {
    // stops one stream from spending the whole connection's memory on headers.
    transport::ServerConfig config{};
    config.port_                 = 0;
-   config.limits_.header_bytes_ = 256;
+   config.limits_.header_bytes_ = HEADER_LIMIT_BYTES;
 
    auto server = transport::Server::Create(config);
    server->OnRequest([](transport::Server::Request const&) {
@@ -774,7 +861,7 @@ TEST_CASE("An HTTP/2 header block over the limit is refused", "[http2]") {
    auto const authority = "localhost:" + std::to_string(server->Port());
 
    Client client{};
-   client.Get("/big", authority, "GET", {{"x-padding", std::string(1024, 'p')}});
+   client.Get("/big", authority, "GET", {{"x-padding", std::string(PADDING_HEADER_BYTES, 'p')}});
 
    RunExchange(*server, running, client, [&client] {
       return client.Done();
@@ -868,19 +955,19 @@ TEST_CASE("A malformed HTTP/2 frame closes the connection without a fault", "[ht
 
    // Preface, then a frame header with an invalid type and a length that does not fit it.
    std::string bytes{transport::HTTP2_PREFACE};
-   bytes.append("\x00\x00\x00\xff\xff\xff\xff\xff", 9);
+   bytes.append("\x00\x00\x00\xff\xff\xff\xff\xff", SETTINGS_FRAME_BYTES);
    SendAll(socket, bytes);
 
    // The server must drop the connection on its own, without waiting for a deadline.
    auto const deadline = std::chrono::steady_clock::now() + 5s;
    while (server->Connections() != 0 && std::chrono::steady_clock::now() < deadline) {
-      std::this_thread::sleep_for(1ms);
+      std::this_thread::sleep_for(POLL_SLEEP);
    }
 
    REQUIRE(server->Connections() == 0);
 
    transport::SocketPlatform::Close(socket);
-   REQUIRE(server->Drain(2s) == 0);
+   REQUIRE(server->Drain(DRAIN_WAIT) == 0);
    running.WaitDone();
 }
 
@@ -900,51 +987,42 @@ TEST_CASE("An HTTP/2 stream identifier that goes backwards is a connection error
    auto const running = server->Run();
    auto const socket  = Connect(*server);
 
-   auto const frame =
-     [](std::uint8_t type, std::uint8_t flags, std::uint32_t stream_id, std::string_view payload) {
-        std::string bytes{};
-        bytes.push_back(static_cast<char>((payload.size() >> 16) & 0xFF));
-        bytes.push_back(static_cast<char>((payload.size() >> 8) & 0xFF));
-        bytes.push_back(static_cast<char>(payload.size() & 0xFF));
-        bytes.push_back(static_cast<char>(type));
-        bytes.push_back(static_cast<char>(flags));
-        bytes.push_back(static_cast<char>((stream_id >> 24) & 0xFF));
-        bytes.push_back(static_cast<char>((stream_id >> 16) & 0xFF));
-        bytes.push_back(static_cast<char>((stream_id >> 8) & 0xFF));
-        bytes.push_back(static_cast<char>(stream_id & 0xFF));
-        bytes.append(payload);
-        return bytes;
-     };
-
    // HPACK for GET http://localhost/ using only indexed static-table entries plus a literal
    // :authority, so the test needs no encoder.
-   std::string const headers = std::string{"\x82\x86\x84\x01\x09localhost", 14};
+   std::string const headers = std::string{"\x82\x86\x84\x01\x09localhost", HEADERS_BLOCK_BYTES};
 
    // Preface and an empty SETTINGS frame, then a valid request on stream 5.
    std::string first{transport::HTTP2_PREFACE};
-   first += frame(0x04, 0x00, 0, {});
-   first += frame(0x01, 0x05, 5, headers);
+   first += MakeHttp2Frame(H2_TYPE_SETTINGS, 0, 0, {});
+   first += MakeHttp2Frame(
+     H2_TYPE_HEADERS, H2_FLAG_END_STREAM_END_HEADERS, FIFTH_REQUEST_STREAM_ID, headers
+   );
    SendAll(socket, first);
 
-   std::array<char, 4096> buffer{};
-   std::string            seen{};
-   auto const             response_deadline = std::chrono::steady_clock::now() + 5s;
+   std::array<char, READ_CHUNK_BYTES> buffer{};
+   std::string                        seen{};
+   auto const response_deadline = std::chrono::steady_clock::now() + SHORT_WAIT;
    while (seen.find("ok") == std::string::npos
           && std::chrono::steady_clock::now() < response_deadline) {
       auto const count = recv(socket, buffer.data(), static_cast<int>(buffer.size()), 0);
       if (count > 0) {
          seen.append(buffer.data(), static_cast<std::size_t>(count));
       } else {
-         std::this_thread::sleep_for(1ms);
+         std::this_thread::sleep_for(POLL_SLEEP);
       }
    }
    REQUIRE(seen.find("ok") != std::string::npos);
 
    // Now a new stream whose identifier (3) is smaller than the highest already opened (5).
    seen.clear();
-   SendAll(socket, frame(0x01, 0x05, 3, headers));
+   SendAll(
+     socket,
+     MakeHttp2Frame(
+       H2_TYPE_HEADERS, H2_FLAG_END_STREAM_END_HEADERS, THIRD_REQUEST_STREAM_ID, headers
+     )
+   );
 
-   auto const goaway_deadline = std::chrono::steady_clock::now() + 5s;
+   auto const goaway_deadline = std::chrono::steady_clock::now() + SHORT_WAIT;
    while (std::chrono::steady_clock::now() < goaway_deadline) {
       auto const count = recv(socket, buffer.data(), static_cast<int>(buffer.size()), 0);
       if (count > 0) {
@@ -952,36 +1030,15 @@ TEST_CASE("An HTTP/2 stream identifier that goes backwards is a connection error
       } else if (count == 0) {
          break;
       } else {
-         std::this_thread::sleep_for(1ms);
+         std::this_thread::sleep_for(POLL_SLEEP);
       }
    }
 
-   bool        found_goaway = false;
-   std::size_t offset       = 0;
-   while (offset + 9 <= seen.size()) {
-      auto const length =
-        (static_cast<std::uint32_t>(static_cast<unsigned char>(seen[offset])) << 16)
-        | (static_cast<std::uint32_t>(static_cast<unsigned char>(seen[offset + 1])) << 8)
-        | static_cast<std::uint32_t>(static_cast<unsigned char>(seen[offset + 2]));
-      auto const type = static_cast<unsigned char>(seen[offset + 3]);
-      if (offset + 9 + length > seen.size()) {
-         break;
-      }
-      if (type == 0x07 && length >= 8) {
-         auto const error =
-           (static_cast<std::uint32_t>(static_cast<unsigned char>(seen[offset + 13])) << 24)
-           | (static_cast<std::uint32_t>(static_cast<unsigned char>(seen[offset + 14])) << 16)
-           | (static_cast<std::uint32_t>(static_cast<unsigned char>(seen[offset + 15])) << 8)
-           | static_cast<std::uint32_t>(static_cast<unsigned char>(seen[offset + 16]));
-         found_goaway = error == 0x01;  // PROTOCOL_ERROR
-         break;
-      }
-      offset += 9 + length;
-   }
+   bool const found_goaway = HasGoawayError(seen, H2_ERROR_PROTOCOL_ERROR);
    REQUIRE(found_goaway);
 
    transport::SocketPlatform::Close(socket);
-   REQUIRE(server->Drain(2s) == 0);
+   REQUIRE(server->Drain(DRAIN_WAIT) == 0);
    running.WaitDone();
 }
 
@@ -1000,20 +1057,24 @@ TEST_CASE("An HTTP/2 DATA frame after RST_STREAM is a STREAM_CLOSED connection e
    auto const running = server->Run();
    auto const socket  = Connect(*server);
 
-   std::string const headers = std::string{"\x82\x86\x84\x01\x09localhost", 14};
+   std::string const headers = std::string{"\x82\x86\x84\x01\x09localhost", HEADERS_BLOCK_BYTES};
 
    std::string bytes{transport::HTTP2_PREFACE};
-   bytes += MakeHttp2Frame(0x04, 0x00, 0, {});       // SETTINGS
-   bytes += MakeHttp2Frame(0x01, 0x05, 1, headers);  // HEADERS, END_STREAM | END_HEADERS
-   bytes += MakeHttp2Frame(0x03, 0x00, 1, std::string_view{"\x00\x00\x00\x08", 4});  // RST_STREAM
-   bytes += MakeHttp2Frame(0x00, 0x00, 1, "x");  // DATA on the reset stream
+   bytes += MakeHttp2Frame(H2_TYPE_SETTINGS, 0, 0, {});
+   bytes += MakeHttp2Frame(
+     H2_TYPE_HEADERS, H2_FLAG_END_STREAM_END_HEADERS, FIRST_REQUEST_STREAM_ID, headers
+   );
+   bytes += MakeHttp2Frame(
+     H2_TYPE_RST_STREAM, 0, FIRST_REQUEST_STREAM_ID, std::string_view{"\x00\x00\x00\x08", 4}
+   );
+   bytes += MakeHttp2Frame(H2_TYPE_DATA, 0, FIRST_REQUEST_STREAM_ID, "x");
    SendAll(socket, bytes);
 
    auto const seen = ReadUntilClosed(socket);
-   REQUIRE(HasGoawayError(seen, 0x05));  // STREAM_CLOSED
+   REQUIRE(HasGoawayError(seen, H2_ERROR_STREAM_CLOSED));
 
    transport::SocketPlatform::Close(socket);
-   REQUIRE(server->Drain(2s) == 0);
+   REQUIRE(server->Drain(DRAIN_WAIT) == 0);
    running.WaitDone();
 }
 
@@ -1036,21 +1097,28 @@ TEST_CASE(
    auto const running = server->Run();
    auto const socket  = Connect(*server);
 
-   std::string const headers = std::string{"\x82\x86\x84\x01\x09localhost", 14};
+   std::string const headers = std::string{"\x82\x86\x84\x01\x09localhost", HEADERS_BLOCK_BYTES};
 
    std::string first{transport::HTTP2_PREFACE};
-   first += MakeHttp2Frame(0x04, 0x00, 0, {});
-   first += MakeHttp2Frame(0x01, 0x05, 1, headers);
+   first += MakeHttp2Frame(H2_TYPE_SETTINGS, 0, 0, {});
+   first += MakeHttp2Frame(
+     H2_TYPE_HEADERS, H2_FLAG_END_STREAM_END_HEADERS, FIRST_REQUEST_STREAM_ID, headers
+   );
    SendAll(socket, first);
 
    REQUIRE(ReadUntilContains(socket, "ok").find("ok") != std::string::npos);
 
-   SendAll(socket, MakeHttp2Frame(0x01, 0x05, 1, headers));
+   SendAll(
+     socket,
+     MakeHttp2Frame(
+       H2_TYPE_HEADERS, H2_FLAG_END_STREAM_END_HEADERS, FIRST_REQUEST_STREAM_ID, headers
+     )
+   );
    auto const seen = ReadUntilClosed(socket);
-   REQUIRE(HasGoawayError(seen, 0x05));  // STREAM_CLOSED
+   REQUIRE(HasGoawayError(seen, H2_ERROR_STREAM_CLOSED));
 
    transport::SocketPlatform::Close(socket);
-   REQUIRE(server->Drain(2s) == 0);
+   REQUIRE(server->Drain(DRAIN_WAIT) == 0);
    running.WaitDone();
 }
 
@@ -1073,9 +1141,9 @@ TEST_CASE("HTTP/1.1 still works on a server with HTTP/2 enabled", "[http2]") {
      std::string_view{"GET /plain HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"};
    SendAll(socket, request);
 
-   std::string            seen{};
-   std::array<char, 4096> buffer{};
-   auto const             deadline = std::chrono::steady_clock::now() + 10s;
+   std::string                        seen{};
+   std::array<char, READ_CHUNK_BYTES> buffer{};
+   auto const                         deadline = std::chrono::steady_clock::now() + LONG_WAIT;
 
    while (std::chrono::steady_clock::now() < deadline) {
       auto const count = recv(socket, buffer.data(), static_cast<int>(buffer.size()), 0);
@@ -1085,12 +1153,12 @@ TEST_CASE("HTTP/1.1 still works on a server with HTTP/2 enabled", "[http2]") {
          if (!seen.empty() && seen.ends_with("/plain")) {
             break;
          }
-         std::this_thread::sleep_for(1ms);
+         std::this_thread::sleep_for(POLL_SLEEP);
       }
    }
 
    transport::SocketPlatform::Close(socket);
-   REQUIRE(server->Drain(2s) == 0);
+   REQUIRE(server->Drain(DRAIN_WAIT) == 0);
    running.WaitDone();
 
    REQUIRE(seen.starts_with("HTTP/1.1 200 OK\r\n"));

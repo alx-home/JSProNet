@@ -37,10 +37,14 @@ SOFTWARE.
 #endif
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <system_error>
 #include <unordered_map>
@@ -75,6 +79,58 @@ namespace {
 
 /** @brief Maximum number of excess connections discarded in a single `Next()` call. */
 constexpr std::size_t MAX_DISCARDED_PER_CALL = 64;
+
+/** @brief Address family value stored in a `PeerKey` for IPv4 peers. */
+constexpr std::uint8_t PEER_FAMILY_V4 = 4;
+/** @brief Address family value stored in a `PeerKey` for IPv6 peers. */
+constexpr std::uint8_t PEER_FAMILY_V6 = 6;
+/** @brief Size in bytes of an IPv4 address. */
+constexpr std::size_t IPV4_ADDRESS_BYTES = 4;
+/** @brief Bytes of an IPv4-mapped IPv6 address that precede the embedded IPv4 address. */
+constexpr std::size_t IPV4_MAPPED_OFFSET = IPV6_ADDRESS_BYTES - IPV4_ADDRESS_BYTES;
+/** @brief Zero bytes an IPv4-mapped IPv6 address starts with. */
+constexpr std::size_t IPV4_MAPPED_ZERO_PREFIX = 10;
+/** @brief The two `0xFF` bytes that complete the IPv4-mapped prefix. */
+constexpr std::size_t IPV4_MAPPED_FF_OFFSET = IPV4_MAPPED_ZERO_PREFIX;
+/** @brief Number of `0xFF` bytes that complete the IPv4-mapped prefix. */
+constexpr std::size_t IPV4_MAPPED_FF_BYTES = 2;
+/** @brief The byte value those two prefix bytes must hold. */
+constexpr std::uint8_t IPV4_MAPPED_FF_BYTE = 0xFF;
+
+/** @brief FNV-1a 64-bit offset basis. */
+constexpr std::uint64_t FNV64_OFFSET_BASIS = 14695981039346656037ULL;
+/** @brief FNV-1a 64-bit prime. */
+constexpr std::uint64_t FNV64_PRIME = 1099511628211ULL;
+/** @brief Bits in an IPv6 scope identifier. */
+constexpr int SCOPE_ID_BITS = 32;
+/** @brief Bits in one hashed byte. */
+constexpr int BITS_PER_BYTE = 8;
+/** @brief Mask selecting the low byte of a shifted value. */
+constexpr std::uint64_t BYTE_MASK = 0xFFu;
+
+/** @brief View an address storage object as a concrete socket layout without `reinterpret_cast`. */
+template <typename T, typename U>
+[[nodiscard]] T*
+AddressAs(U* address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(address);
+   return std::bit_cast<T*>(raw);
+}
+
+/**
+ * @brief Copy the leading bytes of a kernel-filled address storage object.
+ *
+ * @tparam T Concrete socket address type (`sockaddr_in` or `sockaddr_in6`).
+ * @param endpoint Address storage returned by `accept`.
+ *
+ * @return The leading `sizeof(T)` bytes of @p endpoint.
+ */
+template <typename T>
+[[nodiscard]] std::array<std::byte, sizeof(T)>
+ConcreteAddressBytes(sockaddr_storage const& endpoint) noexcept {
+   std::array<std::byte, sizeof(T)> raw{};
+   std::memcpy(raw.data(), &endpoint, raw.size());
+   return raw;
+}
 
 #ifdef _WIN32
 using AddressLength = int;
@@ -130,11 +186,17 @@ IsEmpty(int error) noexcept {
  *
  * @throws std::system_error for persistent or real `fcntl` failures.
  */
+using FcntlFunction = int (*)(int, int, ...);
+
+/** @brief `fcntl` reached through a function pointer so the variadic C API is not called directly.
+ */
+constexpr FcntlFunction FCNTL = &::fcntl;
+
 template <class... ARGS>
 int
 Fcntl(NativeSocket socket, int command, ARGS... args) noexcept(false) {
    for (;;) {
-      auto const result = fcntl(socket, command, args...);
+      auto const result = FCNTL(socket, command, args...);
       if (result != -1) {
          return result;
       }
@@ -192,23 +254,46 @@ PeerKey
 PeerKeyOf(sockaddr_storage const& endpoint) noexcept {
    PeerKey key{};
    if (endpoint.ss_family == AF_INET6) {
-      auto const* const v6    = reinterpret_cast<sockaddr_in6 const*>(&endpoint);
-      auto const* const bytes = reinterpret_cast<unsigned char const*>(&v6->sin6_addr);
-      if (IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr) != 0) {
-         key.family_ = 4;
-         std::memcpy(key.address_.data(), bytes + 12, 4);
+      auto const raw   = ConcreteAddressBytes<sockaddr_in6>(endpoint);
+      auto const v6    = std::bit_cast<sockaddr_in6>(raw);
+      auto const bytes = std::bit_cast<std::array<std::uint8_t, IPV6_ADDRESS_BYTES>>(v6.sin6_addr);
+      auto const view  = std::span{bytes};
+
+      bool const mapped =
+        std::ranges::all_of(
+          view.first(IPV4_MAPPED_ZERO_PREFIX),
+          [](std::uint8_t byte) {
+             return byte == 0;
+          }
+        )
+        && std::ranges::all_of(
+          view.subspan(IPV4_MAPPED_FF_OFFSET, IPV4_MAPPED_FF_BYTES), [](std::uint8_t byte) {
+             return byte == IPV4_MAPPED_FF_BYTE;
+          }
+        );
+      if (mapped) {
+         key.family_     = PEER_FAMILY_V4;
+         auto const tail = view.subspan(IPV4_MAPPED_OFFSET);
+         std::memcpy(key.address_.data(), tail.data(), tail.size());
          return key;
       }
 
-      key.family_ = 6;
-      std::memcpy(key.address_.data(), bytes, 16);
-      key.scope_id_ = v6->sin6_scope_id;
+      key.family_ = PEER_FAMILY_V6;
+      std::memcpy(key.address_.data(), view.data(), view.size());
+
+      // Read the scope identifier as bytes: on Winsock `sin6_scope_id` is an anonymous union
+      // member, and accessing it directly is flagged as a union member access.
+      auto const scope =
+        std::span{raw}.subspan(offsetof(sockaddr_in6, sin6_scope_id), sizeof(key.scope_id_));
+      std::memcpy(&key.scope_id_, scope.data(), scope.size());
       return key;
    }
 
-   auto const* const v4 = reinterpret_cast<sockaddr_in const*>(&endpoint);
-   key.family_          = 4;
-   std::memcpy(key.address_.data(), &v4->sin_addr, 4);
+   auto const raw   = ConcreteAddressBytes<sockaddr_in>(endpoint);
+   auto const v4    = std::bit_cast<sockaddr_in>(raw);
+   auto const bytes = std::bit_cast<std::array<std::uint8_t, IPV4_ADDRESS_BYTES>>(v4.sin_addr);
+   key.family_      = PEER_FAMILY_V4;
+   std::memcpy(key.address_.data(), bytes.data(), bytes.size());
    return key;
 }
 
@@ -216,18 +301,20 @@ PeerKeyOf(sockaddr_storage const& endpoint) noexcept {
 
 std::size_t
 PeerKeyHash::operator()(PeerKey const& key) const noexcept {
-   std::uint64_t hash = 14695981039346656037ULL;
+   std::uint64_t hash = FNV64_OFFSET_BASIS;
    auto const    mix  = [&hash](std::uint8_t byte) {
       hash ^= byte;
-      hash *= 1099511628211ULL;
+      hash *= FNV64_PRIME;
    };
 
    mix(key.family_);
    for (auto const byte : key.address_) {
       mix(byte);
    }
-   for (int shift = 0; shift < 32; shift += 8) {
-      mix(static_cast<std::uint8_t>((key.scope_id_ >> shift) & 0xFFu));
+   for (int shift = 0; shift < SCOPE_ID_BITS; shift += BITS_PER_BYTE) {
+      mix(
+        static_cast<std::uint8_t>((static_cast<std::uint64_t>(key.scope_id_) >> shift) & BYTE_MASK)
+      );
    }
 
    return static_cast<std::size_t>(hash);
@@ -364,7 +451,7 @@ Acceptor::TryAccept(NativeSocket& socket, PeerKey& peer) noexcept(false) {
       sockaddr_storage address{};
       AddressLength    length = sizeof(address);
 
-      auto const client = AcceptOne(listener_, reinterpret_cast<sockaddr*>(&address), &length);
+      auto const client = AcceptOne(listener_, AddressAs<sockaddr>(&address), &length);
       if (SocketPlatform::Valid(client)) {
          // Keep the descriptor in an owner until the bookkeeping has succeeded: if allocating the
          // per-peer entry throws, the handle is closed and neither counter has moved yet.

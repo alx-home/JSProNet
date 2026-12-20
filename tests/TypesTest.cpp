@@ -31,6 +31,8 @@ SOFTWARE.
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_tostring.hpp>
 
+#include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <set>
 #include <string>
@@ -55,6 +57,33 @@ StringMaker<std::string_view>::convert(std::string_view value) {
 
 }  // namespace Catch
 #endif
+
+namespace {
+
+constexpr std::size_t   KIB                 = 1024;
+constexpr std::size_t   MIB                 = KIB * KIB;
+constexpr std::size_t   SMALL_HEADER_LIMIT  = 32;
+constexpr unsigned char PRINTABLE_ASCII_MIN = 0x20;
+constexpr unsigned char PRINTABLE_ASCII_MAX = 0x7e;
+constexpr std::uint16_t HTTP_STATUS_MIN     = 100;
+constexpr std::uint16_t HTTP_STATUS_MAX     = 599;
+
+/**
+ * @brief Build an enum from its raw representation, including values with no enumerator.
+ *
+ * @tparam ENUM Enum type to produce.
+ * @tparam RAW Integer type with the same size as @p ENUM.
+ * @param raw Bit pattern of the value.
+ *
+ * @return The enum value with those bits.
+ */
+template <typename ENUM, typename RAW>
+[[nodiscard]] ENUM
+FromRaw(RAW raw) noexcept {
+   return std::bit_cast<ENUM>(raw);
+}
+
+}  // namespace
 
 TEST_CASE("Status codes round-trip and classify", "[transport]") {
    REQUIRE(transport::ToCode(transport::Status::OK) == 200);
@@ -86,7 +115,7 @@ TEST_CASE("Status codes round-trip and classify", "[transport]") {
    SECTION("an out-of-range status has no phrase") {
       // The switch covers every enumerator; the trailing fallback keeps a value that was never
       // meant to exist - a cast from an int, a corrupted field - from reading past the table.
-      REQUIRE(transport::ReasonPhrase(static_cast<transport::Status>(999)) == "Unknown");
+      REQUIRE(transport::ReasonPhrase(FromRaw<transport::Status>(std::uint16_t{999})) == "Unknown");
    }
 }
 
@@ -100,7 +129,9 @@ TEST_CASE("Methods map to and from their wire tokens", "[transport]") {
    REQUIRE(transport::MethodFromName("BREW") == transport::Method::UNKNOWN);
    REQUIRE(transport::MethodName(transport::Method::UNKNOWN).empty());
    // Out of range: an unnamed method has no token, and the table must not be overrun.
-   REQUIRE(transport::MethodName(static_cast<transport::Method>(999)).empty());
+   REQUIRE(
+     transport::MethodName(FromRaw<transport::Method>(static_cast<std::uint8_t>(999))).empty()
+   );
 
    SECTION("every named method round-trips") {
       for (std::uint8_t raw = 0; raw < static_cast<std::uint8_t>(transport::Method::UNKNOWN);
@@ -116,7 +147,9 @@ TEST_CASE("Header names are lowercase and comparable without case", "[transport]
    REQUIRE(transport::HeaderName(transport::Header::SEC_WEB_SOCKET_KEY) == "sec-websocket-key");
    REQUIRE(transport::HeaderName(transport::Header::COUNT).empty());
    // Out of range: nothing names it, and the table must not be read past its end.
-   REQUIRE(transport::HeaderName(static_cast<transport::Header>(999)).empty());
+   REQUIRE(
+     transport::HeaderName(FromRaw<transport::Header>(static_cast<std::uint8_t>(999))).empty()
+   );
 
    REQUIRE(transport::EqualsAsciiNoCase("Content-Length", "content-length"));
    REQUIRE(transport::EqualsAsciiNoCase("UPGRADE", "upgrade"));
@@ -131,7 +164,8 @@ TEST_CASE("Byte limits report remaining room", "[transport]") {
    REQUIRE(limit.Remaining(1024) == 0);
    REQUIRE(limit.Remaining(2048) == 0);
 
-   transport::ByteLimit const implicit = 8 * 1024;
+   constexpr std::size_t      EIGHT_KIB = 8 * KIB;
+   transport::ByteLimit const implicit  = EIGHT_KIB;
    REQUIRE(implicit.bytes_ == 8192);
 }
 
@@ -158,7 +192,7 @@ TEST_CASE("Transport errors expose a switchable code", "[transport]") {
    SECTION("an out-of-range code is named Unknown") {
       // The switch is exhaustive over the enumerators; the fallback exists so a cast-from-int code
       // produces a readable log line instead of undefined behaviour.
-      auto const unknown = static_cast<transport::ErrorCode>(999);
+      auto const unknown = FromRaw<transport::ErrorCode>(999);
       REQUIRE(transport::ErrorCodeName(unknown) == "Unknown");
    }
 }
@@ -227,7 +261,7 @@ TEST_CASE("Parser limits are configurable per request", "[transport]") {
    }
 
    SECTION("a smaller header limit rejects it as TooLarge") {
-      transport::HttpRequestParser parser{transport::Limits{.header_bytes_ = 32}};
+      transport::HttpRequestParser parser{transport::Limits{.header_bytes_ = SMALL_HEADER_LIMIT}};
       try {
          static_cast<void>(parser.Feed(std::span<char const>{request}));
          FAIL("a 32 byte header limit accepted a larger header block");
@@ -252,7 +286,7 @@ TEST_CASE("Parser limits are configurable per request", "[transport]") {
    SECTION("limits carry their documented defaults") {
       transport::Limits const defaults{};
       REQUIRE(defaults.header_bytes_ == 8192);
-      REQUIRE(defaults.body_bytes_ == 1024 * 1024);
+      REQUIRE(defaults.body_bytes_ == MIB);
       REQUIRE(transport::Limits::Local().body_bytes_ < defaults.body_bytes_);
       REQUIRE(transport::Timeouts::Relaxed().header_ > transport::Timeouts::Default().header_);
       REQUIRE(transport::ConnectionPolicy::Default().max_connections_ == 10'000);
@@ -327,7 +361,7 @@ IsPrintablePhrase(std::string_view text) {
    }
    for (char const character : text) {
       auto const code = static_cast<unsigned char>(character);
-      if (code < 0x20 || code > 0x7e) {
+      if (code < PRINTABLE_ASCII_MIN || code > PRINTABLE_ASCII_MAX) {
          return false;
       }
    }
@@ -379,7 +413,7 @@ TEST_CASE("Every status code has a canonical phrase and round-trips", "[transpor
    std::set<std::string_view> phrases{};
    std::size_t                named = 0;
 
-   for (std::uint16_t code = 100; code <= 599; ++code) {
+   for (std::uint16_t code = HTTP_STATUS_MIN; code <= HTTP_STATUS_MAX; ++code) {
       auto const status = transport::FromCode(code);
       if (!status) {
          continue;

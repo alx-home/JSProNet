@@ -46,6 +46,12 @@ namespace {
 
 using namespace std::chrono_literals;
 
+constexpr std::chrono::seconds      SESSION_TTL_LONG{60};
+constexpr std::chrono::milliseconds SESSION_TTL_SHORT{50};
+constexpr std::chrono::milliseconds EXPIRY_SLEEP{5};
+constexpr std::chrono::milliseconds EVICTION_SLEEP{80};
+constexpr std::uint16_t             SWITCHING_PROTOCOLS_CODE = 101;
+
 transport::HttpResponse
 Ok(std::string body = "ok") {
    return transport::HttpResponse::Text(transport::Status::OK, std::move(body));
@@ -194,9 +200,9 @@ TEST_CASE("Router reports allowed methods and HEAD fallbacks", "[coverage][route
    auto const refuse  = handler(MakeRequest(transport::Method::DEL, "/thing"));
    REQUIRE(refuse.status_ == transport::Status::METHOD_NOT_ALLOWED);
    REQUIRE(refuse.headers_.size() == 2);
-   REQUIRE(refuse.headers_[0].first == "Content-Type");
-   REQUIRE(refuse.headers_[1].first == "Allow");
-   REQUIRE(refuse.headers_[1].second == "GET, POST");
+   REQUIRE(refuse.headers_.at(0).first == "Content-Type");
+   REQUIRE(refuse.headers_.at(1).first == "Allow");
+   REQUIRE(refuse.headers_.at(1).second == "GET, POST");
 
    // An explicit HEAD route wins over the GET route and is reported once in Allow.
    auto const head = router.Match(transport::Method::HEAD, "/head");
@@ -270,12 +276,12 @@ TEST_CASE(
 TEST_CASE("Cookie parsing trims whitespace and skips malformed pairs", "[coverage][cookie]") {
    auto const parsed = transport::ParseCookies("\t a \t= \t1\t ; ; =noname; bare ;\"q\"=\"v\"");
    REQUIRE(parsed.size() == 3);
-   REQUIRE(parsed[0].name_ == "a");
-   REQUIRE(parsed[0].value_ == "1");
-   REQUIRE(parsed[1].name_ == "bare");
-   REQUIRE(parsed[1].value_.empty());
-   REQUIRE(parsed[2].name_ == "\"q\"");
-   REQUIRE(parsed[2].value_ == "v");
+   REQUIRE(parsed.at(0).name_ == "a");
+   REQUIRE(parsed.at(0).value_ == "1");
+   REQUIRE(parsed.at(1).name_ == "bare");
+   REQUIRE(parsed.at(1).value_.empty());
+   REQUIRE(parsed.at(2).name_ == "\"q\"");
+   REQUIRE(parsed.at(2).value_ == "v");
 
    // An empty header and a lone pair exercise the end-of-loop branches.
    REQUIRE(transport::ParseCookies("").empty());
@@ -285,7 +291,7 @@ TEST_CASE("Cookie parsing trims whitespace and skips malformed pairs", "[coverag
    // A single quote character is not a quoted value.
    auto const one = transport::ParseCookies("q=\"");
    REQUIRE(one.size() == 1);
-   REQUIRE(one[0].value_ == "\"");
+   REQUIRE(one.at(0).value_ == "\"");
 }
 
 TEST_CASE("Query decoding handles uppercase hex and truncated escapes", "[coverage][query]") {
@@ -304,7 +310,7 @@ TEST_CASE(
 ) {
    transport::SessionConfig config{};
    config.cookie_name_ = "sid";
-   config.ttl_         = 60s;
+   config.ttl_         = SESSION_TTL_LONG;
    transport::SessionStore store{config};
 
    auto response = Ok();
@@ -325,7 +331,7 @@ TEST_CASE(
 TEST_CASE("Session stores evict, expire and handle unknown cookies", "[coverage][session]") {
    transport::SessionConfig config{};
    config.cookie_name_   = "sid";
-   config.ttl_           = 50ms;
+   config.ttl_           = SESSION_TTL_SHORT;
    config.max_sessions_  = 2;
    config.cookie_secure_ = true;
    config.cookie_path_   = "/app";
@@ -346,7 +352,7 @@ TEST_CASE("Session stores evict, expire and handle unknown cookies", "[coverage]
    auto second_response = Ok();
    auto second          = store.Open("other=1", second_response);
    REQUIRE(second->Id() != first->Id());
-   std::this_thread::sleep_for(5ms);
+   std::this_thread::sleep_for(EXPIRY_SLEEP);
    auto third_response = Ok();
    auto third          = store.Open("", third_response);
    REQUIRE(third->Id() != second->Id());
@@ -361,7 +367,7 @@ TEST_CASE("Session stores evict, expire and handle unknown cookies", "[coverage]
    store.Destroy("", destroy_response);
    REQUIRE(destroy_response.Serialize().find("Max-Age=0") != std::string::npos);
 
-   std::this_thread::sleep_for(80ms);
+   std::this_thread::sleep_for(EVICTION_SLEEP);
    REQUIRE(store.Find("sid=" + second->Id()) == nullptr);
    store.PurgeExpired();
    REQUIRE(store.Count() == 0);
@@ -404,7 +410,7 @@ UpgradeWithExtensions(std::string const& extensions) {
 transport::HttpResponseMessage
 ExtensionResponse(std::string const& extensions) {
    transport::HttpResponseMessage response{};
-   response.status_code_ = 101;
+   response.status_code_ = SWITCHING_PROTOCOLS_CODE;
 
    if (!extensions.empty()) {
       response.headers_ = {{"Sec-WebSocket-Extensions", extensions}};

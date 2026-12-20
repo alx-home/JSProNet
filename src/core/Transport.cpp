@@ -197,7 +197,10 @@ PlainTransport::ReadImpl(std::shared_ptr<PlainTransport> self, std::span<char> b
          // Checked before the receive, not only when the socket would block: a peer trickling one
          // byte per second keeps `recv` succeeding, and a deadline consulted only on the waiting
          // path would never fire for it.
-         if (self->read_deadline_ && self->readiness_.Now() >= *self->read_deadline_) {
+         if (
+           auto const deadline = self->read_deadline_;
+           deadline.has_value() && self->readiness_.Now() >= deadline.value()
+         ) {
             throw TransportError{ErrorCode::TIMEOUT, "Read exceeded its deadline"};
          }
 
@@ -275,11 +278,12 @@ GatherPending(
    std::size_t skip   = offset;
 
    while (cursor < parts.size() && count < pending.size()) {
-      auto const part = parts[cursor].subspan(std::min(skip, parts[cursor].size()));
-      skip            = 0;
+      auto const current = parts.subspan(cursor).front();
+      auto const part    = current.subspan(std::min(skip, current.size()));
+      skip               = 0;
 
       if (!part.empty()) {
-         pending[count] = part;
+         pending.at(count) = part;
          ++count;
       }
 
@@ -310,7 +314,7 @@ AdvanceCursor(
    auto remaining = sent;
 
    while (remaining > 0 && index < parts.size()) {
-      auto const left = parts[index].size() - offset;
+      auto const left = parts.subspan(index).front().size() - offset;
 
       if (remaining < left) {
          offset += remaining;

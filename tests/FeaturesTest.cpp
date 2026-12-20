@@ -70,6 +70,7 @@ SOFTWARE.
 #endif
 
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -95,13 +96,41 @@ namespace {
 
 using namespace std::chrono_literals;
 
+constexpr std::chrono::milliseconds DEFAULT_WAIT_BUDGET{5'000};
+constexpr int                       RAW_SOCKET_TIMEOUT_MS  = 5000;
+constexpr std::size_t               KIB                    = 1024;
+constexpr std::size_t               RAW_CHUNK_BYTES        = 4096;
+constexpr std::size_t               STREAM_BODY_LIMIT      = 512 * KIB;
+constexpr std::size_t               UPLOAD_CHUNK_BYTES     = 7'000;
+constexpr std::size_t               SMALL_STREAM_LIMIT     = 1000;
+constexpr std::size_t               OVERSIZED_CHUNK_BYTES  = 2000;
+constexpr std::int64_t              COOKIE_MAX_AGE_SECONDS = 3600;
+constexpr std::chrono::milliseconds SESSION_TTL{60'000};
+constexpr std::chrono::milliseconds SESSION_SLEEP{10};
+
+/** @brief View a pointer as a pointer to another byte type without `reinterpret_cast`. */
+template <typename T, typename U>
+[[nodiscard]] T*
+BytePtr(U* pointer) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(pointer);
+   return std::bit_cast<T*>(raw);
+}
+
+/** @brief View a socket address as the generic `sockaddr` the socket API takes. */
+template <typename ADDRESS>
+[[nodiscard]] sockaddr*
+SockAddr(ADDRESS& address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(&address);
+   return std::bit_cast<sockaddr*>(raw);
+}
+
 #if (defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS) \
   || (defined(JSPRONET_HAS_SCHANNEL) && JSPRONET_HAS_SCHANNEL)
 using Clock = std::chrono::steady_clock;
 
 template <typename T>
 T
-ValueOf(Promise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
+ValueOf(Promise<T>& promise, std::chrono::milliseconds budget = DEFAULT_WAIT_BUDGET) {
    auto const deadline = Clock::now() + budget;
    while (!promise.Done() && Clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
@@ -119,7 +148,7 @@ ValueOf(Promise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
 
 template <typename T>
 transport::TransportError
-ErrorOf(Promise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
+ErrorOf(Promise<T>& promise, std::chrono::milliseconds budget = DEFAULT_WAIT_BUDGET) {
    auto const deadline = Clock::now() + budget;
    while (!promise.Done() && Clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
@@ -137,10 +166,8 @@ ErrorOf(Promise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
 void
 SetSocketTimeout(transport::NativeSocket socket, int milliseconds) {
 #ifdef _WIN32
-   DWORD timeout = static_cast<DWORD>(milliseconds);
-   setsockopt(
-     socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char const*>(&timeout), sizeof(timeout)
-   );
+   auto const timeout = static_cast<DWORD>(milliseconds);
+   setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, BytePtr<char const>(&timeout), sizeof(timeout));
 #else
    timeval timeout{};
    timeout.tv_sec  = milliseconds / 1000;
@@ -158,7 +185,7 @@ public:
       address.sin_family      = AF_INET;
       address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       address.sin_port        = htons(port);
-      REQUIRE(connect(socket_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(socket_, SockAddr(address), sizeof(address)) == 0);
    }
 
    /** @brief Connect to an IPv6 loopback or literal address. */
@@ -169,7 +196,7 @@ public:
       address.sin6_port   = htons(port);
       auto const text     = std::string{literal};
       REQUIRE(inet_pton(AF_INET6, text.c_str(), &address.sin6_addr) == 1);
-      REQUIRE(connect(socket_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(socket_, SockAddr(address), sizeof(address)) == 0);
    }
 
    ~RawConnection() {
@@ -180,6 +207,8 @@ public:
 
    RawConnection(RawConnection const&)            = delete;
    RawConnection& operator=(RawConnection const&) = delete;
+   RawConnection(RawConnection&&)                 = delete;
+   RawConnection& operator=(RawConnection&&)      = delete;
 
    void Send(std::string_view data) {
       while (!data.empty()) {
@@ -260,12 +289,12 @@ private:
       auto const socket = ::socket(family, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(socket));
       socket_ = socket;
-      SetSocketTimeout(socket_, 5000);
+      SetSocketTimeout(socket_, RAW_SOCKET_TIMEOUT_MS);
    }
 
    void Fill() {
-      std::array<char, 4096> chunk{};
-      auto const             count = recv(socket_, chunk.data(), static_cast<int>(chunk.size()), 0);
+      std::array<char, RAW_CHUNK_BYTES> chunk{};
+      auto const count = recv(socket_, chunk.data(), static_cast<int>(chunk.size()), 0);
       REQUIRE(count > 0);
       buffer_.append(chunk.data(), static_cast<std::size_t>(count));
    }
@@ -275,11 +304,30 @@ private:
 };
 
 struct ServerGuard {
-   transport::Server&   server_;
-   Promise<void> const& running_;
+   transport::Server*   server_;
+   Promise<void> const* running_;
+
+   ServerGuard(transport::Server& server, Promise<void> const& running) noexcept
+      : server_{&server}
+      , running_{&running} {}
+
+   ServerGuard(ServerGuard const&)            = delete;
+   ServerGuard& operator=(ServerGuard const&) = delete;
+   ServerGuard(ServerGuard&&)                 = delete;
+   ServerGuard& operator=(ServerGuard&&)      = delete;
+
    ~ServerGuard() {
-      server_.Stop();
-      running_.WaitDone();
+      try {
+         if (server_ != nullptr) {
+            server_->Stop();
+         }
+         if (running_ != nullptr) {
+            running_->WaitDone();
+         }
+      } catch (...) {
+         // The guard runs during stack unwinding; a shutdown failure must not terminate the test.
+         static_cast<void>(0);
+      }
    }
 };
 
@@ -325,14 +373,14 @@ TEST_CASE("Query strings decode names, values and separators", "[features][query
 
    auto const params = transport::ParseQuery("/search?q=hello+world&lang=en%2DUS&flag&x=1&x=2");
    REQUIRE(params.size() == 5);
-   REQUIRE(params[0].first == "q");
-   REQUIRE(params[0].second == "hello world");
-   REQUIRE(params[1].first == "lang");
-   REQUIRE(params[1].second == "en-US");
-   REQUIRE(params[2].first == "flag");
-   REQUIRE(params[2].second.empty());
-   REQUIRE(params[3].second == "1");
-   REQUIRE(params[4].second == "2");
+   REQUIRE(params.at(0).first == "q");
+   REQUIRE(params.at(0).second == "hello world");
+   REQUIRE(params.at(1).first == "lang");
+   REQUIRE(params.at(1).second == "en-US");
+   REQUIRE(params.at(2).first == "flag");
+   REQUIRE(params.at(2).second.empty());
+   REQUIRE(params.at(3).second == "1");
+   REQUIRE(params.at(4).second == "2");
 
    REQUIRE(transport::QueryValue("/search?q=hello+world", "q") == "hello world");
    REQUIRE_FALSE(transport::QueryValue("/search?q=hello", "missing").has_value());
@@ -463,7 +511,7 @@ TEST_CASE("Cookies serialize attributes and parse request headers", "[features][
    cookie.value_     = "abc123";
    cookie.path_      = "/app";
    cookie.domain_    = "example.com";
-   cookie.max_age_   = 3600;
+   cookie.max_age_   = COOKIE_MAX_AGE_SECONDS;
    cookie.secure_    = true;
    cookie.http_only_ = true;
    cookie.same_site_ = transport::SameSite::LAX;
@@ -482,12 +530,12 @@ TEST_CASE("Cookies serialize attributes and parse request headers", "[features][
 
    auto const parsed = transport::ParseCookies(R"Cookie(a=1; b="two"; ; c = spaced )Cookie");
    REQUIRE(parsed.size() == 3);
-   REQUIRE(parsed[0].name_ == "a");
-   REQUIRE(parsed[0].value_ == "1");
-   REQUIRE(parsed[1].name_ == "b");
-   REQUIRE(parsed[1].value_ == "two");
-   REQUIRE(parsed[2].name_ == "c");
-   REQUIRE(parsed[2].value_ == "spaced");
+   REQUIRE(parsed.at(0).name_ == "a");
+   REQUIRE(parsed.at(0).value_ == "1");
+   REQUIRE(parsed.at(1).name_ == "b");
+   REQUIRE(parsed.at(1).value_ == "two");
+   REQUIRE(parsed.at(2).name_ == "c");
+   REQUIRE(parsed.at(2).value_ == "spaced");
 
    REQUIRE(transport::FindCookie("a=1; b=two", "b") == "two");
    REQUIRE_FALSE(transport::FindCookie("a=1", "b").has_value());
@@ -510,7 +558,7 @@ TEST_CASE(
 ) {
    transport::SessionConfig config{};
    config.cookie_name_ = "sid";
-   config.ttl_         = 60'000ms;
+   config.ttl_         = SESSION_TTL;
    transport::SessionStore store{config};
 
    auto first_response = transport::HttpResponse::Text(transport::Status::OK, "ok");
@@ -567,7 +615,7 @@ TEST_CASE(
    auto short_response = transport::HttpResponse::Text(transport::Status::OK, "ok");
    auto fleeting       = short_store.Open("", short_response);
    REQUIRE(short_store.Count() == 1);
-   std::this_thread::sleep_for(10ms);
+   std::this_thread::sleep_for(SESSION_SLEEP);
    REQUIRE(short_store.Count() == 0);
    short_store.PurgeExpired();
    REQUIRE(short_store.Count() == 0);
@@ -622,7 +670,7 @@ TEST_CASE(
 ) {
    transport::ServerConfig config{};
    config.port_               = 0;
-   config.limits_.body_bytes_ = 512 * 1024;
+   config.limits_.body_bytes_ = STREAM_BODY_LIMIT;
    auto server                = transport::Server::Create(config);
    server->OnRequest([](transport::Server::Request const& request, transport::RequestStream& body) {
       return Promise<transport::HttpResponse>{
@@ -649,8 +697,8 @@ TEST_CASE(
      "POST /upload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: "
      + std::to_string(payload.size()) + "\r\n\r\n"
    );
-   for (std::size_t offset = 0; offset < payload.size(); offset += 7'000) {
-      first.Send(std::string_view{payload}.substr(offset, 7'000));
+   for (std::size_t offset = 0; offset < payload.size(); offset += UPLOAD_CHUNK_BYTES) {
+      first.Send(std::string_view{payload}.substr(offset, UPLOAD_CHUNK_BYTES));
    }
    auto const fixed = first.ReadResponse();
    REQUIRE(fixed.starts_with("HTTP/1.1 200 OK"));
@@ -676,7 +724,7 @@ TEST_CASE(
 ) {
    transport::ServerConfig config{};
    config.port_               = 0;
-   config.limits_.body_bytes_ = 1000;
+   config.limits_.body_bytes_ = SMALL_STREAM_LIMIT;
    auto server                = transport::Server::Create(config);
    server->OnRequest([](transport::Server::Request const& request, transport::RequestStream& body) {
       if (request.Path() == "/early") {
@@ -725,7 +773,7 @@ TEST_CASE(
      "Transfer-Encoding: chunked\r\n\r\n"
      "7d0\r\n"
    );
-   oversized.Send(std::string(2000, 'y') + "\r\n0\r\n\r\n");
+   oversized.Send(std::string(OVERSIZED_CHUNK_BYTES, 'y') + "\r\n0\r\n\r\n");
    auto const too_large = oversized.ReadResponse();
    REQUIRE(too_large.starts_with("HTTP/1.1 413"));
 }
@@ -755,16 +803,22 @@ TEST_CASE("Streaming handlers keep connections alive across requests", "[feature
 #if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
 namespace {
 
+/** @brief Process-wide counter keeping each test's temporary certificate names distinct. */
+std::atomic<int>&
+CertificateCounter() noexcept {
+   static std::shared_ptr<std::atomic<int>> const COUNTER = std::make_shared<std::atomic<int>>(0);
+   return *COUNTER;
+}
+
 struct TestCertificate {
-   std::filesystem::path certificate{};
-   std::filesystem::path private_key{};
+   std::filesystem::path certificate_{};
+   std::filesystem::path private_key_{};
 
    TestCertificate() {
-      static std::atomic<int> counter{0};
-      auto const              directory = std::filesystem::temp_directory_path();
-      auto const              base      = "jspronet-test-" + std::to_string(counter.fetch_add(1));
-      certificate                       = directory / (base + ".crt");
-      private_key                       = directory / (base + ".key");
+      auto const directory = std::filesystem::temp_directory_path();
+      auto const base      = "jspronet-test-" + std::to_string(CertificateCounter().fetch_add(1));
+      certificate_         = directory / (base + ".crt");
+      private_key_         = directory / (base + ".key");
 
       EVP_PKEY* key = EVP_RSA_gen(2048);
       REQUIRE(key != nullptr);
@@ -779,7 +833,13 @@ struct TestCertificate {
       X509_NAME* name = X509_get_subject_name(cert);
       REQUIRE(
         X509_NAME_add_entry_by_txt(
-          name, "CN", MBSTRING_ASC, reinterpret_cast<unsigned char const*>("localhost"), -1, -1, 0
+          name,
+          "CN",
+          MBSTRING_ASC,
+          BytePtr<unsigned char const>(static_cast<char const*>("localhost")),
+          -1,
+          -1,
+          0
         )
         == 1
       );
@@ -801,13 +861,13 @@ struct TestCertificate {
 
       REQUIRE(X509_sign(cert, key, EVP_sha256()) > 0);
 
-      BIO* cert_bio = BIO_new_file(certificate.string().c_str(), "wb");
+      BIO* cert_bio = BIO_new_file(certificate_.string().c_str(), "wb");
       REQUIRE(cert_bio != nullptr);
       REQUIRE(PEM_write_bio_X509(cert_bio, cert) == 1);
       REQUIRE(BIO_flush(cert_bio) == 1);
       BIO_free(cert_bio);
 
-      BIO* key_bio = BIO_new_file(private_key.string().c_str(), "wb");
+      BIO* key_bio = BIO_new_file(private_key_.string().c_str(), "wb");
       REQUIRE(key_bio != nullptr);
       REQUIRE(PEM_write_bio_PrivateKey(key_bio, key, nullptr, nullptr, 0, nullptr, nullptr) == 1);
       REQUIRE(BIO_flush(key_bio) == 1);
@@ -817,10 +877,15 @@ struct TestCertificate {
       EVP_PKEY_free(key);
    }
 
+   TestCertificate(TestCertificate const&)            = delete;
+   TestCertificate& operator=(TestCertificate const&) = delete;
+   TestCertificate(TestCertificate&&)                 = delete;
+   TestCertificate& operator=(TestCertificate&&)      = delete;
+
    ~TestCertificate() {
       std::error_code error{};
-      std::filesystem::remove(certificate, error);
-      std::filesystem::remove(private_key, error);
+      std::filesystem::remove(certificate_, error);
+      std::filesystem::remove(private_key_, error);
    }
 };
 
@@ -834,8 +899,8 @@ TEST_CASE("OpenSSL TLS engines secure HTTPS and WSS connections", "[features][tl
    config.require_same_origin_ = false;
    config.tls_                 = transport::MakeOpenSslTlsEngine(
      transport::OpenSslServerConfig{
-       .certificate_chain_file_ = certificate.certificate.string(),
-       .private_key_file_       = certificate.private_key.string(),
+       .certificate_chain_file_ = certificate.certificate_.string(),
+       .private_key_file_       = certificate.private_key_.string(),
      }
    );
    REQUIRE(config.tls_);
@@ -865,7 +930,7 @@ TEST_CASE("OpenSSL TLS engines secure HTTPS and WSS connections", "[features][tl
 
    transport::HttpClientConfig client_config{};
    client_config.tls_ = transport::MakeOpenSslClientTlsEngine(
-     transport::OpenSslClientConfig{.ca_file_ = certificate.certificate.string()}
+     transport::OpenSslClientConfig{.ca_file_ = certificate.certificate_.string()}
    );
    client_config.enable_http2_ = false;
    transport::HttpClient client{readiness, client_config};
@@ -888,7 +953,7 @@ TEST_CASE("OpenSSL TLS engines secure HTTPS and WSS connections", "[features][tl
 
    transport::WebSocketClientOptions ws_options{};
    ws_options.tls_ = transport::MakeOpenSslClientTlsEngine(
-     transport::OpenSslClientConfig{.ca_file_ = certificate.certificate.string()}
+     transport::OpenSslClientConfig{.ca_file_ = certificate.certificate_.string()}
    );
    auto connecting = transport::WebSocketClient::Connect(
      readiness,
@@ -938,18 +1003,17 @@ constexpr char const* SCHANNEL_TEST_PFX_BASE64 =
   R"TESTPFX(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)TESTPFX";
 
 struct SchannelTestFiles {
-   std::filesystem::path pfx{};
-   std::filesystem::path ca{};
+   std::filesystem::path pfx_{};
+   std::filesystem::path ca_{};
 
    SchannelTestFiles() {
-      static std::atomic<int> counter{0};
-      auto const              dir = std::filesystem::temp_directory_path();
-      auto const base = "jspronet-schannel-test-" + std::to_string(counter.fetch_add(1));
-      pfx             = dir / (base + ".pfx");
-      ca              = dir / (base + ".crt");
+      auto const dir  = std::filesystem::temp_directory_path();
+      auto const base = "jspronet-schannel-test-" + std::to_string(Counter().fetch_add(1));
+      pfx_            = dir / (base + ".pfx");
+      ca_             = dir / (base + ".crt");
 
       {
-         std::ofstream ca_file{ca, std::ios::binary};
+         std::ofstream ca_file{ca_, std::ios::binary};
          REQUIRE(ca_file.good());
          ca_file << SCHANNEL_TEST_CERTIFICATE;
       }
@@ -981,17 +1045,28 @@ struct SchannelTestFiles {
         )
         != FALSE
       );
-      std::ofstream pfx_file{pfx, std::ios::binary};
+      std::ofstream pfx_file{pfx_, std::ios::binary};
       REQUIRE(pfx_file.good());
-      pfx_file.write(
-        reinterpret_cast<char const*>(bytes.data()), static_cast<std::streamsize>(size)
-      );
+      pfx_file.write(BytePtr<char const>(bytes.data()), static_cast<std::streamsize>(size));
    }
+
+   SchannelTestFiles(SchannelTestFiles const&)            = delete;
+   SchannelTestFiles& operator=(SchannelTestFiles const&) = delete;
+   SchannelTestFiles(SchannelTestFiles&&)                 = delete;
+   SchannelTestFiles& operator=(SchannelTestFiles&&)      = delete;
 
    ~SchannelTestFiles() {
       std::error_code error{};
-      std::filesystem::remove(pfx, error);
-      std::filesystem::remove(ca, error);
+      std::filesystem::remove(pfx_, error);
+      std::filesystem::remove(ca_, error);
+   }
+
+private:
+   /** @brief Process-wide counter keeping each test's temporary file names distinct. */
+   static std::atomic<int>& Counter() noexcept {
+      static std::shared_ptr<std::atomic<int>> const COUNTER =
+        std::make_shared<std::atomic<int>>(0);
+      return *COUNTER;
    }
 };
 
@@ -1005,7 +1080,7 @@ TEST_CASE("Schannel TLS engines secure HTTPS and WSS connections", "[features][t
    config.require_same_origin_ = false;
    config.tls_                 = transport::MakeSchannelTlsEngine(
      transport::SchannelServerConfig{
-       .pfx_file_     = files.pfx.string(),
+       .pfx_file_     = files.pfx_.string(),
        .pfx_password_ = "jspronet",
      }
    );
@@ -1036,7 +1111,7 @@ TEST_CASE("Schannel TLS engines secure HTTPS and WSS connections", "[features][t
 
    transport::HttpClientConfig client_config{};
    client_config.tls_ = transport::MakeSchannelClientTlsEngine(
-     transport::SchannelClientConfig{.ca_file_ = files.ca.string()}
+     transport::SchannelClientConfig{.ca_file_ = files.ca_.string()}
    );
    client_config.enable_http2_ = false;
    transport::HttpClient client{readiness, client_config};
@@ -1060,7 +1135,7 @@ TEST_CASE("Schannel TLS engines secure HTTPS and WSS connections", "[features][t
 
    transport::WebSocketClientOptions ws_options{};
    ws_options.tls_ = transport::MakeSchannelClientTlsEngine(
-     transport::SchannelClientConfig{.ca_file_ = files.ca.string()}
+     transport::SchannelClientConfig{.ca_file_ = files.ca_.string()}
    );
    auto connecting = transport::WebSocketClient::Connect(
      readiness,

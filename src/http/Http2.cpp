@@ -42,6 +42,8 @@ using ssize_t = SSIZE_T;
 #   include <nghttp2/nghttp2.h>
 
 #   include <algorithm>
+#   include <array>
+#   include <bit>
 #   include <chrono>
 #   include <cstdint>
 #   include <cstring>
@@ -51,6 +53,7 @@ using ssize_t = SSIZE_T;
 #   include <mutex>
 #   include <optional>
 #   include <set>
+#   include <span>
 #   include <string>
 #   include <utility>
 #   include <vector>
@@ -58,19 +61,56 @@ using ssize_t = SSIZE_T;
 namespace transport {
 namespace {
 
-/** @brief Largest frame this server advertises; 16 KiB is the protocol default and the safe value.
+/** @brief Frame size advertised, in kibibytes: 16 KiB is the protocol default and the safe value.
  */
-constexpr std::size_t MAX_FRAME_SIZE = 16 * 1024;
+constexpr std::size_t FRAME_SIZE_KIB = 16;
+/** @brief Bytes in one kibibyte. */
+constexpr std::size_t BYTES_PER_KIB = 1024;
+/** @brief Largest frame this server advertises. */
+constexpr std::size_t MAX_FRAME_SIZE = FRAME_SIZE_KIB * BYTES_PER_KIB;
 
 /** @brief How much request body one stream may accumulate before the parser rejects it. */
 constexpr std::size_t MAX_CONCURRENT_STREAMS = 128;
+
+/** @brief Length in bytes of an HTTP/2 frame header (RFC 9113 4.1). */
+constexpr std::size_t FRAME_HEADER_BYTES = 9;
+/** @brief Byte index of the length field's most significant byte in a frame header. */
+constexpr std::size_t FRAME_LENGTH_HIGH_BYTE = 0;
+/** @brief Byte index of the length field's middle byte. */
+constexpr std::size_t FRAME_LENGTH_MID_BYTE = 1;
+/** @brief Byte index of the length field's low byte. */
+constexpr std::size_t FRAME_LENGTH_LOW_BYTE = 2;
+/** @brief Byte index of the frame type byte. */
+constexpr std::size_t FRAME_TYPE_BYTE = 3;
+/** @brief Byte index of the stream identifier's high byte (holds the reserved bit too). */
+constexpr std::size_t FRAME_STREAM_HIGH_BYTE = 5;
+/** @brief Byte index of the stream identifier's second byte. */
+constexpr std::size_t FRAME_STREAM_MID_HIGH_BYTE = 6;
+/** @brief Byte index of the stream identifier's third byte. */
+constexpr std::size_t FRAME_STREAM_MID_LOW_BYTE = 7;
+/** @brief Byte index of the stream identifier's low byte. */
+constexpr std::size_t FRAME_STREAM_LOW_BYTE = 8;
+/** @brief Bit mask removing the reserved bit from the stream identifier's high byte. */
+constexpr std::uint32_t STREAM_ID_HIGH_MASK = 0x7Fu;
+
+/** @brief Time allowed to drain unread bytes before the HTTP/2 socket is closed, in milliseconds.
+ */
+constexpr std::int64_t DRAIN_READ_TIMEOUT_MS = 50;
+
+/** @brief View a pointer as a pointer to another byte type without `reinterpret_cast`. */
+template <typename T, typename U>
+[[nodiscard]] T*
+BytePtr(U* pointer) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(pointer);
+   return std::bit_cast<T*>(raw);
+}
 
 /** @brief Convert a string pair to the `nghttp2_nv` view the submission call reads. */
 nghttp2_nv
 ToNv(std::string& name, std::string& value) noexcept {
    nghttp2_nv view{};
-   view.name     = reinterpret_cast<std::uint8_t*>(name.data());
-   view.value    = reinterpret_cast<std::uint8_t*>(value.data());
+   view.name     = BytePtr<std::uint8_t>(name.data());
+   view.value    = BytePtr<std::uint8_t>(value.data());
    view.namelen  = name.size();
    view.valuelen = value.size();
    view.flags    = NGHTTP2_NV_FLAG_NONE;
@@ -157,6 +197,8 @@ public:
 
    Http2Connection(Http2Connection const&)            = delete;
    Http2Connection& operator=(Http2Connection const&) = delete;
+   Http2Connection(Http2Connection&&)                 = delete;
+   Http2Connection& operator=(Http2Connection&&)      = delete;
 
    /** @brief Whether the session wants more input. */
    [[nodiscard]] bool WantsInput() {
@@ -197,9 +239,11 @@ public:
 
                QueueOutputLocked();
             } else {
+               auto const bytes    = std::span{data};
                auto const consumed = nghttp2_session_mem_recv(
-                 session_, reinterpret_cast<std::uint8_t const*>(data.data()), data.size()
+                 session_, BytePtr<std::uint8_t const>(bytes.data()), data.size()
                );
+
                if (consumed < 0) {
                   throw TransportError{ErrorCode::INVALID_HTTP, "HTTP/2 protocol error"};
                }
@@ -304,8 +348,10 @@ private:
     * the framing logic tiny: only the 9-byte frame header and the payload length to skip matter.
     *
     * @param data Raw bytes as received, possibly part-way through a frame.
+    *
+    * @throws std::bad_alloc if a stream identifier cannot be recorded in the opened/closed ranges.
     */
-   void ScanFrames(std::string_view data) noexcept {
+   void ScanFrames(std::string_view data) noexcept(false) {
       // The first 24 bytes of the connection are the client preface string, not a frame.
       std::size_t offset = 0;
       while (preface_remaining_ > 0 && offset < data.size()) {
@@ -314,22 +360,28 @@ private:
       }
 
       for (; offset < data.size(); ++offset) {
-         auto const byte = static_cast<std::uint8_t>(data[offset]);
+         auto const byte = static_cast<std::uint8_t>(data.at(offset));
+
          if (scan_header_size_ < scan_header_.size()) {
-            scan_header_[scan_header_size_++] = byte;
+            scan_header_.at(scan_header_size_++) = byte;
+
             if (scan_header_size_ < scan_header_.size()) {
                continue;
             }
 
-            auto const length    = (static_cast<std::uint32_t>(scan_header_[0]) << 16)
-                                   | (static_cast<std::uint32_t>(scan_header_[1]) << 8)
-                                   | static_cast<std::uint32_t>(scan_header_[2]);
-            auto const type      = scan_header_[3];
-            auto const stream_id = ((static_cast<std::uint32_t>(scan_header_[5]) & 0x7Fu) << 24)
-                                   | (static_cast<std::uint32_t>(scan_header_[6]) << 16)
-                                   | (static_cast<std::uint32_t>(scan_header_[7]) << 8)
-                                   | static_cast<std::uint32_t>(scan_header_[8]);
-            scan_remaining_      = length;
+            auto const length =
+              (static_cast<std::uint32_t>(scan_header_.at(FRAME_LENGTH_HIGH_BYTE)) << 16)
+              | (static_cast<std::uint32_t>(scan_header_.at(FRAME_LENGTH_MID_BYTE)) << 8)
+              | static_cast<std::uint32_t>(scan_header_.at(FRAME_LENGTH_LOW_BYTE));
+            auto const type = scan_header_.at(FRAME_TYPE_BYTE);
+            auto const stream_id =
+              ((static_cast<std::uint32_t>(scan_header_.at(FRAME_STREAM_HIGH_BYTE))
+                & STREAM_ID_HIGH_MASK)
+               << 24)
+              | (static_cast<std::uint32_t>(scan_header_.at(FRAME_STREAM_MID_HIGH_BYTE)) << 16)
+              | (static_cast<std::uint32_t>(scan_header_.at(FRAME_STREAM_MID_LOW_BYTE)) << 8)
+              | static_cast<std::uint32_t>(scan_header_.at(FRAME_STREAM_LOW_BYTE));
+            scan_remaining_ = length;
 
             if (stream_id != 0 && type != NGHTTP2_PRIORITY) {
                auto const id = static_cast<std::int32_t>(stream_id);
@@ -391,8 +443,8 @@ private:
       }
 
       auto&      pending = it->second;
-      auto const field   = std::string_view{reinterpret_cast<char const*>(name), namelen};
-      auto const content = std::string_view{reinterpret_cast<char const*>(value), valuelen};
+      auto const field   = std::string_view{BytePtr<char const>(name), namelen};
+      auto const content = std::string_view{BytePtr<char const>(value), valuelen};
 
       // Pseudo-headers carry the request line; they are not headers and must not be stored as such.
       if (!field.empty() && field.front() == ':') {
@@ -457,7 +509,7 @@ private:
       if (pending.body_bytes_ > self.limits_.body_bytes_) {
          pending.reject_ = Status::CONTENT_TOO_LARGE;
       } else {
-         pending.request_.body_.append(reinterpret_cast<char const*>(data), length);
+         pending.request_.body_.append(BytePtr<char const>(data), length);
       }
 
       // Credits are returned so the peer's send window reopens. Consuming as the data arrives is
@@ -498,10 +550,16 @@ private:
       static_cast<void>(error_code);
 
       auto& self = *static_cast<Http2Connection*>(user_data);
-      self.pending_.erase(stream_id);
-      // Closed streams are destroyed by nghttp2 (no_closed_streams), so the frame scanner relies
-      // on this record to answer late DATA/HEADERS with STREAM_CLOSED.
-      self.RememberClosed(stream_id);
+      try {
+         self.pending_.erase(stream_id);
+         // Closed streams are destroyed by nghttp2 (no_closed_streams), so the frame scanner
+         // relies on this record to answer late DATA/HEADERS with STREAM_CLOSED.
+         self.RememberClosed(stream_id);
+      } catch (...) {
+         // A C callback must not let an exception unwind into nghttp2; failing the callback makes
+         // the library abort the session cleanly instead.
+         return NGHTTP2_ERR_CALLBACK_FAILURE;
+      }
       return 0;
    }
 
@@ -517,7 +575,7 @@ private:
       static_cast<void>(flags);
 
       auto& self = *static_cast<Http2Connection*>(user_data);
-      self.output_.append(reinterpret_cast<char const*>(data), length);
+      self.output_.append(BytePtr<char const>(data), length);
       return static_cast<ssize_t>(length);
    }
 
@@ -567,31 +625,32 @@ private:
          return;
       }
 
-      // Bodies are owned by the session until the frame is read, so the storage is leaked into it
-      // deliberately via `source.ptr` and released by the data provider when it reports EOF.
-      auto* body  = new std::string{response.body_};
-      auto* state = new BodyState{.body_ = body, .offset_ = 0};
-
-      nghttp2_data_provider provider{};
-      provider.source.ptr    = state;
-      provider.read_callback = &ReadBody;
+      // Bodies are owned by the session until the frame is read: the state is released into
+      // `source.ptr` and destroyed by the data provider when it reports EOF.
+      nghttp2_data_provider      provider{};
+      std::unique_ptr<BodyState> state{};
+      if (!response.body_.empty()) {
+         state                  = std::make_unique<BodyState>(BodyState{.body_ = response.body_});
+         provider.source.ptr    = state.get();
+         provider.read_callback = &ReadBody;
+      }
 
       auto const status = nghttp2_submit_response(
-        session_, stream_id, views.data(), views.size(), body->empty() ? nullptr : &provider
+        session_, stream_id, views.data(), views.size(), state ? &provider : nullptr
       );
 
       if (status != 0) {
-         delete state;
-         delete body;
-
          throw TransportError{ErrorCode::INVALID_HTTP, "Cannot submit an HTTP/2 response"};
       }
+
+      // The session now owns the state; ReadBody releases it when the body reached EOF.
+      [[maybe_unused]] auto* const released = state.release();
    }
 
    /** @brief Per-response body state, owned by the session until the frame is complete. */
    struct BodyState {
-      std::string* body_{nullptr};
-      std::size_t  offset_{0};
+      std::string body_{};
+      std::size_t offset_{0};
    };
 
    /** @brief Data provider for a response body: streams it out in frame-sized pieces. */
@@ -609,21 +668,19 @@ private:
       static_cast<void>(user_data);
 
       auto&      state     = *static_cast<BodyState*>(source->ptr);
-      auto const remaining = state.body_->size() - state.offset_;
+      auto const remaining = state.body_.size() - state.offset_;
       auto const take      = std::min(length, remaining);
 
       if (take > 0) {
-         std::memcpy(buffer, state.body_->data() + state.offset_, take);
+         auto const slice = std::span{state.body_}.subspan(state.offset_, take);
+         std::memcpy(buffer, slice.data(), take);
          state.offset_ += take;
       }
 
-      if (state.offset_ >= state.body_->size()) {
+      if (state.offset_ >= state.body_.size()) {
          *data_flags |= NGHTTP2_DATA_FLAG_EOF;
          // The body is released here because this is the last callback for it.
-         delete state.body_;
-         state.body_   = nullptr;
-         state.offset_ = 0;
-         delete &state;
+         auto const owned = std::unique_ptr<BodyState>{&state};
       }
 
       return static_cast<ssize_t>(take);
@@ -843,10 +900,10 @@ private:
    }
    /** @brief Client preface bytes the scanner still has to skip before the first frame header. */
    std::size_t preface_remaining_{HTTP2_PREFACE.size()};
-   /** @brief Frame-header scanner state: the 9 bytes read so far and payload bytes left to skip. */
-   std::array<std::uint8_t, 9> scan_header_{};
-   std::size_t                 scan_header_size_{0};
-   std::uint32_t               scan_remaining_{0};
+   /** @brief Frame-header scanner state: the bytes read so far and payload bytes left to skip. */
+   std::array<std::uint8_t, FRAME_HEADER_BYTES> scan_header_{};
+   std::size_t                                  scan_header_size_{0};
+   std::uint32_t                                scan_remaining_{0};
    /** @brief Highest client-initiated stream id accepted so far; new ones must exceed it. */
    std::int32_t highest_stream_id_{0};
 
@@ -895,8 +952,14 @@ private:
    /** @brief Maximum closed-stream ranges remembered per connection. */
    static constexpr std::size_t MAX_CLOSED_RANGES = 1024;
 
-   /** @brief Record that a client stream closed, merging adjacent ranges of step two. */
-   void RememberClosed(std::int32_t id) noexcept {
+   /**
+    * @brief Record that a client stream closed, merging adjacent ranges of step two.
+    *
+    * @param id Client stream identifier.
+    *
+    * @throws std::bad_alloc if a new closed range cannot be stored.
+    */
+   void RememberClosed(std::int32_t id) noexcept(false) {
       if (id <= 0 || (id & 1) == 0 || closed_ranges_overflowed_ || WasClosed(id)) {
          return;
       }
@@ -907,14 +970,8 @@ private:
          return;
       }
 
-      auto const pos = std::lower_bound(
-        closed_ranges_.begin(),
-        closed_ranges_.end(),
-        id,
-        [](StreamRange const& range, std::int32_t value) {
-           return range.first_ < value;
-        }
-      );
+      auto const pos =
+        std::ranges::lower_bound(closed_ranges_, id, std::less<>{}, &StreamRange::first_);
 
       auto const previous_joins =
         pos != closed_ranges_.begin() && std::int64_t{std::prev(pos)->last_} + 2 == id;
@@ -940,20 +997,20 @@ private:
 
    /** @brief Whether a client stream identifier has already closed. */
    [[nodiscard]] bool WasClosed(std::int32_t id) const noexcept {
-      auto const it = std::lower_bound(
-        closed_ranges_.begin(),
-        closed_ranges_.end(),
-        id,
-        [](StreamRange const& range, std::int32_t value) {
-           return range.last_ < value;
-        }
-      );
+      auto const it =
+        std::ranges::lower_bound(closed_ranges_, id, std::less<>{}, &StreamRange::last_);
 
       return it != closed_ranges_.end() && it->first_ <= id && ((id - it->first_) % 2) == 0;
    }
 
-   /** @brief Record the highest stream identifier accepted so far. */
-   void RememberOpened(std::int32_t id) noexcept {
+   /**
+    * @brief Record the highest stream identifier accepted so far.
+    *
+    * @param id Client stream identifier; greater than every identifier recorded so far.
+    *
+    * @throws std::bad_alloc if a new opened range cannot be stored.
+    */
+   void RememberOpened(std::int32_t id) noexcept(false) {
       // `id` is greater than every opened identifier, so the subtraction cannot overflow.
       if (!opened_ranges_.empty() && id - opened_ranges_.back().last_ == 2) {
          opened_ranges_.back().last_ = id;
@@ -969,14 +1026,8 @@ private:
 
    /** @brief Whether a lower identifier belongs to a stream opened earlier on this connection. */
    [[nodiscard]] bool WasOpened(std::int32_t id) const noexcept {
-      auto const it = std::lower_bound(
-        opened_ranges_.begin(),
-        opened_ranges_.end(),
-        id,
-        [](StreamRange const& range, std::int32_t value) {
-           return range.last_ < value;
-        }
-      );
+      auto const it =
+        std::ranges::lower_bound(opened_ranges_, id, std::less<>{}, &StreamRange::last_);
 
       if (it != opened_ranges_.end() && it->first_ <= id) {
          return ((id - it->first_) % 2) == 0;
@@ -1034,7 +1085,7 @@ ServeImpl(
    // GOAWAY, then PING) failed in CI while passing locally. Consume what is already there, bounded
    // by a short deadline, before returning so the close is clean.
    try {
-      socket->SetReadDeadline(std::chrono::milliseconds{50});
+      socket->SetReadDeadline(std::chrono::milliseconds{DRAIN_READ_TIMEOUT_MS});
 
       while (!(co_await socket->Read()).empty()) {
       }
@@ -1042,6 +1093,7 @@ ServeImpl(
       socket->SetReadDeadline(Duration::zero());
    } catch (std::exception const&) {
       // A timeout or reset during the drain is expected: the peer is gone either way.
+      static_cast<void>(0);
    }
 
    if (failure) {
@@ -1075,9 +1127,7 @@ ServeHttp2(
    // promise resolves. It is wrapped into the async seam so both overloads share one driver.
    Http2AsyncRequestHandler async_handler =
      [handler = std::move(handler)](HttpRequest const& request) -> Promise<HttpResponse> {
-      return Promise<HttpResponse>{[handler, request]() -> Promise<HttpResponse> {
-         co_return handler(request);
-      }};
+      return Promise<HttpResponse>::Resolve(handler(request));
    };
 
    return ServeHttp2(

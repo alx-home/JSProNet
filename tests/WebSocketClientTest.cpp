@@ -47,7 +47,10 @@ SOFTWARE.
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <bit>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -59,6 +62,16 @@ namespace {
 
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
+
+constexpr std::chrono::milliseconds CONNECT_TIMEOUT{2'000};
+constexpr std::size_t               EARLY_FRAME_BYTES = 7;
+
+/** @brief View an IPv4 socket address as the generic `sockaddr` the socket API takes. */
+sockaddr*
+SockAddr(sockaddr_in& address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(&address);
+   return std::bit_cast<sockaddr*>(raw);
+}
 
 template <typename T>
 auto
@@ -95,11 +108,30 @@ ErrorOf(Promise<T>& promise) {
 }
 
 struct ServerGuard {
-   transport::Server&   server_;
-   Promise<void> const& running_;
+   transport::Server*   server_;
+   Promise<void> const* running_;
+
+   ServerGuard(transport::Server& server, Promise<void> const& running) noexcept
+      : server_{&server}
+      , running_{&running} {}
+
+   ServerGuard(ServerGuard const&)            = delete;
+   ServerGuard& operator=(ServerGuard const&) = delete;
+   ServerGuard(ServerGuard&&)                 = delete;
+   ServerGuard& operator=(ServerGuard&&)      = delete;
+
    ~ServerGuard() {
-      server_.Stop();
-      running_.WaitDone();
+      try {
+         if (server_ != nullptr) {
+            server_->Stop();
+         }
+         if (running_ != nullptr) {
+            running_->WaitDone();
+         }
+      } catch (...) {
+         // The guard runs during stack unwinding; a shutdown failure must not terminate the test.
+         static_cast<void>(0);
+      }
    }
 };
 
@@ -176,7 +208,7 @@ TEST_CASE("WebSocketClient keeps frame bytes that follow the 101 response", "[cl
            response.append(
              "\x81\x05"
              "early",
-             7
+             EARLY_FRAME_BYTES
            );
            co_await socket->Write(std::move(response));
         }};
@@ -259,7 +291,7 @@ public:
       );
    }
 
-   bool Secured() const noexcept override { return true; }
+   [[nodiscard]] bool Secured() const noexcept override { return true; }
 
    std::string              server_name_{};
    std::vector<std::string> alpn_{};
@@ -359,12 +391,13 @@ TEST_CASE("WebSocketClient reports a stopped socket during the upgrade", "[clien
 #else
    socklen_t length = sizeof(address);
 #endif
-   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+   REQUIRE(getsockname(listener, SockAddr(address), &length) == 0);
    auto const port = ntohs(address.sin_port);
 
-   auto connecting = transport::TcpConnector::Connect(readiness, "127.0.0.1", port, 2000ms);
-   auto handle     = ValueOf(connecting);
-   auto socket     = transport::AsyncSocket::Adopt(readiness, handle);
+   auto connecting =
+     transport::TcpConnector::Connect(readiness, "127.0.0.1", port, CONNECT_TIMEOUT);
+   auto handle = ValueOf(connecting);
+   auto socket = transport::AsyncSocket::Adopt(readiness, handle);
    socket->Stop();
 
    auto       upgrade  = transport::WebSocketStream::Connect(socket, "127.0.0.1", "/chat");

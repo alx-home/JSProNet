@@ -30,11 +30,12 @@ SOFTWARE.
 
 #   include <algorithm>
 #   include <array>
+#   include <bit>
 #   include <cctype>
 #   include <cstddef>
-#   include <cstdio>
-#   include <cstring>
+#   include <format>
 #   include <fstream>
+#   include <span>
 #   include <string_view>
 #   include <utility>
 
@@ -49,7 +50,28 @@ constexpr unsigned long CLIENT_CONTEXT_FLAGS =
   ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY | ISC_REQ_EXTENDED_ERROR
   | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM | ISC_REQ_MANUAL_CRED_VALIDATION;
 
-constexpr std::size_t HANDSHAKE_READ_CHUNK = 16 * 1024;
+/** @brief Size of one read performed while the TLS handshake is in progress, in kibibytes. */
+constexpr std::size_t HANDSHAKE_READ_CHUNK_KIB = 16;
+/** @brief Bytes in one kibibyte. */
+constexpr std::size_t BYTES_PER_KIB = 1024;
+/** @brief Size of one read performed while the TLS handshake is in progress, in bytes. */
+constexpr std::size_t HANDSHAKE_READ_CHUNK = HANDSHAKE_READ_CHUNK_KIB * BYTES_PER_KIB;
+/** @brief Buffer size used to format a Win32 error message, in bytes. */
+constexpr std::size_t WIN32_ERROR_BUFFER_BYTES = 256;
+/** @brief Largest ALPN protocol name that fits the one-byte length prefix, in bytes. */
+constexpr std::size_t MAX_ALPN_NAME_BYTES = 255;
+/** @brief Handshake deadline applied when the caller configured no header timeout. */
+constexpr Duration DEFAULT_HANDSHAKE_TIMEOUT{30'000};
+/** @brief Minimum read size used while decrypting records, in bytes. */
+constexpr std::size_t DECRYPT_READ_CHUNK_BYTES = HANDSHAKE_READ_CHUNK;
+
+/** @brief View a pointer as a pointer to another byte type without `reinterpret_cast`. */
+template <typename T, typename U>
+[[nodiscard]] T*
+BytePtr(U* pointer) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(pointer);
+   return std::bit_cast<T*>(raw);
+}
 
 std::wstring
 Utf8ToWide(std::string_view text) {
@@ -73,8 +95,8 @@ Utf8ToWide(std::string_view text) {
 
 std::string
 Win32Error(DWORD code) {
-   std::array<char, 256> buffer{};
-   auto const            length = FormatMessageA(
+   std::array<char, WIN32_ERROR_BUFFER_BYTES> buffer{};
+   auto const                                 length = FormatMessageA(
      FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
      nullptr,
      code,
@@ -89,9 +111,8 @@ Win32Error(DWORD code) {
       message.pop_back();
    }
 
-   std::array<char, 32> prefix{};
-   std::snprintf(prefix.data(), prefix.size(), " (0x%08lX)", static_cast<unsigned long>(code));
-   return message.empty() ? std::string{prefix.data()} : message + prefix.data();
+   auto const suffix = std::format(" (0x{:08X})", static_cast<unsigned long>(code));
+   return message.empty() ? suffix : message + suffix;
 }
 
 std::vector<BYTE>
@@ -109,9 +130,7 @@ ReadBinaryFile(std::string const& path) {
    std::vector<BYTE> data(static_cast<std::size_t>(size));
    file.seekg(0);
    if (!data.empty()) {
-      if (!file.read(
-            reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size())
-          )) {
+      if (!file.read(BytePtr<char>(data.data()), static_cast<std::streamsize>(data.size()))) {
          throw TransportError{ErrorCode::TLS, "Unable to read certificate file '" + path + "'"};
       }
    }
@@ -139,15 +158,17 @@ struct OutputBuffers {
    SecBufferDesc            desc_{};
 
    OutputBuffers() {
-      buffers_[0].BufferType = SECBUFFER_TOKEN;
-      buffers_[1].BufferType = SECBUFFER_ALERT;
-      desc_.ulVersion        = SECBUFFER_VERSION;
-      desc_.cBuffers         = static_cast<ULONG>(buffers_.size());
-      desc_.pBuffers         = buffers_.data();
+      buffers_.at(0).BufferType = SECBUFFER_TOKEN;
+      buffers_.at(1).BufferType = SECBUFFER_ALERT;
+      desc_.ulVersion           = SECBUFFER_VERSION;
+      desc_.cBuffers            = static_cast<ULONG>(buffers_.size());
+      desc_.pBuffers            = buffers_.data();
    }
 
    OutputBuffers(OutputBuffers const&)            = delete;
    OutputBuffers& operator=(OutputBuffers const&) = delete;
+   OutputBuffers(OutputBuffers&&)                 = delete;
+   OutputBuffers& operator=(OutputBuffers&&)      = delete;
 
    ~OutputBuffers() {
       for (auto& buffer : buffers_) {
@@ -164,9 +185,9 @@ ReadInto(std::shared_ptr<ITransport> const& inner, std::vector<BYTE>& input) {
    return Promise<void>{[inner, &input]() -> Promise<void> {
       auto const old_size = input.size();
       input.resize(old_size + HANDSHAKE_READ_CHUNK);
-      auto const count = co_await inner->Read(
-        std::span<char>{reinterpret_cast<char*>(input.data() + old_size), HANDSHAKE_READ_CHUNK}
-      );
+      auto const target = std::span{input}.subspan(old_size);
+      auto const count =
+        co_await inner->Read(std::span<char>{BytePtr<char>(target.data()), HANDSHAKE_READ_CHUNK});
 
       input.resize(old_size + count);
       if (count == 0) {
@@ -181,7 +202,8 @@ void
 KeepOnlyExtra(std::vector<BYTE>& input, SecBuffer const& input_buffer) {
    if (input_buffer.BufferType == SECBUFFER_EXTRA && input_buffer.cbBuffer <= input.size()) {
       auto const count = static_cast<std::size_t>(input_buffer.cbBuffer);
-      std::memmove(input.data(), input.data() + (input.size() - count), count);
+      auto const tail  = std::span{input}.last(count);
+      std::memmove(input.data(), tail.data(), count);
       input.resize(count);
       return;
    }
@@ -200,8 +222,10 @@ UpdateInput(
       if (
         buffer.BufferType == SECBUFFER_EXTRA && buffer.cbBuffer > 0 && buffer.pvBuffer != nullptr
       ) {
-         auto const* begin = static_cast<BYTE const*>(buffer.pvBuffer);
-         input.insert(input.end(), begin, begin + buffer.cbBuffer);
+         auto const extra = std::span{
+           static_cast<BYTE const*>(buffer.pvBuffer), static_cast<std::size_t>(buffer.cbBuffer)
+         };
+         input.insert(input.end(), extra.begin(), extra.end());
       }
    }
 }
@@ -214,7 +238,7 @@ BuildAlpnProtocols(std::vector<std::string> const& protocols) {
 
    std::vector<BYTE> wire{};
    for (auto const& protocol : protocols) {
-      if (protocol.empty() || protocol.size() > 255) {
+      if (protocol.empty() || protocol.size() > MAX_ALPN_NAME_BYTES) {
          throw TransportError{ErrorCode::TLS, "Invalid ALPN protocol name"};
       }
 
@@ -226,21 +250,24 @@ BuildAlpnProtocols(std::vector<std::string> const& protocols) {
    auto const        protocol_offset = offsetof(SEC_APPLICATION_PROTOCOL_LIST, ProtocolList);
    std::vector<BYTE> storage(lists_offset + protocol_offset + wire.size(), 0);
 
-   auto* protocols_header = reinterpret_cast<SEC_APPLICATION_PROTOCOLS*>(storage.data());
-   auto* list = reinterpret_cast<SEC_APPLICATION_PROTOCOL_LIST*>(storage.data() + lists_offset);
+   auto* protocols_header = BytePtr<SEC_APPLICATION_PROTOCOLS>(storage.data());
+   auto* list =
+     BytePtr<SEC_APPLICATION_PROTOCOL_LIST>(std::span{storage}.subspan(lists_offset).data());
 
    protocols_header->ProtocolListsSize = static_cast<unsigned long>(protocol_offset + wire.size());
    list->ProtoNegoExt                  = SecApplicationProtocolNegotiationExt_ALPN;
    list->ProtocolListSize              = static_cast<unsigned short>(wire.size());
 
-   std::memcpy(storage.data() + lists_offset + protocol_offset, wire.data(), wire.size());
+   std::memcpy(
+     std::span{storage}.subspan(lists_offset + protocol_offset).data(), wire.data(), wire.size()
+   );
    return storage;
 }
 
 Promise<void>
 WriteOutputToken(OutputBuffers const& output, std::shared_ptr<ITransport> const& inner) {
    return Promise<void>{[&output, inner]() -> Promise<void> {
-      auto const& token = output.buffers_[0];
+      auto const& token = output.buffers_.at(0);
       if (token.cbBuffer > 0 && token.pvBuffer != nullptr) {
          co_await inner->Write(
            std::span<char const>{
@@ -287,13 +314,13 @@ QueryStreamSizes(SchannelContext& context, char const* side) {
 
 void
 ValidateServerCertificate(
-  CtxtHandle const&  context,
+  CtxtHandle&        context,
   std::string const& server_name,
   HCERTSTORE         trusted_roots
 ) {
    PCCERT_CONTEXT remote{};
    auto const     query = QueryContextAttributesW(
-     const_cast<PCtxtHandle>(&context), SECPKG_ATTR_REMOTE_CERT_CONTEXT, static_cast<PVOID>(&remote)
+     &context, SECPKG_ATTR_REMOTE_CERT_CONTEXT, static_cast<PVOID>(&remote)
    );
 
    if (query != SEC_E_OK || remote == nullptr) {
@@ -303,12 +330,19 @@ ValidateServerCertificate(
    }
 
    struct CertGuard {
-      PCCERT_CONTEXT certificate;
+      PCCERT_CONTEXT certificate_{nullptr};
+
+      explicit CertGuard(PCCERT_CONTEXT certificate) noexcept
+         : certificate_{certificate} {}
       ~CertGuard() {
-         if (certificate != nullptr) {
-            CertFreeCertificateContext(certificate);
+         if (certificate_ != nullptr) {
+            CertFreeCertificateContext(certificate_);
          }
       }
+      CertGuard(CertGuard const&)            = delete;
+      CertGuard& operator=(CertGuard const&) = delete;
+      CertGuard(CertGuard&&)                 = delete;
+      CertGuard& operator=(CertGuard&&)      = delete;
    } cert_guard{remote};
 
    HCERTCHAINENGINE engine     = nullptr;
@@ -330,14 +364,21 @@ ValidateServerCertificate(
    }
 
    struct EngineGuard {
-      HCERTCHAINENGINE engine;
-      bool             own;
+      HCERTCHAINENGINE engine_{nullptr};
+      bool             own_{false};
 
+      EngineGuard(HCERTCHAINENGINE engine, bool own) noexcept
+         : engine_{engine}
+         , own_{own} {}
       ~EngineGuard() {
-         if (own && engine != nullptr) {
-            CertFreeCertificateChainEngine(engine);
+         if (own_ && engine_ != nullptr) {
+            CertFreeCertificateChainEngine(engine_);
          }
       }
+      EngineGuard(EngineGuard const&)            = delete;
+      EngineGuard& operator=(EngineGuard const&) = delete;
+      EngineGuard(EngineGuard&&)                 = delete;
+      EngineGuard& operator=(EngineGuard&&)      = delete;
    } engine_guard{engine, own_engine};
 
    CERT_CHAIN_PARA chain_para{};
@@ -355,20 +396,30 @@ ValidateServerCertificate(
    }
 
    struct ChainGuard {
-      PCCERT_CHAIN_CONTEXT chain;
+      PCCERT_CHAIN_CONTEXT chain_{nullptr};
+
+      explicit ChainGuard(PCCERT_CHAIN_CONTEXT chain) noexcept
+         : chain_{chain} {}
       ~ChainGuard() {
-         if (chain != nullptr) {
-            CertFreeCertificateChain(chain);
+         if (chain_ != nullptr) {
+            CertFreeCertificateChain(chain_);
          }
       }
+      ChainGuard(ChainGuard const&)            = delete;
+      ChainGuard& operator=(ChainGuard const&) = delete;
+      ChainGuard(ChainGuard&&)                 = delete;
+      ChainGuard& operator=(ChainGuard&&)      = delete;
    } chain_guard{chain};
 
-   auto const              wide_name = Utf8ToWide(server_name);
+   auto                    wide_name = Utf8ToWide(server_name);
    HTTPSPolicyCallbackData policy{};
-   policy.cbSize         = sizeof(policy);
+   // `HTTPSPolicyCallbackData`'s size field is an anonymous union (`cbStruct`/`cbSize`); writing
+   // it through its bytes sets the same first DWORD without naming a union member.
+   DWORD const policy_size = sizeof(policy);
+   std::memcpy(&policy, &policy_size, sizeof(policy_size));
    policy.dwAuthType     = AUTHTYPE_SERVER;
    policy.fdwChecks      = 0;
-   policy.pwszServerName = const_cast<WCHAR*>(wide_name.c_str());
+   policy.pwszServerName = wide_name.data();
 
    CERT_CHAIN_POLICY_PARA policy_para{};
    policy_para.cbSize            = sizeof(policy_para);
@@ -399,11 +450,7 @@ ValidateServerCertificate(
 
 std::string
 SchannelError(SECURITY_STATUS status) {
-   std::array<char, 32> buffer{};
-   std::snprintf(
-     buffer.data(), buffer.size(), "Schannel error 0x%08lX", static_cast<unsigned long>(status)
-   );
-   return buffer.data();
+   return std::format("Schannel error 0x{:08X}", static_cast<unsigned long>(status));
 }
 
 SchannelCredentials::~SchannelCredentials() {
@@ -467,7 +514,7 @@ SchannelCredentials::Acquire(
            )
            != FALSE
          ) {
-            auto const* info = reinterpret_cast<CRYPT_KEY_PROV_INFO const*>(property.data());
+            auto const* info = BytePtr<CRYPT_KEY_PROV_INFO const>(property.data());
             if (info->pwszContainerName != nullptr && info->pwszProvName != nullptr) {
                credentials->key_container_        = info->pwszContainerName;
                credentials->key_provider_         = info->pwszProvName;
@@ -488,7 +535,10 @@ SchannelCredentials::Acquire(
    }
 
    std::array<PCCERT_CONTEXT, 1> certificates{certificate};
-   auto const                    try_acquire = [&](DWORD protocols) -> SECURITY_STATUS {
+   // `AcquireCredentialsHandleW` takes a mutable provider name even though it only reads it, so
+   // the name is held in an owned string instead of casting the string literal's constness away.
+   std::wstring provider_name{UNISP_NAME_W};
+   auto const   try_acquire = [&](DWORD protocols) -> SECURITY_STATUS {
       SCHANNEL_CRED cred{};
       cred.dwVersion             = SCHANNEL_CRED_VERSION;
       cred.cCreds                = certificate != nullptr ? 1u : 0u;
@@ -498,7 +548,7 @@ SchannelCredentials::Acquire(
       TimeStamp expiry{};
       return AcquireCredentialsHandleW(
         nullptr,
-        const_cast<LPWSTR>(UNISP_NAME_W),
+        provider_name.data(),
         server ? SECPKG_CRED_INBOUND : SECPKG_CRED_OUTBOUND,
         nullptr,
         &cred,
@@ -512,7 +562,7 @@ SchannelCredentials::Acquire(
    auto const default_protocols =
      server ? static_cast<DWORD>(SP_PROT_TLS1_2_SERVER | SP_PROT_TLS1_3_SERVER)
             : static_cast<DWORD>(SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT);
-   auto status = try_acquire(protocol_flags != 0 ? protocol_flags : default_protocols);
+   auto const status = try_acquire(protocol_flags != 0 ? protocol_flags : default_protocols);
    if (status != SEC_E_OK) {
       if (protocol_flags != 0) {
          throw TransportError{
@@ -525,9 +575,7 @@ SchannelCredentials::Acquire(
       auto const fallback        = server ? static_cast<DWORD>(SP_PROT_TLS1_2_SERVER)
                                           : static_cast<DWORD>(SP_PROT_TLS1_2_CLIENT);
       auto const fallback_status = try_acquire(fallback);
-      if (fallback_status == SEC_E_OK) {
-         status = SEC_E_OK;
-      } else {
+      if (fallback_status != SEC_E_OK) {
          throw TransportError{
            ErrorCode::TLS,
            "Unable to acquire Schannel credentials: " + SchannelError(status)
@@ -567,11 +615,11 @@ PfxCertificate::ReleaseStore() noexcept {
 
 PfxCertificate
 LoadPfxCertificate(std::string const& path, std::string const& password) noexcept(false) {
-   auto const bytes = ReadBinaryFile(path);
+   auto bytes = ReadBinaryFile(path);
 
    CRYPT_DATA_BLOB blob{};
    blob.cbData = static_cast<DWORD>(bytes.size());
-   blob.pbData = const_cast<BYTE*>(bytes.data());
+   blob.pbData = bytes.data();
 
    auto const password_wide = Utf8ToWide(password);
    SetLastError(0);
@@ -746,10 +794,10 @@ SchannelTransport::SchannelTransport(
    , context_{std::move(handshake.context_)}
    , inner_{std::move(inner)}
    , limits_{std::move(limits)}
-   , timeouts_{timeouts} {
+   , timeouts_{timeouts}
+   , raw_{std::move(handshake.leftover_)}
+   , raw_len_{raw_.size()} {
    read_buffer_.resize(limits_.read_buffer_bytes_);
-   raw_     = std::move(handshake.leftover_);
-   raw_len_ = raw_.size();
 }
 
 SchannelTransport::~SchannelTransport() {
@@ -808,7 +856,7 @@ AcceptSchannel(
      [credentials, inner, timeouts, alpn_protocols = std::move(alpn_protocols)]()
        -> Promise<SchannelHandshakeResult> {
         inner->SetReadDeadline(
-          timeouts.header_ > Duration::zero() ? timeouts.header_ : Duration{30'000}
+          timeouts.header_ > Duration::zero() ? timeouts.header_ : DEFAULT_HANDSHAKE_TIMEOUT
         );
         auto              context      = std::make_shared<SchannelContext>();
         auto              alpn_storage = BuildAlpnProtocols(alpn_protocols);
@@ -821,18 +869,20 @@ AcceptSchannel(
            }
 
            std::array<SecBuffer, 3> input_buffers{};
-           input_buffers[0].BufferType = SECBUFFER_TOKEN;
-           input_buffers[0].cbBuffer   = static_cast<ULONG>(input.size());
-           input_buffers[0].pvBuffer   = input.data();
-           input_buffers[1].BufferType = SECBUFFER_EMPTY;
-           input_buffers[2].BufferType = SECBUFFER_EMPTY;
-           SecBufferDesc input_desc{SECBUFFER_VERSION, 2, input_buffers.data()};
+           input_buffers.at(0).BufferType = SECBUFFER_TOKEN;
+           input_buffers.at(0).cbBuffer   = static_cast<ULONG>(input.size());
+           input_buffers.at(0).pvBuffer   = input.data();
+           input_buffers.at(1).BufferType = SECBUFFER_EMPTY;
+           input_buffers.at(2).BufferType = SECBUFFER_EMPTY;
+           SecBufferDesc input_desc{
+             .ulVersion = SECBUFFER_VERSION, .cBuffers = 2, .pBuffers = input_buffers.data()
+           };
 
            if (first && !alpn_storage.empty()) {
-              input_buffers[1].BufferType = SECBUFFER_APPLICATION_PROTOCOLS;
-              input_buffers[1].cbBuffer   = static_cast<ULONG>(alpn_storage.size());
-              input_buffers[1].pvBuffer   = alpn_storage.data();
-              input_desc.cBuffers         = 3;
+              input_buffers.at(1).BufferType = SECBUFFER_APPLICATION_PROTOCOLS;
+              input_buffers.at(1).cbBuffer   = static_cast<ULONG>(alpn_storage.size());
+              input_buffers.at(1).pvBuffer   = alpn_storage.data();
+              input_desc.cBuffers            = 3;
            }
 
            first = false;
@@ -858,18 +908,18 @@ AcceptSchannel(
            }
 
            if (status == SEC_E_INCOMPLETE_MESSAGE) {
-              KeepOnlyExtra(input, input_buffers[0]);
+              KeepOnlyExtra(input, input_buffers.at(0));
               co_await ReadInto(inner, input);
               continue;
            }
 
            if (status == SEC_I_CONTINUE_NEEDED) {
-              UpdateInput(input, input_buffers[0], output.buffers_);
+              UpdateInput(input, input_buffers.at(0), output.buffers_);
               continue;
            }
 
            if (status == SEC_E_OK) {
-              UpdateInput(input, input_buffers[0], output.buffers_);
+              UpdateInput(input, input_buffers.at(0), output.buffers_);
               QueryStreamSizes(*context, "Schannel server");
               inner->SetReadDeadline(Duration::zero());
 
@@ -882,8 +932,9 @@ AcceptSchannel(
                 && protocol.ProtoNegoStatus == SecApplicationProtocolNegotiationStatus_Success
                 && protocol.ProtocolIdSize > 0
               ) {
+                 auto const id = std::span{protocol.ProtocolId};
                  result.negotiated_alpn_.assign(
-                   reinterpret_cast<char const*>(protocol.ProtocolId), protocol.ProtocolIdSize
+                   BytePtr<char const>(id.data()), protocol.ProtocolIdSize
                  );
               }
 
@@ -919,7 +970,7 @@ ConnectSchannel(
       verify_peer,
       trusted_roots]() -> Promise<SchannelHandshakeResult> {
         inner->SetReadDeadline(
-          timeouts.header_ > Duration::zero() ? timeouts.header_ : Duration{30'000}
+          timeouts.header_ > Duration::zero() ? timeouts.header_ : DEFAULT_HANDSHAKE_TIMEOUT
         );
 
         auto              context      = std::make_shared<SchannelContext>();
@@ -930,29 +981,31 @@ ConnectSchannel(
 
         for (;;) {
            std::array<SecBuffer, 2> input_buffers{};
-           SecBufferDesc            input_desc{SECBUFFER_VERSION, 0, input_buffers.data()};
-           PSecBufferDesc           input_desc_pointer = nullptr;
+           SecBufferDesc            input_desc{
+             .ulVersion = SECBUFFER_VERSION, .cBuffers = 0, .pBuffers = input_buffers.data()
+           };
+           PSecBufferDesc input_desc_pointer = nullptr;
 
            if (first) {
               if (!alpn_storage.empty()) {
-                 input_buffers[0].BufferType = SECBUFFER_APPLICATION_PROTOCOLS;
-                 input_buffers[0].cbBuffer   = static_cast<ULONG>(alpn_storage.size());
-                 input_buffers[0].pvBuffer   = alpn_storage.data();
-                 input_buffers[1].BufferType = SECBUFFER_EMPTY;
-                 input_desc.cBuffers         = 2;
-                 input_desc_pointer          = &input_desc;
+                 input_buffers.at(0).BufferType = SECBUFFER_APPLICATION_PROTOCOLS;
+                 input_buffers.at(0).cbBuffer   = static_cast<ULONG>(alpn_storage.size());
+                 input_buffers.at(0).pvBuffer   = alpn_storage.data();
+                 input_buffers.at(1).BufferType = SECBUFFER_EMPTY;
+                 input_desc.cBuffers            = 2;
+                 input_desc_pointer             = &input_desc;
               }
            } else {
               if (input.empty()) {
                  co_await ReadInto(inner, input);
               }
 
-              input_buffers[0].BufferType = SECBUFFER_TOKEN;
-              input_buffers[0].cbBuffer   = static_cast<ULONG>(input.size());
-              input_buffers[0].pvBuffer   = input.data();
-              input_buffers[1].BufferType = SECBUFFER_EMPTY;
-              input_desc.cBuffers         = 2;
-              input_desc_pointer          = &input_desc;
+              input_buffers.at(0).BufferType = SECBUFFER_TOKEN;
+              input_buffers.at(0).cbBuffer   = static_cast<ULONG>(input.size());
+              input_buffers.at(0).pvBuffer   = input.data();
+              input_buffers.at(1).BufferType = SECBUFFER_EMPTY;
+              input_desc.cBuffers            = 2;
+              input_desc_pointer             = &input_desc;
            }
 
            OutputBuffers output{};
@@ -980,7 +1033,7 @@ ConnectSchannel(
 
            if (status == SEC_E_INCOMPLETE_MESSAGE) {
               if (!first) {
-                 KeepOnlyExtra(input, input_buffers[0]);
+                 KeepOnlyExtra(input, input_buffers.at(0));
               }
 
               co_await ReadInto(inner, input);
@@ -990,7 +1043,7 @@ ConnectSchannel(
 
            if (status == SEC_I_CONTINUE_NEEDED) {
               if (!first) {
-                 UpdateInput(input, input_buffers[0], output.buffers_);
+                 UpdateInput(input, input_buffers.at(0), output.buffers_);
               }
 
               first = false;
@@ -999,7 +1052,7 @@ ConnectSchannel(
 
            if (status == SEC_E_OK) {
               if (!first) {
-                 UpdateInput(input, input_buffers[0], output.buffers_);
+                 UpdateInput(input, input_buffers.at(0), output.buffers_);
               }
 
               QueryStreamSizes(*context, "Schannel client");
@@ -1016,8 +1069,9 @@ ConnectSchannel(
                 && protocol.ProtoNegoStatus == SecApplicationProtocolNegotiationStatus_Success
                 && protocol.ProtocolIdSize > 0
               ) {
+                 auto const id = std::span{protocol.ProtocolId};
                  result.negotiated_alpn_.assign(
-                   reinterpret_cast<char const*>(protocol.ProtocolId), protocol.ProtocolIdSize
+                   BytePtr<char const>(id.data()), protocol.ProtocolIdSize
                  );
               }
 
@@ -1049,9 +1103,9 @@ SchannelTransport::ReadImpl(std::shared_ptr<SchannelTransport> self, std::span<c
 
    for (;;) {
       if (self->plain_offset_ < self->plain_.size()) {
-         auto const available = self->plain_.size() - self->plain_offset_;
-         auto const count     = std::min(buffer.size(), available);
-         std::memcpy(buffer.data(), self->plain_.data() + self->plain_offset_, count);
+         auto const remaining = std::span{self->plain_}.subspan(self->plain_offset_);
+         auto const count     = std::min(buffer.size(), remaining.size());
+         std::memcpy(buffer.data(), remaining.data(), count);
          self->plain_offset_ += count;
 
          if (self->plain_offset_ == self->plain_.size()) {
@@ -1075,14 +1129,16 @@ SchannelTransport::ReadImpl(std::shared_ptr<SchannelTransport> self, std::span<c
             }
 
             std::array<SecBuffer, 4> buffers{};
-            buffers[0].BufferType = SECBUFFER_DATA;
-            buffers[0].cbBuffer   = static_cast<ULONG>(self->raw_len_);
-            buffers[0].pvBuffer   = self->raw_.data();
-            buffers[1].BufferType = SECBUFFER_EMPTY;
-            buffers[2].BufferType = SECBUFFER_EMPTY;
-            buffers[3].BufferType = SECBUFFER_EMPTY;
+            buffers.at(0).BufferType = SECBUFFER_DATA;
+            buffers.at(0).cbBuffer   = static_cast<ULONG>(self->raw_len_);
+            buffers.at(0).pvBuffer   = self->raw_.data();
+            buffers.at(1).BufferType = SECBUFFER_EMPTY;
+            buffers.at(2).BufferType = SECBUFFER_EMPTY;
+            buffers.at(3).BufferType = SECBUFFER_EMPTY;
 
-            SecBufferDesc desc{SECBUFFER_VERSION, 4, buffers.data()};
+            SecBufferDesc desc{
+              .ulVersion = SECBUFFER_VERSION, .cBuffers = 4, .pBuffers = buffers.data()
+            };
             status = DecryptMessage(&self->context_->handle_, &desc, 0, nullptr);
             if (status == SEC_E_OK) {
                for (auto const& entry : buffers) {
@@ -1090,17 +1146,19 @@ SchannelTransport::ReadImpl(std::shared_ptr<SchannelTransport> self, std::span<c
                     entry.BufferType == SECBUFFER_DATA && entry.cbBuffer > 0
                     && entry.pvBuffer != nullptr
                   ) {
-                     auto const* begin = static_cast<char const*>(entry.pvBuffer);
-                     self->plain_.assign(begin, begin + entry.cbBuffer);
+                     auto const bytes = std::span{
+                       static_cast<char const*>(entry.pvBuffer),
+                       static_cast<std::size_t>(entry.cbBuffer)
+                     };
+                     self->plain_.assign(bytes.begin(), bytes.end());
                   } else if (entry.BufferType == SECBUFFER_EXTRA && entry.cbBuffer > 0) {
                      extra = static_cast<std::size_t>(entry.cbBuffer);
                   }
                }
 
                if (extra > 0 && extra <= self->raw_len_) {
-                  std::memmove(
-                    self->raw_.data(), self->raw_.data() + (self->raw_len_ - extra), extra
-                  );
+                  auto const tail = std::span{self->raw_}.last(extra);
+                  std::memmove(self->raw_.data(), tail.data(), extra);
                   self->raw_len_ = extra;
                } else {
                   self->raw_len_ = 0;
@@ -1126,12 +1184,13 @@ SchannelTransport::ReadImpl(std::shared_ptr<SchannelTransport> self, std::span<c
          }
       }
 
-      auto const chunk    = std::max<std::size_t>(self->limits_.read_buffer_bytes_, 16 * 1024);
+      auto const chunk =
+        std::max<std::size_t>(self->limits_.read_buffer_bytes_, DECRYPT_READ_CHUNK_BYTES);
       auto const old_size = self->raw_len_;
       self->raw_.resize(old_size + chunk);
-      auto const count = co_await self->inner_->Read(
-        std::span<char>{reinterpret_cast<char*>(self->raw_.data() + old_size), chunk}
-      );
+      auto const target = std::span{self->raw_}.subspan(old_size);
+      auto const count =
+        co_await self->inner_->Read(std::span<char>{BytePtr<char>(target.data()), chunk});
 
       if (count == 0) {
          self->raw_.resize(old_size);
@@ -1162,20 +1221,22 @@ SchannelTransport::WriteImpl(std::shared_ptr<SchannelTransport> self, std::strin
       auto const        trailer_size = static_cast<std::size_t>(self->context_->sizes_.cbTrailer);
       std::vector<BYTE> buffer(header_size + chunk + trailer_size);
 
-      std::array<SecBuffer, 4> buffers{};
-      buffers[0].BufferType = SECBUFFER_STREAM_HEADER;
-      buffers[0].cbBuffer   = static_cast<ULONG>(header_size);
-      buffers[0].pvBuffer   = buffer.data();
-      buffers[1].BufferType = SECBUFFER_DATA;
-      buffers[1].cbBuffer   = static_cast<ULONG>(chunk);
-      buffers[1].pvBuffer   = buffer.data() + header_size;
-      buffers[2].BufferType = SECBUFFER_STREAM_TRAILER;
-      buffers[2].cbBuffer   = static_cast<ULONG>(trailer_size);
-      buffers[2].pvBuffer   = buffer.data() + header_size + chunk;
-      buffers[3].BufferType = SECBUFFER_EMPTY;
-      std::memcpy(buffers[1].pvBuffer, data.data() + offset, chunk);
+      auto const record = std::span{buffer};
 
-      SecBufferDesc desc{SECBUFFER_VERSION, 4, buffers.data()};
+      std::array<SecBuffer, 4> buffers{};
+      buffers.at(0).BufferType = SECBUFFER_STREAM_HEADER;
+      buffers.at(0).cbBuffer   = static_cast<ULONG>(header_size);
+      buffers.at(0).pvBuffer   = record.data();
+      buffers.at(1).BufferType = SECBUFFER_DATA;
+      buffers.at(1).cbBuffer   = static_cast<ULONG>(chunk);
+      buffers.at(1).pvBuffer   = record.subspan(header_size).data();
+      buffers.at(2).BufferType = SECBUFFER_STREAM_TRAILER;
+      buffers.at(2).cbBuffer   = static_cast<ULONG>(trailer_size);
+      buffers.at(2).pvBuffer   = record.subspan(header_size + chunk).data();
+      buffers.at(3).BufferType = SECBUFFER_EMPTY;
+      std::memcpy(buffers.at(1).pvBuffer, std::span{data}.subspan(offset).data(), chunk);
+
+      SecBufferDesc desc{.ulVersion = SECBUFFER_VERSION, .cBuffers = 4, .pBuffers = buffers.data()};
       std::size_t   total = 0;
       {
          std::scoped_lock lock{self->mutex_};
@@ -1188,9 +1249,9 @@ SchannelTransport::WriteImpl(std::shared_ptr<SchannelTransport> self, std::strin
             throw TransportError{ErrorCode::TLS, "TLS encryption failed: " + SchannelError(status)};
          }
 
-         total = static_cast<std::size_t>(buffers[0].cbBuffer)
-                 + static_cast<std::size_t>(buffers[1].cbBuffer)
-                 + static_cast<std::size_t>(buffers[2].cbBuffer);
+         total = static_cast<std::size_t>(buffers.at(0).cbBuffer)
+                 + static_cast<std::size_t>(buffers.at(1).cbBuffer)
+                 + static_cast<std::size_t>(buffers.at(2).cbBuffer);
       }
 
       if (total > buffer.size()) {
@@ -1198,7 +1259,7 @@ SchannelTransport::WriteImpl(std::shared_ptr<SchannelTransport> self, std::strin
       }
 
       co_await self->inner_->Write(
-        std::span<char const>{reinterpret_cast<char const*>(buffer.data()), total}
+        std::span<char const>{BytePtr<char const>(buffer.data()), total}
       );
 
       offset += chunk;

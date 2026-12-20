@@ -222,7 +222,7 @@ SessionStore::Open(std::string_view cookie_header, HttpResponse& response) {
    }
 
    auto id = NewIdLocked();
-   entries_.emplace(id, Entry{now + ttl});
+   entries_.try_emplace(id, now + ttl);
    auto const seconds = std::chrono::duration_cast<std::chrono::seconds>(ttl).count();
    response.AddCookie(MakeCookie(id, static_cast<std::int64_t>(seconds)));
    return std::make_shared<SessionEnabler>(id, std::map<std::string, std::string, std::less<>>{});

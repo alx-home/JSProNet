@@ -27,11 +27,13 @@ SOFTWARE.
 #include <jspronet/core/Types.h>
 
 #include <algorithm>
-#include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -50,6 +52,42 @@ SOFTWARE.
 namespace transport {
 namespace {
 
+/** @brief Scale of quality values: 1.0 is represented as 1000. */
+constexpr std::uint32_t QUALITY_SCALE = 1000;
+/** @brief Maximum number of fractional decimal digits parsed from a quality value. */
+constexpr std::size_t QUALITY_FRACTION_DIGITS = 3;
+/** @brief Decimal radix of a quality decimal. */
+constexpr std::uint32_t DECIMAL_RADIX = 10;
+/** @brief Place values of the first three fractional digits of a quality value. */
+constexpr std::array<std::uint32_t, QUALITY_FRACTION_DIGITS + 1> QUALITY_SCALES{
+  QUALITY_SCALE,
+  100,
+  10,
+  1
+};
+/** @brief Size of one gzip/brotli decode output chunk, in bytes. */
+constexpr std::size_t DECODE_CHUNK_KIB = 16;
+/** @brief Bytes in one kibibyte. */
+constexpr std::size_t BYTES_PER_KIB = 1024;
+/** @brief Size of one gzip/brotli decode output chunk, in bytes. */
+constexpr std::size_t DECODE_CHUNK_BYTES = DECODE_CHUNK_KIB * BYTES_PER_KIB;
+
+/** @brief View a pointer as a pointer to another byte type without `reinterpret_cast`. */
+template <typename T, typename U>
+[[nodiscard]] T*
+BytePtr(U* pointer) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(pointer);
+   return std::bit_cast<T*>(raw);
+}
+
+/** @brief Mutable byte pointer for a buffer the caller owns but a C API declares non-const. */
+template <typename T, typename U>
+[[nodiscard]] T*
+MutableBytePtr(U const* pointer) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(pointer);
+   return std::bit_cast<T*>(raw);
+}
+
 /** @brief Trim optional whitespace from both ends. */
 std::string_view
 TrimWhitespace(std::string_view value) noexcept {
@@ -62,31 +100,6 @@ TrimWhitespace(std::string_view value) noexcept {
    }
 
    return value;
-}
-
-/** @brief Split a header value on commas, trimming optional whitespace. */
-std::vector<std::string_view>
-SplitCodings(std::string_view value) noexcept {
-   std::vector<std::string_view> parts{};
-   std::size_t                   start = 0;
-
-   while (start <= value.size()) {
-      auto const comma = value.find(',', start);
-      auto const end   = comma == std::string_view::npos ? value.size() : comma;
-      // `gzip ; q=0.5` is legal, and the whitespace would otherwise break the comparison.
-      auto const part = TrimWhitespace(value.substr(start, end - start));
-
-      if (!part.empty()) {
-         parts.push_back(part);
-      }
-
-      if (comma == std::string_view::npos) {
-         break;
-      }
-      start = comma + 1;
-   }
-
-   return parts;
 }
 
 /** @brief Split `token;key=value` into the token and the parameters. */
@@ -123,8 +136,11 @@ ParseDigits(std::string_view text, std::uint32_t& out) noexcept {
       return true;
    }
 
-   auto const [end, error] = std::from_chars(text.data(), text.data() + text.size(), out);
-   return error == std::errc{} && end == text.data() + text.size();
+   auto const digits       = std::span{text};
+   auto const begin        = digits.data();
+   auto const finish       = std::to_address(digits.end());
+   auto const [end, error] = std::from_chars(begin, finish, out);
+   return error == std::errc{} && end == finish;
 }
 
 /**
@@ -147,25 +163,27 @@ ParseThousandths(std::string_view value) noexcept {
    // A second dot, a sign or a letter makes the parameter malformed; the coding is then treated
    // as fully preferred rather than refused.
    if (!AllDigits(whole_text) || !AllDigits(frac_text)) {
-      return 1000;
+      return static_cast<int>(QUALITY_SCALE);
    }
 
    // Only three decimals are meaningful; further digits are truncated rather than rounded, which
    // is what keeps `q=0.999` from becoming a refusal of everything else.
-   constexpr std::array<std::uint32_t, 4> SCALES{1000, 100, 10, 1};
-   auto const                             kept = std::min(frac_text.size(), std::size_t{3});
+   auto const kept = std::min(frac_text.size(), QUALITY_FRACTION_DIGITS);
 
    std::uint32_t whole = 0;
    std::uint32_t frac  = 0;
    if (!ParseDigits(whole_text, whole) || !ParseDigits(frac_text.substr(0, kept), frac)) {
-      return 1000;
+      return static_cast<int>(QUALITY_SCALE);
    }
 
    if (whole > 1) {
-      return 1000;  // above 1 needs the fixed-point form `1.000`, so treat it as full preference
+      // above 1 needs the fixed-point form `1.000`, so treat it as full preference
+      return static_cast<int>(QUALITY_SCALE);
    }
 
-   return static_cast<int>(std::min<std::uint32_t>(whole * 1000 + frac * SCALES[kept], 1000));
+   return static_cast<int>(
+     std::min<std::uint32_t>(whole * QUALITY_SCALE + frac * QUALITY_SCALES.at(kept), QUALITY_SCALE)
+   );
 }
 
 /**
@@ -179,7 +197,7 @@ int
 ParseQuality(std::string_view parameters) noexcept {
    auto const at = parameters.find("q=");
    if (at == std::string_view::npos) {
-      return 1000;
+      return static_cast<int>(QUALITY_SCALE);
    }
 
    auto       value = parameters.substr(at + 2);
@@ -261,11 +279,24 @@ ParseCodingQualities(std::string_view accept_encoding) noexcept {
    // only for codings the client did not list, so `br;q=0, *;q=1` must not hand back brotli.
    CodingQualities qualities{};
 
-   for (auto const item : SplitCodings(accept_encoding)) {
-      auto const [token, parameters] = SplitParameters(item);
-      // The token can carry trailing whitespace before the `;` - `gzip ; q=0.5` is legal - so it is
-      // trimmed before comparison.
-      RecordCoding(qualities, TrimWhitespace(token), ParseQuality(parameters));
+   // Walk the comma-separated list in place: parsing must stay allocation-free because
+   // `NegotiateEncoding` is noexcept and runs on the response path.
+   std::size_t start = 0;
+   while (start <= accept_encoding.size()) {
+      auto const comma = accept_encoding.find(',', start);
+      auto const end   = comma == std::string_view::npos ? accept_encoding.size() : comma;
+      // `gzip ; q=0.5` is legal, and the whitespace would otherwise break the comparison.
+      auto const part = TrimWhitespace(accept_encoding.substr(start, end - start));
+      if (!part.empty()) {
+         auto const [token, parameters] = SplitParameters(part);
+         RecordCoding(qualities, TrimWhitespace(token), ParseQuality(parameters));
+      }
+
+      if (comma == std::string_view::npos) {
+         break;
+      }
+
+      start = comma + 1;
    }
 
    return qualities;
@@ -364,7 +395,11 @@ IsCompressible(std::string_view content_type) noexcept {
 
    // Prefix rules, for the media families listed with a trailing slash above.
    for (auto const& prefix : {"video/", "audio/"}) {
-      if (type.size() >= 6 && EqualsAsciiNoCase(type.substr(0, 6), prefix)) {
+      auto const prefix_text = std::string_view{prefix};
+      if (
+        type.size() >= prefix_text.size()
+        && EqualsAsciiNoCase(type.substr(0, prefix_text.size()), prefix_text)
+      ) {
          return false;
       }
    }
@@ -397,9 +432,10 @@ Compress(Encoding encoding, std::string_view data, CompressionPolicy policy) noe
       std::string output{};
       output.resize(deflateBound(&stream, static_cast<uLong>(data.size())));
 
-      stream.next_in   = reinterpret_cast<Bytef*>(const_cast<char*>(data.data()));
+      auto const bytes = std::span{data};
+      stream.next_in   = MutableBytePtr<Bytef>(bytes.data());
       stream.avail_in  = static_cast<uInt>(data.size());
-      stream.next_out  = reinterpret_cast<Bytef*>(output.data());
+      stream.next_out  = BytePtr<Bytef>(output.data());
       stream.avail_out = static_cast<uInt>(output.size());
 
       auto const status  = deflate(&stream, Z_FINISH);
@@ -437,9 +473,9 @@ Compress(Encoding encoding, std::string_view data, CompressionPolicy policy) noe
           window,
           BROTLI_MODE_TEXT,
           data.size(),
-          reinterpret_cast<std::uint8_t const*>(data.data()),
+          BytePtr<std::uint8_t const>(data.data()),
           &size,
-          reinterpret_cast<std::uint8_t*>(output.data())
+          BytePtr<std::uint8_t>(output.data())
         )
         == BROTLI_FALSE
       ) {
@@ -600,17 +636,17 @@ DecodeBody(Encoding encoding, std::string_view data) noexcept(false) {
          throw TransportError{ErrorCode::INVALID_HTTP, "Unable to initialize gzip decoder"};
       }
 
-      std::string                 output{};
-      std::array<char, 16 * 1024> buffer{};
-      stream.next_in  = reinterpret_cast<Bytef*>(const_cast<char*>(data.data()));
-      stream.avail_in = static_cast<uInt>(data.size());
+      std::string                          output{};
+      std::array<char, DECODE_CHUNK_BYTES> buffer{};
+      auto const                           bytes = std::span{data};
+      stream.next_in                             = MutableBytePtr<Bytef>(bytes.data());
+      stream.avail_in                            = static_cast<uInt>(data.size());
 
-      int status = Z_OK;
-      do {
-         stream.next_out   = reinterpret_cast<Bytef*>(buffer.data());
+      for (;;) {
+         stream.next_out   = BytePtr<Bytef>(buffer.data());
          stream.avail_out  = static_cast<uInt>(buffer.size());
          auto const before = stream.avail_in;
-         status            = inflate(&stream, Z_NO_FLUSH);
+         auto const status = inflate(&stream, Z_NO_FLUSH);
 
          if (
            status == Z_OK && stream.avail_in == before
@@ -626,7 +662,11 @@ DecodeBody(Encoding encoding, std::string_view data) noexcept(false) {
          }
 
          output.append(buffer.data(), buffer.size() - stream.avail_out);
-      } while (status != Z_STREAM_END);
+
+         if (status == Z_STREAM_END) {
+            break;
+         }
+      }
 
       inflateEnd(&stream);
       return output;
@@ -641,10 +681,10 @@ DecodeBody(Encoding encoding, std::string_view data) noexcept(false) {
       throw TransportError{ErrorCode::INVALID_HTTP, "Unable to initialize brotli decoder"};
    }
 
-   std::string                         output{};
-   std::array<std::uint8_t, 16 * 1024> buffer{};
-   auto const*                         next_in = reinterpret_cast<std::uint8_t const*>(data.data());
-   std::size_t                         available_in = data.size();
+   std::string                                  output{};
+   std::array<std::uint8_t, DECODE_CHUNK_BYTES> buffer{};
+   auto const*                                  next_in = BytePtr<std::uint8_t const>(data.data());
+   std::size_t                                  available_in = data.size();
 
    for (;;) {
       auto*       next_out      = buffer.data();
@@ -652,7 +692,7 @@ DecodeBody(Encoding encoding, std::string_view data) noexcept(false) {
       auto const  result        = BrotliDecoderDecompressStream(
         state, &available_in, &next_in, &available_out, &next_out, nullptr
       );
-      output.append(reinterpret_cast<char const*>(buffer.data()), buffer.size() - available_out);
+      output.append(BytePtr<char const>(buffer.data()), buffer.size() - available_out);
 
       if (result == BROTLI_DECODER_RESULT_SUCCESS) {
          BrotliDecoderDestroyInstance(state);

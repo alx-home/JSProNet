@@ -43,6 +43,7 @@ SOFTWARE.
 #   include <cstddef>
 #   include <cstdint>
 #   include <functional>
+#   include <memory>
 #   include <mutex>
 #   include <vector>
 
@@ -59,8 +60,9 @@ namespace transport::detail {
  */
 inline std::atomic<std::size_t>&
 LiveOperations() noexcept {
-   static std::atomic<std::size_t> s__count{0};
-   return s__count;
+   static std::shared_ptr<std::atomic<std::size_t>> const COUNTER =
+     std::make_shared<std::atomic<std::size_t>>(0);
+   return *COUNTER;
 }
 
 /**

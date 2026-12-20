@@ -57,7 +57,12 @@ namespace {
 using namespace transport;
 using namespace std::chrono_literals;
 
-std::string const COVERAGE_SECRET = "0123456789abcdef-coverage-secret";
+/** @brief Shared secret used by the coverage scenarios. */
+std::string const&
+CoverageSecret() {
+   static std::string const SECRET = "0123456789abcdef-coverage-secret";
+   return SECRET;
+}
 
 constexpr std::uint16_t        COVERAGE_PORT    = 8080;
 constexpr std::uint8_t         IPV4_FAMILY      = 4;
@@ -115,7 +120,7 @@ ProxyOptions() {
    SecurityOptions options{};
    options.exposure_      = Exposure::REVERSE_PROXY;
    options.allowed_hosts_ = {"vfrnav.example.com"};
-   options.shared_secret_ = COVERAGE_SECRET;
+   options.shared_secret_ = CoverageSecret();
    options.port_          = COVERAGE_PORT;
    return options;
 }
@@ -186,7 +191,7 @@ public:
       return insert_result_;
    }
 
-   std::optional<SessionRecord> Find(std::string_view /*id*/) const override {
+   [[nodiscard]] std::optional<SessionRecord> Find(std::string_view /*id*/) const override {
       if (throw_find_) {
          throw std::runtime_error{"find failed"};
       }
@@ -214,7 +219,7 @@ public:
       record_.reset();
    }
 
-   std::size_t Count() const override {
+   [[nodiscard]] std::size_t Count() const override {
       if (throw_count_) {
          throw std::runtime_error{"count failed"};
       }
@@ -447,14 +452,14 @@ TEST_CASE("SecurityOptions validation rejects misconfiguration", "[security][cov
 
    SecurityOptions direct_hosts{};
    direct_hosts.exposure_      = Exposure::DIRECT;
-   direct_hosts.shared_secret_ = COVERAGE_SECRET;
+   direct_hosts.shared_secret_ = CoverageSecret();
    direct_hosts.tls_           = std::make_shared<FlagTlsEngine>(true);
    REQUIRE_THROWS_AS(SecurityPolicy{direct_hosts}, std::invalid_argument);
 
    SecurityOptions direct_tls{};
    direct_tls.exposure_        = Exposure::DIRECT;
    direct_tls.allowed_hosts_   = {"example.com"};
-   direct_tls.shared_secret_   = COVERAGE_SECRET;
+   direct_tls.shared_secret_   = CoverageSecret();
    direct_tls.trusted_proxies_ = {"127.0.0.1"};
    REQUIRE_THROWS_AS(SecurityPolicy{direct_tls}, std::invalid_argument);
    direct_tls.tls_ = std::make_shared<FlagTlsEngine>(false);
@@ -628,7 +633,7 @@ TEST_CASE("Guard, bans and hooks cover refusal variants", "[security][coverage]"
 
    // Empty peer address is never a trusted proxy.
    auto const untrusted = policy.Authorize(
-     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", COVERAGE_SECRET}}), "", false
+     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", CoverageSecret()}}), "", false
    );
    REQUIRE_FALSE(untrusted.allowed_);
 
@@ -667,7 +672,7 @@ TEST_CASE("Guard, bans and hooks cover refusal variants", "[security][coverage]"
    // Upgrade calls have their own bucket: exhausting it refuses the next upgrade with 429.
    REQUIRE(policy.CheckRate("127.0.0.9|upgrade").allowed_);
    auto const limited = policy.Guard(
-     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", COVERAGE_SECRET}}), "127.0.0.9", true
+     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", CoverageSecret()}}), "127.0.0.9", true
    );
    REQUIRE(limited.has_value());
    REQUIRE(limited.value_or(HttpResponse{}).status_ == Status::TOO_MANY_REQUESTS);
@@ -752,7 +757,7 @@ TEST_CASE("Security branches cover boundary conditions", "[security][coverage]")
    REQUIRE_FALSE(
      proxy.HasValidSecret(MakeRequest(Method::GET, "/", {{"Cookie", "jspronet_session=invalid"}}))
    );
-   REQUIRE(proxy.HasValidSecret(MakeRequest(Method::GET, "/?token=" + COVERAGE_SECRET)));
+   REQUIRE(proxy.HasValidSecret(MakeRequest(Method::GET, "/?token=" + CoverageSecret())));
 
    auto const forwarded =
      MakeRequest(Method::GET, "/", {{"X-Forwarded-For", " , , 203.0.113.7 , "}});
@@ -864,7 +869,7 @@ TEST_CASE("Security branches cover boundary conditions", "[security][coverage]")
    SecurityOptions direct_options{};
    direct_options.exposure_                = Exposure::DIRECT;
    direct_options.allowed_hosts_           = {"example.com"};
-   direct_options.shared_secret_           = COVERAGE_SECRET;
+   direct_options.shared_secret_           = CoverageSecret();
    direct_options.tls_                     = std::make_shared<FlagTlsEngine>(true);
    direct_options.content_security_policy_ = "default-src 'none'";
    direct_options.log_access_              = false;
@@ -985,7 +990,7 @@ TEST_CASE("Security helpers cover remaining short-circuit branches", "[security]
    explicit_bind.exposure_      = Exposure::DIRECT;
    explicit_bind.bind_address_  = "0.0.0.0";
    explicit_bind.allowed_hosts_ = {"example.com"};
-   explicit_bind.shared_secret_ = COVERAGE_SECRET;
+   explicit_bind.shared_secret_ = CoverageSecret();
    explicit_bind.tls_           = std::make_shared<FlagTlsEngine>(true);
    explicit_bind.log_access_    = false;
    SecurityPolicy explicit_policy{explicit_bind};
@@ -1006,10 +1011,10 @@ TEST_CASE("Security helpers cover remaining short-circuit branches", "[security]
    // Wrong credentials of each kind are rejected without throwing.
    SecurityPolicy proxy{ProxyOptions()};
    REQUIRE_FALSE(proxy.HasValidSecret(
-     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", std::string(COVERAGE_SECRET.size(), 'x')}})
+     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", std::string(CoverageSecret().size(), 'x')}})
    ));
    REQUIRE_FALSE(proxy.HasValidSecret(MakeRequest(
-     Method::GET, "/", {{"Authorization", "Bearer " + std::string(COVERAGE_SECRET.size(), 'x')}}
+     Method::GET, "/", {{"Authorization", "Bearer " + std::string(CoverageSecret().size(), 'x')}}
    )));
    REQUIRE_FALSE(proxy.HasValidSecret(MakeRequest(Method::GET, "/?token=wrong-token-value")));
    REQUIRE_FALSE(proxy.HasValidSecret(
@@ -1091,7 +1096,7 @@ TEST_CASE("Security helpers cover remaining short-circuit branches", "[security]
 
    HttpResponse secret_response = HttpResponse::Text(Status::OK, "ok");
    proxy_cookies.Filter(
-     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", COVERAGE_SECRET}}),
+     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", CoverageSecret()}}),
      secret_response,
      "127.0.0.1"
    );
@@ -1232,7 +1237,7 @@ TEST_CASE("Security helpers cover remaining short-circuit branches", "[security]
    SecurityPolicy filter_policy{ProxyOptions()};
    HttpResponse   non_ok_response = HttpResponse::Text(Status::FORBIDDEN, "nope");
    filter_policy.Filter(
-     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", COVERAGE_SECRET}}),
+     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", CoverageSecret()}}),
      non_ok_response,
      "127.0.0.1"
    );
@@ -1243,7 +1248,7 @@ TEST_CASE("Security helpers cover remaining short-circuit branches", "[security]
      MakeRequest(
        Method::GET,
        "/",
-       {{"X-JSProNet-Auth", COVERAGE_SECRET}, {"Cookie", "jspronet_session=invalid"}}
+       {{"X-JSProNet-Auth", CoverageSecret()}, {"Cookie", "jspronet_session=invalid"}}
      ),
      reissue,
      "127.0.0.1"
@@ -1256,7 +1261,7 @@ TEST_CASE("Security helpers cover remaining short-circuit branches", "[security]
    SecurityPolicy direct_filter_policy{direct_filter};
    HttpResponse   direct_with_secret = HttpResponse::Text(Status::OK, "ok");
    direct_filter_policy.Filter(
-     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", COVERAGE_SECRET}}),
+     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", CoverageSecret()}}),
      direct_with_secret,
      "198.51.100.1"
    );

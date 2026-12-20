@@ -73,6 +73,11 @@ public:
    explicit SchannelTlsEngine(SchannelServerConfig config) noexcept(false);
    ~SchannelTlsEngine() override;
 
+   SchannelTlsEngine(SchannelTlsEngine const&)            = delete;
+   SchannelTlsEngine& operator=(SchannelTlsEngine const&) = delete;
+   SchannelTlsEngine(SchannelTlsEngine&&)                 = delete;
+   SchannelTlsEngine& operator=(SchannelTlsEngine&&)      = delete;
+
    /** @brief Perform the Schannel server handshake and return the encrypting transport. */
    Promise<std::shared_ptr<ITransport>> Wrap(
      SocketReadiness& readiness,

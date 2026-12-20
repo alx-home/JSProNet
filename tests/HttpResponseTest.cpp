@@ -29,6 +29,9 @@ SOFTWARE.
 
 namespace {
 
+constexpr std::uint16_t VENDOR_STATUS_CODE    = 599;
+constexpr std::uint16_t NOT_FOUND_STATUS_CODE = 404;
+
 /**
  * @brief Remove the `Date` header, so an exact-byte assertion can ignore it.
  *
@@ -152,13 +155,13 @@ TEST_CASE("HTTP responses reject status and header injection", "[transport]") {
       REQUIRE(response.Serialize().starts_with("HTTP/1.1 418 Short and stout\r\n"));
    }
    SECTION("vendor status code") {
-      response.status_code_ = static_cast<std::uint16_t>(599);
+      response.status_code_ = VENDOR_STATUS_CODE;
       REQUIRE(response.Serialize().starts_with("HTTP/1.1 599 Unknown\r\n"));
    }
    SECTION("an overridden code keeps its registered phrase") {
       // `status_code_` wins over `status_`, and a code that names a status must still produce the
       // phrase for that status rather than the generic fallback.
-      response.status_code_ = static_cast<std::uint16_t>(404);
+      response.status_code_ = NOT_FOUND_STATUS_CODE;
       REQUIRE(response.Serialize().starts_with("HTTP/1.1 404 Not Found\r\n"));
    }
    SECTION("empty header name") {

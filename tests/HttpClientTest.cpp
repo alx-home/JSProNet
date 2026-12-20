@@ -40,7 +40,9 @@ SOFTWARE.
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <bit>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -62,9 +64,31 @@ namespace {
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 
+constexpr std::chrono::milliseconds DEFAULT_WAIT_BUDGET{5'000};
+constexpr std::chrono::milliseconds CONNECT_TIMEOUT{2'000};
+constexpr std::chrono::milliseconds LONG_CONNECT_TIMEOUT{5'000};
+constexpr std::chrono::milliseconds CLIENT_REQUEST_TIMEOUT{150};
+constexpr std::chrono::milliseconds SLOW_RESPONSE_DELAY{700};
+constexpr std::chrono::milliseconds POOL_RESPONSE_DELAY{100};
+constexpr std::chrono::milliseconds STALE_IDLE_TIMEOUT{100};
+constexpr std::chrono::milliseconds SERVER_REQUEST_TIMEOUT{5'000};
+constexpr std::chrono::milliseconds STALE_POOL_DELAY{300};
+constexpr std::chrono::milliseconds HTTP2_CONNECT_TIMEOUT{200};
+constexpr std::chrono::milliseconds RAW_SERVER_POLL_TIMEOUT{50};
+constexpr std::uint16_t             UNUSED_HTTP_PORT        = 80;
+constexpr std::size_t               RAW_SERVER_BUFFER_BYTES = 1024;
+constexpr int                       RAW_SERVER_ACCEPT_POLLS = 2000;
+
+/** @brief View an IPv4 socket address as the generic `sockaddr` the socket API takes. */
+sockaddr*
+SockAddr(sockaddr_in& address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(&address);
+   return std::bit_cast<sockaddr*>(raw);
+}
+
 template <typename T>
 void
-WaitDone(Promise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
+WaitDone(Promise<T>& promise, std::chrono::milliseconds budget = DEFAULT_WAIT_BUDGET) {
    auto const deadline = Clock::now() + budget;
    while (!promise.Done() && Clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
@@ -95,12 +119,30 @@ ErrorOf(Promise<T>& promise) {
 }
 
 struct ServerGuard {
-   transport::Server&   server_;
-   Promise<void> const& running_;
+   transport::Server*   server_;
+   Promise<void> const* running_;
+
+   ServerGuard(transport::Server& server, Promise<void> const& running) noexcept
+      : server_{&server}
+      , running_{&running} {}
+
+   ServerGuard(ServerGuard const&)            = delete;
+   ServerGuard& operator=(ServerGuard const&) = delete;
+   ServerGuard(ServerGuard&&)                 = delete;
+   ServerGuard& operator=(ServerGuard&&)      = delete;
 
    ~ServerGuard() {
-      server_.Stop();
-      running_.WaitDone();
+      try {
+         if (server_ != nullptr) {
+            server_->Stop();
+         }
+         if (running_ != nullptr) {
+            running_->WaitDone();
+         }
+      } catch (...) {
+         // The guard runs during stack unwinding; a shutdown failure must not terminate the test.
+         static_cast<void>(0);
+      }
    }
 };
 
@@ -131,7 +173,7 @@ public:
       );
    }
 
-   bool Secured() const noexcept override { return true; }
+   [[nodiscard]] bool Secured() const noexcept override { return true; }
 
    std::string ServerName() const {
       std::scoped_lock lock{mutex_};
@@ -359,7 +401,7 @@ TEST_CASE("HttpClient applies its overall deadline to a slow response", "[client
 
    auto server = transport::Server::Create(config);
    server->OnRequest([](transport::Server::Request const&) {
-      std::this_thread::sleep_for(700ms);
+      std::this_thread::sleep_for(SLOW_RESPONSE_DELAY);
       return transport::HttpResponse::Text(transport::Status::OK, "late");
    });
 
@@ -369,7 +411,7 @@ TEST_CASE("HttpClient applies its overall deadline to a slow response", "[client
    Pool<true, 2>              pool{"http client timeout test"};
    transport::SocketReadiness readiness{pool};
    auto                       client_config = transport::HttpClientConfig{};
-   client_config.timeouts_.request_         = 150ms;
+   client_config.timeouts_.request_         = CLIENT_REQUEST_TIMEOUT;
    transport::HttpClient client{readiness, client_config};
 
    auto       request = client.Get(LocalUrl(*server, "/slow"));
@@ -426,7 +468,7 @@ public:
       return Promise<transport::ClientTlsResult>{std::move(promise)};
    }
 
-   bool Secured() const noexcept override { return true; }
+   [[nodiscard]] bool Secured() const noexcept override { return true; }
 };
 
 std::string
@@ -657,7 +699,7 @@ TEST_CASE("HttpClient closes excess pooled connections", "[client]") {
 
    auto server = transport::Server::Create(config);
    server->OnRequest([](transport::Server::Request const& request) {
-      std::this_thread::sleep_for(100ms);
+      std::this_thread::sleep_for(POOL_RESPONSE_DELAY);
       return transport::HttpResponse::Text(transport::Status::OK, std::string{request.Target()});
    });
 
@@ -707,10 +749,10 @@ TEST_CASE("HttpClient retries a stale pooled keep-alive connection", "[client]")
    transport::ServerConfig config{};
    config.port_                = 0;
    config.require_same_origin_ = false;
-   config.timeouts_.idle_      = 100ms;
-   config.timeouts_.header_    = 5000ms;
-   config.timeouts_.body_      = 5000ms;
-   config.timeouts_.request_   = 5000ms;
+   config.timeouts_.idle_      = STALE_IDLE_TIMEOUT;
+   config.timeouts_.header_    = SERVER_REQUEST_TIMEOUT;
+   config.timeouts_.body_      = SERVER_REQUEST_TIMEOUT;
+   config.timeouts_.request_   = SERVER_REQUEST_TIMEOUT;
 
    auto server = transport::Server::Create(config);
    server->OnRequest([](transport::Server::Request const&) {
@@ -725,7 +767,7 @@ TEST_CASE("HttpClient retries a stale pooled keep-alive connection", "[client]")
 
    auto first = client.Get(LocalUrl(*server, "/first"));
    REQUIRE(ValueOf(first).body_ == "alive");
-   std::this_thread::sleep_for(300ms);
+   std::this_thread::sleep_for(STALE_POOL_DELAY);
 
    auto second = client.Get(LocalUrl(*server, "/second"));
    REQUIRE(ValueOf(second).body_ == "alive");
@@ -736,7 +778,9 @@ TEST_CASE("TcpConnector reports DNS and connection failures", "[client]") {
    Pool<true, 2>              pool{"tcp connector failure test"};
    transport::SocketReadiness readiness{pool};
 
-   auto bad_name = transport::TcpConnector::Connect(readiness, "256.256.256.256", 80, 2000ms);
+   auto bad_name = transport::TcpConnector::Connect(
+     readiness, "256.256.256.256", UNUSED_HTTP_PORT, CONNECT_TIMEOUT
+   );
    REQUIRE(ErrorOf(bad_name).Code() == transport::ErrorCode::DNS);
 
    std::uint16_t unused_port = 0;
@@ -748,19 +792,20 @@ TEST_CASE("TcpConnector reports DNS and connection failures", "[client]") {
 #else
       socklen_t length = sizeof(address);
 #endif
-      REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+      REQUIRE(getsockname(listener, SockAddr(address), &length) == 0);
       unused_port = ntohs(address.sin_port);
       transport::SocketPlatform::Close(listener);
    }
 
-   auto refused     = transport::TcpConnector::Connect(readiness, "127.0.0.1", unused_port, 2000ms);
+   auto refused =
+     transport::TcpConnector::Connect(readiness, "127.0.0.1", unused_port, CONNECT_TIMEOUT);
    auto const error = ErrorOf(refused);
    bool const expected =
      error.Code() == transport::ErrorCode::CONNECT || error.Code() == transport::ErrorCode::TIMEOUT;
    REQUIRE(expected);
 
    auto refused_long =
-     transport::TcpConnector::Connect(readiness, "127.0.0.1", unused_port, 5000ms);
+     transport::TcpConnector::Connect(readiness, "127.0.0.1", unused_port, LONG_CONNECT_TIMEOUT);
    auto const refused_error = ErrorOf(refused_long);
    bool const refused_ok    = refused_error.Code() == transport::ErrorCode::CONNECT
                               || refused_error.Code() == transport::ErrorCode::TIMEOUT;
@@ -773,9 +818,10 @@ TEST_CASE("TcpConnector reports DNS and connection failures", "[client]") {
 #else
    socklen_t llen = sizeof(laddr);
 #endif
-   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&laddr), &llen) == 0);
+   REQUIRE(getsockname(listener, SockAddr(laddr), &llen) == 0);
    auto const success_port = ntohs(laddr.sin_port);
-   auto success = transport::TcpConnector::Connect(readiness, "127.0.0.1", success_port, 2000ms);
+   auto       success =
+     transport::TcpConnector::Connect(readiness, "127.0.0.1", success_port, CONNECT_TIMEOUT);
    auto connected_handle = ValueOf(success);
    REQUIRE(transport::SocketPlatform::Valid(connected_handle));
    transport::SocketPlatform::Close(connected_handle);
@@ -797,7 +843,7 @@ public:
       );
    }
 
-   bool Secured() const noexcept override { return true; }
+   [[nodiscard]] bool Secured() const noexcept override { return true; }
 };
 
 }  // namespace
@@ -831,12 +877,13 @@ TEST_CASE("HttpClient reports malformed responses from a raw server", "[client]"
 #else
    socklen_t length = sizeof(address);
 #endif
-   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+   REQUIRE(getsockname(listener, SockAddr(address), &length) == 0);
    auto const port = ntohs(address.sin_port);
 
    std::thread server_thread{[listener]() {
       transport::NativeSocket client = transport::SocketPlatform::INVALID;
-      for (int i = 0; i < 2000 && !transport::SocketPlatform::Valid(client); ++i) {
+      for (int i = 0; i < RAW_SERVER_ACCEPT_POLLS && !transport::SocketPlatform::Valid(client);
+           ++i) {
          client = transport::SocketPlatform::Accept(listener);
          if (!transport::SocketPlatform::Valid(client)) {
             std::this_thread::sleep_for(1ms);
@@ -849,15 +896,15 @@ TEST_CASE("HttpClient reports malformed responses from a raw server", "[client]"
          transport::SocketPlatform                                platform{};
          std::array<transport::SocketPlatform::PollDescriptor, 1> descriptor{};
          auto const                                               wait_readable = [&] {
-            descriptor[0].fd      = client;
-            descriptor[0].events  = POLLIN;
-            descriptor[0].revents = 0;
-            static_cast<void>(platform.Poll(std::span{descriptor}, 50ms));
+            descriptor.at(0).fd      = client;
+            descriptor.at(0).events  = POLLIN;
+            descriptor.at(0).revents = 0;
+            static_cast<void>(platform.Poll(std::span{descriptor}, RAW_SERVER_POLL_TIMEOUT));
          };
 
-         auto const             deadline = std::chrono::steady_clock::now() + 5s;
-         std::string            request{};
-         std::array<char, 1024> buffer{};
+         auto const                                deadline = std::chrono::steady_clock::now() + 5s;
+         std::string                               request{};
+         std::array<char, RAW_SERVER_BUFFER_BYTES> buffer{};
          while (request.find("\r\n\r\n") == std::string::npos
                 && std::chrono::steady_clock::now() < deadline) {
             auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
@@ -908,10 +955,16 @@ TEST_CASE("HttpClient reports malformed responses from a raw server", "[client]"
 
    // If an assertion below fails, unwind joins the server thread instead of calling std::terminate.
    struct JoinOnExit {
-      std::thread& thread_;
+      std::thread* thread_;
+      explicit JoinOnExit(std::thread& thread) noexcept
+         : thread_{&thread} {}
+      JoinOnExit(JoinOnExit const&)            = delete;
+      JoinOnExit& operator=(JoinOnExit const&) = delete;
+      JoinOnExit(JoinOnExit&&)                 = delete;
+      JoinOnExit& operator=(JoinOnExit&&)      = delete;
       ~JoinOnExit() {
-         if (thread_.joinable()) {
-            thread_.join();
+         if (thread_->joinable()) {
+            thread_->join();
          }
       }
    } const join_on_exit{server_thread};
@@ -938,14 +991,14 @@ TEST_CASE("HttpClient rethrows prior-knowledge HTTP/2 dial failures", "[http2]")
 #   else
       socklen_t length = sizeof(address);
 #   endif
-      REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+      REQUIRE(getsockname(listener, SockAddr(address), &length) == 0);
       unused_port = ntohs(address.sin_port);
       transport::SocketPlatform::Close(listener);
    }
 
    auto client_config                   = transport::HttpClientConfig{};
    client_config.prior_knowledge_http2_ = true;
-   client_config.connect_timeout_       = 200ms;
+   client_config.connect_timeout_       = HTTP2_CONNECT_TIMEOUT;
    transport::HttpClient client{readiness, client_config};
 
    auto       url = transport::Url::Parse("http://127.0.0.1:" + std::to_string(unused_port) + "/");

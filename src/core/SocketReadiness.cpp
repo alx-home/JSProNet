@@ -37,6 +37,7 @@ SOFTWARE.
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstdint>
 #include <exception>
 #include <mutex>
 #include <stdexcept>
@@ -69,6 +70,9 @@ enum class CycleOutcome {
    STOP,
 };
 
+/** @brief Default blocking budget for a poll cycle when no waiter deadline is nearer. */
+constexpr std::int64_t DEFAULT_POLL_TIMEOUT_MS = 1000;
+
 /** @brief Descriptors and ids collected for one poll cycle. */
 struct Cycle {
    /** @brief Descriptors handed to `poll`, the wake socket first. */
@@ -78,7 +82,7 @@ struct Cycle {
    /** @brief Whether the reactor was asked to stop. */
    bool stop_{};
    /** @brief Blocking budget for this cycle, shortened to the nearest waiter deadline. */
-   std::chrono::milliseconds timeout_{1000};
+   std::chrono::milliseconds timeout_{DEFAULT_POLL_TIMEOUT_MS};
    /** @brief Registry revision this cycle was snapshotted from. */
    std::uint64_t revision_{};
 };
@@ -107,9 +111,15 @@ NamePollerThread() noexcept {
 #   if defined(_WIN32)
    HRESULT const result{SetThreadDescription(GetCurrentThread(), L"SocketReadiness")};
    if (FAILED(result)) {
-      ReportDiagnostic(
-        LogLevel::WARNING, "Failed to name socket readiness thread: " + std::to_string(result)
-      );
+      // Formatting the diagnostic allocates; naming the thread is best-effort, so a failure to
+      // build the message must not escape a noexcept function.
+      try {
+         ReportDiagnostic(
+           LogLevel::WARNING, "Failed to name socket readiness thread: " + std::to_string(result)
+         );
+      } catch (...) {
+         static_cast<void>(0);
+      }
    }
 #   elif (defined(__linux__) || defined(__APPLE__))
 #      ifdef __APPLE__
@@ -119,12 +129,15 @@ NamePollerThread() noexcept {
 #      endif
 
    if (result != 0) {
-
-      ReportDiagnostic(
-        LogLevel::WARNING,
-        "Failed to name socket readiness thread: "
-          + std::error_code(result, std::generic_category()).message()
-      );
+      try {
+         ReportDiagnostic(
+           LogLevel::WARNING,
+           "Failed to name socket readiness thread: "
+             + std::error_code(result, std::generic_category()).message()
+         );
+      } catch (...) {
+         static_cast<void>(0);
+      }
    }
 #   endif
 #endif
@@ -453,12 +466,12 @@ public:
       std::scoped_lock                                   lock{mutex_};
 
       for (std::size_t i = 0; i < cycle.ids_.size(); ++i) {
-         auto const events = cycle.descriptors_[i + 1].revents;
+         auto const events = cycle.descriptors_.at(i + 1).revents;
          if (!events) {
             continue;
          }
 
-         auto const it = pending_.find(cycle.ids_[i]);
+         auto const it = pending_.find(cycle.ids_.at(i));
          if (it == pending_.end()) {
             continue;
          }
@@ -995,8 +1008,10 @@ private:
    WaitRegistry                registry_{};
    std::mutex                  stop_mutex_{};
    std::mutex                  failure_mutex_{};
-   std::exception_ptr          failure_{};
-   std::thread                 thread_{};
+   // clang-tidy's throw-keyword-missing check rejects a braced `std::exception_ptr` initializer;
+   // default construction already yields an empty exception pointer.
+   std::exception_ptr failure_;
+   std::thread        thread_{};
 };
 
 SocketReadiness::SocketReadiness(CompletionDispatcher dispatcher) noexcept(false)

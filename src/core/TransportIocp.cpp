@@ -33,6 +33,7 @@ SOFTWARE.
 
 #   include <algorithm>
 #   include <atomic>
+#   include <bit>
 #   include <chrono>
 #   include <climits>
 #   include <cstddef>
@@ -50,6 +51,19 @@ SOFTWARE.
 
 namespace transport {
 namespace {
+
+/** @brief View a Winsock handle as the Win32 `HANDLE` the cancel API takes. */
+[[nodiscard]] HANDLE
+Win32Handle(NativeSocket socket) noexcept {
+   return std::bit_cast<HANDLE>(static_cast<std::uintptr_t>(socket));
+}
+
+/** @brief Mutable byte pointer for a buffer the caller owns but `WSABUF` cannot declare const. */
+[[nodiscard]] char*
+MutableBytes(std::span<char const> data) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(data.data());
+   return std::bit_cast<char*>(raw);
+}
 
 /**
  * @brief Completion-driven transport over `WSARecv`/`WSASend`.
@@ -94,12 +108,14 @@ public:
       // Cancel before closing. An overlapped operation still posted when the handle goes away does
       // complete with `ERROR_OPERATION_ABORTED`, but relying on that ordering is how a coroutine
       // ends up waiting for ever.
-      ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
+      ::CancelIoEx(Win32Handle(socket_), nullptr);
       SocketPlatform::Close(socket_);
    }
 
    IocpTransport(IocpTransport const&)            = delete;
    IocpTransport& operator=(IocpTransport const&) = delete;
+   IocpTransport(IocpTransport&&)                 = delete;
+   IocpTransport& operator=(IocpTransport&&)      = delete;
 
    Promise<std::size_t> Read(std::span<char> buffer) noexcept(false) override {
       if (stopped_.load()) {
@@ -138,7 +154,7 @@ public:
       }
 
       // Outstanding operations complete with an abort status; their handlers report `CANCELLED`.
-      ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
+      ::CancelIoEx(Win32Handle(socket_), nullptr);
    }
 
    void SetReadDeadline(Duration budget) noexcept override {
@@ -198,7 +214,7 @@ private:
             operation->buffers_.push_back(
               WSABUF{
                 .len = static_cast<ULONG>(std::min<std::size_t>(part.size(), ULONG_MAX)),
-                .buf = const_cast<char*>(part.data()),
+                .buf = MutableBytes(part),
               }
             );
          }
@@ -246,7 +262,7 @@ private:
             }
 
             operation->timed_out_.store(true);
-            ::CancelIoEx(reinterpret_cast<HANDLE>(operation->socket_), &operation->base_);
+            ::CancelIoEx(Win32Handle(operation->socket_), &operation->base_);
          });
       }
 
@@ -262,7 +278,7 @@ private:
       // The deadline can expire between registering it and posting the request. Re-check so the
       // operation is cancelled rather than left waiting for a peer that may never answer.
       if (operation->timed_out_.load()) {
-         ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), &operation->base_);
+         ::CancelIoEx(Win32Handle(socket_), &operation->base_);
       }
 
       return std::move(handle);
@@ -284,12 +300,12 @@ private:
      std::uint32_t                                         bytes,
      int                                                   error
    ) noexcept {
-      if (error == 0) {
-         (*resolve)(static_cast<std::size_t>(bytes));
-         return;
-      }
-
       try {
+         if (error == 0) {
+            (*resolve)(static_cast<std::size_t>(bytes));
+            return;
+         }
+
          if (error == ERROR_OPERATION_ABORTED) {
             // Aborted by the deadline or by `Stop()`; the timer marks the operation first, so the
             // distinction is reliable.
@@ -315,6 +331,9 @@ private:
             ));
          }
       } catch (...) {
+         // Settlement runs on a completion thread that has no caller to report to; an allocation
+         // failure while building the rejection must not terminate the process.
+         static_cast<void>(0);
       }
    }
 
@@ -405,8 +424,9 @@ private:
          std::size_t cursor = index;
          std::size_t skip   = offset;
          while (cursor < parts.size() && pending.size() < SocketPlatform::MAX_VECTORED_PARTS) {
-            auto const part = parts[cursor].subspan(std::min(skip, parts[cursor].size()));
-            skip            = 0;
+            auto const current = parts.at(cursor);
+            auto const part    = current.subspan(std::min(skip, current.size()));
+            skip               = 0;
 
             if (!part.empty()) {
                pending.push_back(part);
@@ -430,7 +450,7 @@ private:
          // the resume point is inside a part, not at a boundary.
          auto remaining = sent;
          while (remaining > 0 && index < parts.size()) {
-            auto const left = parts[index].size() - offset;
+            auto const left = parts.at(index).size() - offset;
 
             if (remaining < left) {
                offset += remaining;

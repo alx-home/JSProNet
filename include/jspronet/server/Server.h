@@ -38,6 +38,7 @@ SOFTWARE.
 
 #include <promise/promise.h>
 
+#include <array>
 #include <cstdint>
 #include <cstddef>
 #include <functional>
@@ -77,12 +78,20 @@ struct ExchangeResult {
  */
 using AccessLog = std::function<void(ExchangeResult const&, HttpRequest const&)>;
 
+/** @brief Layout padding that follows the 16-bit port field before the next 8-byte member. */
+constexpr std::size_t SERVER_PORT_TRAILING_PADDING = 6;
+/** @brief Layout padding that follows a lone `bool` before the next 8-byte member. */
+constexpr std::size_t SERVER_BOOL_TRAILING_PADDING = 7;
+
 /** @brief Everything the server needs to start. */
 struct ServerConfig {
    /** @brief Default port used when `port_` is not set explicitly. */
    static constexpr std::uint16_t DEFAULT_PORT = 8080;
    /** @brief Port to listen on; `0` picks an ephemeral port. */
    std::uint16_t port_{DEFAULT_PORT};
+   /** @brief Layout padding; reserved, not configuration. Keeps `listen_address_` 8-byte aligned.
+    */
+   std::array<std::uint8_t, SERVER_PORT_TRAILING_PADDING> port_padding_{};
    /**
     * @brief Address literal the listener binds to: an IPv4 dotted quad or an IPv6 literal.
     *
@@ -120,6 +129,8 @@ struct ServerConfig {
 
    /** @brief Whether to reuse connections for further requests when the peer allows it. */
    bool keep_alive_{true};
+   /** @brief Layout padding; reserved, not configuration. Keeps `tls_` 8-byte aligned. */
+   std::array<std::uint8_t, SERVER_BOOL_TRAILING_PADDING> keep_alive_padding_{};
 
 #if JSPRONET_HAS_IOCP
    /**
@@ -176,6 +187,8 @@ struct ServerConfig {
     * client-supplied headers; a direct client could otherwise choose its own address.
     */
    bool proxy_protocol_{false};
+   /** @brief Layout padding; reserved, not configuration. Keeps `clock_` 8-byte aligned. */
+   std::array<std::uint8_t, SERVER_BOOL_TRAILING_PADDING> proxy_protocol_padding_{};
 
    /**
     * @brief Time source for every deadline in this server.
@@ -250,6 +263,8 @@ struct ServerConfig {
     * error rather than a silent no-op.
     */
    bool http2_{true};
+   /** @brief Layout padding; reserved, not configuration. Keeps `allowed_hosts_` 8-byte aligned. */
+   std::array<std::uint8_t, SERVER_BOOL_TRAILING_PADDING> http2_padding_{};
 #endif
 
    /**
@@ -283,6 +298,9 @@ struct ServerConfig {
     * accept any origin, or turn this off for a non-browser client.
     */
    bool require_same_origin_{true};
+   /** @brief Layout padding; reserved, not configuration. Keeps `allowed_origins_` 8-byte aligned.
+    */
+   std::array<std::uint8_t, SERVER_BOOL_TRAILING_PADDING> require_same_origin_padding_{};
 
    /**
     * @brief Origins accepted by `require_same_origin_`; empty accepts the server's own authority.

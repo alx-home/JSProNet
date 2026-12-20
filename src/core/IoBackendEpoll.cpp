@@ -108,8 +108,8 @@ FromEpoll(std::uint32_t events) noexcept {
  */
 class EpollBackend final : public IIoBackend {
 public:
-   EpollBackend() noexcept(false) {
-      epoll_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
+   EpollBackend() noexcept(false)
+      : epoll_fd_(::epoll_create1(EPOLL_CLOEXEC)) {
       if (epoll_fd_ < 0) {
          throw std::system_error(errno, std::system_category(), "epoll_create1");
       }
@@ -124,6 +124,11 @@ public:
          ::close(epoll_fd_);
       }
    }
+
+   EpollBackend(EpollBackend const&)            = delete;
+   EpollBackend& operator=(EpollBackend const&) = delete;
+   EpollBackend(EpollBackend&&)                 = delete;
+   EpollBackend& operator=(EpollBackend&&)      = delete;
 
    void Prepare(std::span<SocketPlatform::PollDescriptor> descriptors) override {
       SyncRegistrations(descriptors);
@@ -157,13 +162,15 @@ public:
 
       // Map socket -> index so each returned event lands on the caller's descriptor.
       for (int i = 0; i < count; ++i) {
-         auto const socket = static_cast<NativeSocket>(ready[static_cast<std::size_t>(i)].data.fd);
+         auto const entry  = ready.at(static_cast<std::size_t>(i));
+         auto const socket = static_cast<NativeSocket>(entry.data.fd);
          auto const index  = index_.find(socket);
          if (index == index_.end()) {
             continue;
          }
 
-         descriptors[index->second].revents |= FromEpoll(ready[static_cast<std::size_t>(i)].events);
+         auto& descriptor   = descriptors.subspan(index->second).front();
+         descriptor.revents = static_cast<short>(descriptor.revents | FromEpoll(entry.events));
       }
 
       return count;

@@ -29,6 +29,7 @@ SOFTWARE.
 #   include "IocpDetail.h"
 
 #   include <algorithm>
+#   include <bit>
 #   include <condition_variable>
 #   include <map>
 #   include <mutex>
@@ -57,8 +58,8 @@ Throw(char const* what) {
  */
 class IocpProactor final : public IIoProactor {
 public:
-   explicit IocpProactor(std::size_t threads) {
-      port_ = ::CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0);
+   explicit IocpProactor(std::size_t threads)
+      : port_(::CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0)) {
       if (port_ == nullptr) {
          Throw("CreateIoCompletionPort");
       }
@@ -80,10 +81,13 @@ public:
 
    IocpProactor(IocpProactor const&)            = delete;
    IocpProactor& operator=(IocpProactor const&) = delete;
+   IocpProactor(IocpProactor&&)                 = delete;
+   IocpProactor& operator=(IocpProactor&&)      = delete;
 
    void Associate(NativeSocket socket) noexcept(false) override {
-      auto const key = static_cast<ULONG_PTR>(socket);
-      if (::CreateIoCompletionPort(reinterpret_cast<HANDLE>(socket), port_, key, 0) == nullptr) {
+      auto const key    = static_cast<ULONG_PTR>(socket);
+      auto const handle = std::bit_cast<HANDLE>(static_cast<std::uintptr_t>(socket));
+      if (::CreateIoCompletionPort(handle, port_, key, 0) == nullptr) {
          Throw("CreateIoCompletionPort (associate)");
       }
    }
@@ -170,7 +174,8 @@ private:
             continue;
          }
 
-         auto* operation = reinterpret_cast<detail::IocpOperation*>(over);
+         auto* operation =
+           std::bit_cast<detail::IocpOperation*>(std::bit_cast<std::uintptr_t>(over));
 
          // Moved out before the call: settling may drop the last reference to the operation, and
          // the callable must not be reached through a destroyed object.
@@ -184,6 +189,7 @@ private:
          } catch (...) {
             // A completion handler that throws would take the thread down with it; there is no
             // caller to report to at this point.
+            static_cast<void>(0);
          }
       }
    }
@@ -221,6 +227,9 @@ private:
             try {
                callback();
             } catch (...) {
+               // One misbehaving deadline callback must not stop the timer thread from firing
+               // the remaining deadlines.
+               static_cast<void>(0);
             }
          }
          lock.lock();

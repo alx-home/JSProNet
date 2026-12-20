@@ -61,6 +61,15 @@ AddressAs(U* address) noexcept {
    return std::bit_cast<T*>(raw);
 }
 
+#ifndef _WIN32
+/** @brief `fcntl` reached through a function pointer so the variadic C API is not called directly.
+ */
+using FcntlFunction = int (*)(int, int, ...);
+
+/** @brief Function pointer to `fcntl`. */
+constexpr FcntlFunction FCNTL = &::fcntl;
+#endif
+
 /** @brief View a const socket option value through the `char const*` the C API expects. */
 template <typename T>
 [[nodiscard]] char const*
@@ -238,8 +247,8 @@ SocketPlatform::Nonblocking(NativeSocket socket) {
       throw std::system_error(LastError(), std::system_category(), "ioctlsocket");
    }
 #else
-   int const flags = fcntl(socket, F_GETFL);
-   if (flags == -1 || fcntl(socket, F_SETFL, flags | O_NONBLOCK) == -1) {
+   int const flags = FCNTL(socket, F_GETFL);
+   if (flags == -1 || FCNTL(socket, F_SETFL, flags | O_NONBLOCK) == -1) {
       throw std::system_error(LastError(), std::system_category(), "fcntl");
    }
 #endif

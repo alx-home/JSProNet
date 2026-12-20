@@ -36,17 +36,45 @@ SOFTWARE.
 
 #include <catch2/catch_test_macros.hpp>
 #include <array>
+#include <bit>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 namespace {
 
+constexpr std::size_t  KIB                     = 1024;
+constexpr std::size_t  LARGE_MESSAGE_BYTES     = 2 * KIB * KIB;
+constexpr std::size_t  LARGE_PART_BYTES        = 128 * KIB;
+constexpr std::size_t  READ_CHUNK_BYTES        = 16 * KIB;
+constexpr std::size_t  RESPONSE_BUFFER_BYTES   = 256;
+constexpr std::uint8_t BINARY_FRAME_FIN_OPCODE = 0x82;
+constexpr std::uint8_t MASKED_FRAME_BIT        = 0x80;
+constexpr std::size_t  MASK_BYTES              = 4;
+
+/** @brief View an IPv4 socket address as the generic `sockaddr` the socket API takes. */
+sockaddr*
+SockAddr(sockaddr_in& address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(&address);
+   return std::bit_cast<sockaddr*>(raw);
+}
+
 class SocketHandle {
 public:
+   explicit SocketHandle(
+     transport::NativeSocket value = transport::SocketPlatform::INVALID
+   ) noexcept
+      : value_{value} {}
+   SocketHandle(SocketHandle const&)            = delete;
+   SocketHandle& operator=(SocketHandle const&) = delete;
+   SocketHandle(SocketHandle&&)                 = delete;
+   SocketHandle& operator=(SocketHandle&&)      = delete;
    /** @brief Close the owned socket, if any. */
    ~SocketHandle() {
       if (transport::SocketPlatform::Valid(value_)) {
@@ -72,11 +100,11 @@ public:
 #else
       socklen_t length = sizeof(address);
 #endif
-      REQUIRE(getsockname(listener_.value_, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+      REQUIRE(getsockname(listener_.value_, SockAddr(address), &length) == 0);
       address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       client_.value_          = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(client_.value_));
-      REQUIRE(connect(client_.value_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client_.value_, SockAddr(address), sizeof(address)) == 0);
       server_.value_ = transport::SocketPlatform::Accept(listener_.value_);
       REQUIRE(transport::SocketPlatform::Valid(server_.value_));
    }
@@ -169,7 +197,7 @@ public:
       auto stream         = co_await transport::WebSocketStream::Accept(socket, std::move(request));
       bool rejected_limit = false;
       try {
-         co_await stream->WriteText(std::string(2 * 1024 * 1024, 'x'));
+         co_await stream->WriteText(std::string(LARGE_MESSAGE_BYTES, 'x'));
       } catch (std::runtime_error const& error) {
          if (std::string_view{error.what()} != "WebSocket output queue limit exceeded") {
             throw;
@@ -254,9 +282,7 @@ TEST_CASE("A restarted listener can bind while its old connections linger", "[tr
 #else
       socklen_t length = sizeof(address);
 #endif
-      REQUIRE(
-        getsockname(pair.listener_.value_, reinterpret_cast<sockaddr*>(&address), &length) == 0
-      );
+      REQUIRE(getsockname(pair.listener_.value_, SockAddr(address), &length) == 0);
       port = ntohs(address.sin_port);
 
       // The server closes first, so its side of the connection lingers in TIME_WAIT.
@@ -267,7 +293,7 @@ TEST_CASE("A restarted listener can bind while its old connections linger", "[tr
       REQUIRE(transport::SocketPlatform::Receive(pair.client_.value_, {&byte, 1}) == 0);
    }
 
-   SocketHandle listener;
+   SocketHandle listener{};
    REQUIRE_NOTHROW(listener.value_ = transport::SocketPlatform::Listen(port));
    REQUIRE(transport::SocketPlatform::Valid(listener.value_));
 }
@@ -296,14 +322,14 @@ TEST_CASE(
 
 TEST_CASE("TCP listeners reject duplicate binds and report empty accepts", "[transport]") {
    transport::SocketPlatform platform;
-   SocketHandle              listener{.value_ = transport::SocketPlatform::Listen(0)};
+   SocketHandle              listener{transport::SocketPlatform::Listen(0)};
    sockaddr_in               address{};
 #ifdef _WIN32
    int length = sizeof(address);
 #else
    socklen_t length = sizeof(address);
 #endif
-   REQUIRE(getsockname(listener.value_, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+   REQUIRE(getsockname(listener.value_, SockAddr(address), &length) == 0);
    REQUIRE(
      transport::SocketPlatform::Accept(listener.value_) == transport::SocketPlatform::INVALID
    );
@@ -319,16 +345,19 @@ TEST_CASE("TCP listeners reject duplicate binds and report empty accepts", "[tra
 TEST_CASE("Native socket owners transfer ownership and close on scope exit", "[transport]") {
    using Socket = transport::SocketPlatform::Socket;
    transport::SocketPlatform platform;
-   Socket                    original{transport::SocketPlatform::Listen(0)};
-   auto const                original_native = original.Get();
-   Socket                    moved{std::move(original)};
-   REQUIRE_FALSE(transport::SocketPlatform::Valid(original.Get()));
-   REQUIRE(moved.Get() == original_native);
+   Socket                    replacement{transport::SocketPlatform::Listen(0)};
+   auto const                replaced_native = replacement.Get();
+   transport::NativeSocket   original_native{};
+   {
+      Socket original{transport::SocketPlatform::Listen(0)};
+      original_native = original.Get();
+      Socket moved{std::move(original)};
+      REQUIRE(moved.Get() == original_native);
 
-   Socket     replacement{transport::SocketPlatform::Listen(0)};
-   auto const replaced_native = replacement.Get();
-   replacement                = std::move(moved);
-   REQUIRE_FALSE(transport::SocketPlatform::Valid(moved.Get()));
+      // Both owners on the left-hand side are emptied by the moves; letting them go out of scope
+      // here proves it: a non-empty moved-from owner would close the transferred handle.
+      replacement = std::move(moved);
+   }
    REQUIRE(replacement.Get() == original_native);
 
    sockaddr_in address{};
@@ -337,7 +366,10 @@ TEST_CASE("Native socket owners transfer ownership and close on scope exit", "[t
 #else
    socklen_t length = sizeof(address);
 #endif
-   REQUIRE(getsockname(replaced_native, reinterpret_cast<sockaddr*>(&address), &length) != 0);
+   // The handle `replacement` held before the assignment was closed by the assignment.
+   REQUIRE(getsockname(replaced_native, SockAddr(address), &length) != 0);
+   // The transferred handle is still open: neither moved-from owner closed it on scope exit.
+   REQUIRE(getsockname(original_native, SockAddr(address), &length) == 0);
 
    auto unwind = [&] {
       Socket owner{replacement.Release()};
@@ -345,7 +377,7 @@ TEST_CASE("Native socket owners transfer ownership and close on scope exit", "[t
    };
    REQUIRE_THROWS_AS(unwind(), std::runtime_error);
    REQUIRE_FALSE(transport::SocketPlatform::Valid(replacement.Get()));
-   REQUIRE(getsockname(original_native, reinterpret_cast<sockaddr*>(&address), &length) != 0);
+   REQUIRE(getsockname(original_native, SockAddr(address), &length) != 0);
 }
 
 TEST_CASE("WebSocket streams handle EOF and stopped socket operations", "[transport]") {
@@ -373,8 +405,8 @@ TEST_CASE("WebSocket streams handle EOF and stopped socket operations", "[transp
    auto stream = accepted.Value();
 
    SECTION("EOF ends a read") {
-      std::array<char, 256> response{};
-      std::string           received;
+      std::array<char, RESPONSE_BUFFER_BYTES> response{};
+      std::string                             received;
       while (received.find("\r\n\r\n") == std::string::npos) {
          auto const count = transport::SocketPlatform::Receive(pair.client_.value_, response);
          REQUIRE(count > 0);
@@ -382,7 +414,7 @@ TEST_CASE("WebSocket streams handle EOF and stopped socket operations", "[transp
       }
       auto read = stream->Read();
       {
-         SocketHandle client{.value_ = pair.client_.Release()};
+         SocketHandle client{pair.client_.Release()};
       }
       if (!DoneWithin(read)) {
          stream->Stop();
@@ -406,8 +438,8 @@ TEST_CASE("WebSocket streams handle EOF and stopped socket operations", "[transp
       REQUIRE(stream->Stopped());
    }
    SECTION("binary messages round-trip with their frame type") {
-      std::array<char, 256> response{};
-      std::string           received;
+      std::array<char, RESPONSE_BUFFER_BYTES> response{};
+      std::string                             received;
       while (received.find("\r\n\r\n") == std::string::npos) {
          auto const count = transport::SocketPlatform::Receive(pair.client_.value_, response);
          REQUIRE(count > 0);
@@ -416,16 +448,21 @@ TEST_CASE("WebSocket streams handle EOF and stopped socket operations", "[transp
 
       // A masked binary frame from the client: FIN + opcode 0x2, mask 01 02 03 04. The payload
       // is not valid UTF-8 on purpose - that is what separates binary from text.
-      std::string const             payload{"\x00\x01\xff\xfe", 4};
-      static constexpr std::uint8_t MASK[4]{0x01, 0x02, 0x03, 0x04};
-      std::string                   frame{};
-      frame.push_back(static_cast<char>(0x82));
-      frame.push_back(static_cast<char>(0x80 | payload.size()));
-      for (auto const mask : MASK) {
-         frame.push_back(static_cast<char>(mask));
+      std::string const                          payload{"\x00\x01\xff\xfe", 4};
+      auto const                                 payload_bytes = std::span{payload};
+      std::array<std::uint8_t, MASK_BYTES> const mask{0x01, 0x02, 0x03, 0x04};
+      std::string                                frame{};
+      frame.push_back(static_cast<char>(BINARY_FRAME_FIN_OPCODE));
+      frame.push_back(static_cast<char>(MASKED_FRAME_BIT | payload_bytes.size()));
+      for (auto const mask_byte : mask) {
+         frame.push_back(static_cast<char>(mask_byte));
       }
-      for (std::size_t i = 0; i < payload.size(); ++i) {
-         frame.push_back(static_cast<char>(static_cast<unsigned char>(payload[i]) ^ MASK[i % 4]));
+      for (std::size_t i = 0; i < payload_bytes.size(); ++i) {
+         frame.push_back(
+           static_cast<char>(
+             static_cast<unsigned char>(payload_bytes.subspan(i).front()) ^ mask.at(i % mask.size())
+           )
+         );
       }
 
       auto read = stream->Read();
@@ -446,8 +483,8 @@ TEST_CASE("WebSocket streams handle EOF and stopped socket operations", "[transp
          REQUIRE(count > 0);
          echoed.append(response.data(), static_cast<std::size_t>(count));
       }
-      REQUIRE(static_cast<unsigned char>(echoed[0]) == 0x82);
-      REQUIRE(static_cast<unsigned char>(echoed[1]) == payload.size());
+      REQUIRE(static_cast<unsigned char>(echoed.at(0)) == BINARY_FRAME_FIN_OPCODE);
+      REQUIRE(static_cast<unsigned char>(echoed.at(1)) == payload.size());
       REQUIRE(echoed.substr(2, payload.size()) == payload);
    }
 }
@@ -464,7 +501,7 @@ TEST_CASE("HTTP reader rejects incomplete requests at EOF", "[transport]") {
      == static_cast<int>(partial.size())
    );
    {
-      SocketHandle client{.value_ = pair.client_.Release()};
+      SocketHandle client{pair.client_.Release()};
    }
    if (!DoneWithin(read)) {
       socket->Stop();
@@ -485,7 +522,7 @@ TEST_CASE("A gathered write keeps part order and resumes mid-part after a stall"
    std::vector<std::string> parts{};
    std::string              expected{};
    for (std::size_t i = 0; i < 4; ++i) {
-      parts.emplace_back(128 * 1024, static_cast<char>('a' + i));
+      parts.emplace_back(LARGE_PART_BYTES, static_cast<char>('a' + i));
       expected += parts.back();
       if (i == 1) {
          parts.emplace_back();
@@ -494,7 +531,7 @@ TEST_CASE("A gathered write keeps part order and resumes mid-part after a stall"
 
    std::string received{};
    auto        reader = std::thread([&] {
-      std::array<char, 16 * 1024> buffer{};
+      std::array<char, READ_CHUNK_BYTES> buffer{};
       while (received.size() < expected.size()) {
          auto const count = transport::SocketPlatform::Receive(pair.client_.value_, buffer);
          if (count <= 0) {

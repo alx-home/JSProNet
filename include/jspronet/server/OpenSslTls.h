@@ -80,6 +80,11 @@ public:
    explicit OpenSslTlsEngine(OpenSslServerConfig config) noexcept(false);
    ~OpenSslTlsEngine() override;
 
+   OpenSslTlsEngine(OpenSslTlsEngine const&)            = delete;
+   OpenSslTlsEngine& operator=(OpenSslTlsEngine const&) = delete;
+   OpenSslTlsEngine(OpenSslTlsEngine&&)                 = delete;
+   OpenSslTlsEngine& operator=(OpenSslTlsEngine&&)      = delete;
+
    /** @brief Perform the TLS server handshake and return the encrypting transport. */
    Promise<std::shared_ptr<ITransport>> Wrap(
      SocketReadiness& readiness,

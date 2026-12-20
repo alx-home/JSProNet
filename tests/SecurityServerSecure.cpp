@@ -43,65 +43,92 @@ SOFTWARE.
 #include <jspronet/websocket/WebSocketStream.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace {
 
-std::string const DEFAULT_SECRET = "0123456789abcdef-security-target-secret";
+constexpr std::uint16_t DEFAULT_PORT              = 18081;
+constexpr std::uint32_t DEFAULT_RPS               = 20;
+constexpr std::uint32_t DEFAULT_BURST             = 40;
+constexpr std::size_t   DEFAULT_BAN_THRESHOLD     = 50;
+constexpr std::int64_t  AUTO_BAN_DURATION_SECONDS = 30;
+constexpr int           DECIMAL_BASE              = 10;
 
-std::map<std::string, std::string, std::less<>> const RESOURCES = {
-  {"index.html",
-   "<!doctype html><html><head><title>JSProNet hardened target</title></head>"
-   "<body><h1>ok</h1></body></html>\n"},
-};
+/** @brief Default shared secret used when no `--secret` argument is supplied. */
+std::string const&
+DefaultSecret() {
+   static std::string const SECRET = "0123456789abcdef-security-target-secret";
+   return SECRET;
+}
+
+/** @brief In-memory web assets served by the hardened target. */
+std::map<std::string, std::string, std::less<>> const&
+Resources() {
+   static std::map<std::string, std::string, std::less<>> const ASSETS = {
+     {"index.html",
+      "<!doctype html><html><head><title>JSProNet hardened target</title></head>"
+      "<body><h1>ok</h1></body></html>\n"},
+   };
+   return ASSETS;
+}
 
 struct ServerArguments {
-   std::uint16_t port_{18081};
-   std::string   secret_{DEFAULT_SECRET};
+   std::uint16_t port_{DEFAULT_PORT};
+   std::string   secret_{DefaultSecret()};
    bool          quiet_{false};
-   std::uint32_t requests_per_second_{20};
-   std::uint32_t request_burst_{40};
+   std::uint32_t requests_per_second_{DEFAULT_RPS};
+   std::uint32_t request_burst_{DEFAULT_BURST};
    std::string   tls_cert_{};
    std::string   tls_key_{};
    std::string   pfx_file_{};
    std::string   pfx_password_{};
    std::string   alpn_{"http/1.1"};
-   std::size_t   auto_ban_threshold_{50};
+   std::size_t   auto_ban_threshold_{DEFAULT_BAN_THRESHOLD};
 };
 
+/** @brief Command-line argument at @p index, which the caller bounds-checks through @p args. */
+char*
+ArgAt(std::span<char*> args, std::size_t index) {
+   return args.subspan(index).front();
+}
+
 bool
-Parse(int argc, char** argv, ServerArguments& arguments) {
-   for (int i = 1; i < argc; ++i) {
-      auto const flag = std::string_view{argv[i]};
-      if (flag == "--port" && i + 1 < argc) {
-         arguments.port_ = static_cast<std::uint16_t>(std::strtoul(argv[++i], nullptr, 10));
-      } else if (flag == "--secret" && i + 1 < argc) {
-         arguments.secret_ = argv[++i];
-      } else if (flag == "--rps" && i + 1 < argc) {
+Parse(std::span<char*> args, ServerArguments& arguments) {
+   for (std::size_t i = 1; i < args.size(); ++i) {
+      auto const flag = std::string_view{ArgAt(args, i)};
+      if (flag == "--port" && i + 1 < args.size()) {
+         arguments.port_ =
+           static_cast<std::uint16_t>(std::strtoul(ArgAt(args, ++i), nullptr, DECIMAL_BASE));
+      } else if (flag == "--secret" && i + 1 < args.size()) {
+         arguments.secret_ = ArgAt(args, ++i);
+      } else if (flag == "--rps" && i + 1 < args.size()) {
          arguments.requests_per_second_ =
-           static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-      } else if (flag == "--burst" && i + 1 < argc) {
+           static_cast<std::uint32_t>(std::strtoul(ArgAt(args, ++i), nullptr, DECIMAL_BASE));
+      } else if (flag == "--burst" && i + 1 < args.size()) {
          arguments.request_burst_ =
-           static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-      } else if (flag == "--tls-cert" && i + 1 < argc) {
-         arguments.tls_cert_ = argv[++i];
-      } else if (flag == "--tls-key" && i + 1 < argc) {
-         arguments.tls_key_ = argv[++i];
-      } else if (flag == "--pfx" && i + 1 < argc) {
-         arguments.pfx_file_ = argv[++i];
-      } else if (flag == "--pfx-password" && i + 1 < argc) {
-         arguments.pfx_password_ = argv[++i];
-      } else if (flag == "--alpn" && i + 1 < argc) {
-         arguments.alpn_ = argv[++i];
-      } else if (flag == "--ban-threshold" && i + 1 < argc) {
+           static_cast<std::uint32_t>(std::strtoul(ArgAt(args, ++i), nullptr, DECIMAL_BASE));
+      } else if (flag == "--tls-cert" && i + 1 < args.size()) {
+         arguments.tls_cert_ = ArgAt(args, ++i);
+      } else if (flag == "--tls-key" && i + 1 < args.size()) {
+         arguments.tls_key_ = ArgAt(args, ++i);
+      } else if (flag == "--pfx" && i + 1 < args.size()) {
+         arguments.pfx_file_ = ArgAt(args, ++i);
+      } else if (flag == "--pfx-password" && i + 1 < args.size()) {
+         arguments.pfx_password_ = ArgAt(args, ++i);
+      } else if (flag == "--alpn" && i + 1 < args.size()) {
+         arguments.alpn_ = ArgAt(args, ++i);
+      } else if (flag == "--ban-threshold" && i + 1 < args.size()) {
          arguments.auto_ban_threshold_ =
-           static_cast<std::size_t>(std::strtoull(argv[++i], nullptr, 10));
+           static_cast<std::size_t>(std::strtoull(ArgAt(args, ++i), nullptr, DECIMAL_BASE));
       } else if (flag == "--quiet") {
          arguments.quiet_ = true;
       } else {
@@ -136,10 +163,11 @@ SplitAlpn(std::string const& list) {
 
 }  // namespace
 
+/** @brief Run the hardened security target; exceptions are contained by `main`. */
 int
-main(int argc, char** argv) {
+Run(std::span<char*> args) {
    ServerArguments arguments{};
-   if (!Parse(argc, argv, arguments)) {
+   if (!Parse(args, arguments)) {
       return 2;
    }
 
@@ -151,7 +179,7 @@ main(int argc, char** argv) {
    options.allowed_hosts_       = {"localhost", "127.0.0.1"};
    options.shared_secret_       = arguments.secret_;
    options.auto_ban_threshold_  = arguments.auto_ban_threshold_;
-   options.auto_ban_duration_   = std::chrono::seconds{30};
+   options.auto_ban_duration_   = std::chrono::seconds{AUTO_BAN_DURATION_SECONDS};
    options.requests_per_second_ = arguments.requests_per_second_;
    options.request_burst_       = arguments.request_burst_;
 
@@ -206,7 +234,7 @@ main(int argc, char** argv) {
          return transport::HttpResponse::Json(transport::Status::OK, R"({"items":[1,2,3,4,5]})");
       }
 
-      auto const resource = RESOURCES.find("index.html");
+      auto const resource = Resources().find("index.html");
       return transport::HttpResponse::With(
         transport::Status::OK, resource->second, "text/html; charset=utf-8"
       );
@@ -249,4 +277,21 @@ main(int argc, char** argv) {
    auto running = server->Run();
    running.WaitDone();
    return 0;
+}
+
+int
+main(int argc, char** argv) {
+   try {
+      return Run(std::span{argv, static_cast<std::size_t>(argc)});
+   } catch (std::exception const& error) {
+      // `fputs` cannot throw where a stream insertion could allocate, keeping the handler itself
+      // exception-free.
+      static_cast<void>(std::fputs("security_server_secure: fatal error: ", stderr));
+      static_cast<void>(std::fputs(error.what(), stderr));
+      static_cast<void>(std::fputc('\n', stderr));
+      return 1;
+   } catch (...) {
+      static_cast<void>(std::fputs("security_server_secure: fatal error\n", stderr));
+      return 1;
+   }
 }

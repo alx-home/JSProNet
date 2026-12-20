@@ -35,6 +35,8 @@ SOFTWARE.
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <bit>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -51,6 +53,18 @@ StringMaker<std::string_view>::convert(std::string_view value) {
 #endif
 
 namespace {
+
+constexpr std::uint16_t SWITCHING_PROTOCOLS_CODE = 101;
+constexpr std::uint16_t OK_CODE                  = 200;
+constexpr std::uint16_t VENDOR_STATUS_CODE       = 599;
+constexpr std::size_t   SMALL_LIMIT_BYTES        = 10;
+
+/** @brief Build an enum from its raw representation, including values with no enumerator. */
+template <typename ENUM, typename RAW>
+[[nodiscard]] ENUM
+FromRaw(RAW raw) noexcept {
+   return std::bit_cast<ENUM>(raw);
+}
 
 template <typename T>
 transport::TransportError
@@ -275,7 +289,7 @@ TEST_CASE("WebSocket client handshake generates keys and validates accept", "[cl
    REQUIRE(first.request_.ends_with("\r\n\r\n"));
 
    transport::HttpResponseMessage response{};
-   response.status_code_ = 101;
+   response.status_code_ = SWITCHING_PROTOCOLS_CODE;
    response.upgrade_     = true;
    response.headers_     = {
      {"Upgrade", "websocket"},
@@ -294,7 +308,7 @@ TEST_CASE("WebSocket client handshake generates keys and validates accept", "[cl
    );
 
    auto wrong_status         = response;
-   wrong_status.status_code_ = 200;
+   wrong_status.status_code_ = OK_CODE;
    REQUIRE_THROWS_AS(
      transport::WebSocketHandshake::ValidateClientResponse(wrong_status, first.key_),
      transport::TransportError
@@ -341,7 +355,7 @@ TEST_CASE("URL helpers and malformed forms are handled", "[client]") {
       REQUIRE_THROWS_AS(transport::Url::Parse(bad), transport::TransportError);
    }
 
-   auto const unknown_scheme = static_cast<transport::UrlScheme>(99);
+   auto const unknown_scheme = FromRaw<transport::UrlScheme>(static_cast<std::uint8_t>(99));
    REQUIRE(transport::UrlSchemeName(unknown_scheme) == "http");
    REQUIRE(transport::DefaultPort(unknown_scheme) == 80);
 
@@ -548,7 +562,7 @@ TEST_CASE("WebSocket server handshake rejects malformed upgrade headers", "[clie
    }
    {
       auto headers = base;
-      headers[0].second.clear();
+      headers.at(0).second.clear();
       REQUIRE_THROWS_AS(
         transport::WebSocketHandshake::Accept(make_request(headers)), std::runtime_error
       );
@@ -561,8 +575,8 @@ TEST_CASE("WebSocket server handshake rejects malformed upgrade headers", "[clie
       );
    }
    {
-      auto headers      = base;
-      headers[3].second = "8";
+      auto headers         = base;
+      headers.at(3).second = "8";
       REQUIRE_THROWS_AS(
         transport::WebSocketHandshake::Accept(make_request(headers)), std::runtime_error
       );
@@ -575,8 +589,8 @@ TEST_CASE("WebSocket server handshake rejects malformed upgrade headers", "[clie
       );
    }
    {
-      auto headers      = base;
-      headers[4].second = "not-a-key";
+      auto headers         = base;
+      headers.at(4).second = "not-a-key";
       REQUIRE_THROWS_AS(
         transport::WebSocketHandshake::Accept(make_request(headers)), std::runtime_error
       );
@@ -636,7 +650,7 @@ TEST_CASE("WebSocket client handshake validates inputs and response tokens", "[c
 
    auto make_accept = [&] {
       transport::HttpResponseMessage response{};
-      response.status_code_ = 101;
+      response.status_code_ = SWITCHING_PROTOCOLS_CODE;
       response.headers_     = {
         {"Upgrade", "websocket"},
         {"Connection", "Upgrade"},
@@ -645,31 +659,31 @@ TEST_CASE("WebSocket client handshake validates inputs and response tokens", "[c
       return response;
    };
 
-   auto bad_upgrade               = make_accept();
-   bad_upgrade.headers_[0].second = "h2c";
+   auto bad_upgrade                  = make_accept();
+   bad_upgrade.headers_.at(0).second = "h2c";
    REQUIRE_THROWS_AS(
      transport::WebSocketHandshake::ValidateClientResponse(bad_upgrade, built.key_),
      transport::TransportError
    );
 
-   auto near_upgrade               = make_accept();
-   near_upgrade.headers_[0].second = "websockft";
+   auto near_upgrade                  = make_accept();
+   near_upgrade.headers_.at(0).second = "websockft";
    REQUIRE_THROWS_AS(
      transport::WebSocketHandshake::ValidateClientResponse(near_upgrade, built.key_),
      transport::TransportError
    );
 
-   auto bad_connection               = make_accept();
-   bad_connection.headers_[1].second = "keep-alive, close";
+   auto bad_connection                  = make_accept();
+   bad_connection.headers_.at(1).second = "keep-alive, close";
    REQUIRE_THROWS_AS(
      transport::WebSocketHandshake::ValidateClientResponse(bad_connection, built.key_),
      transport::TransportError
    );
 
-   auto comma_tokens               = make_accept();
-   comma_tokens.headers_[0].second = "h2c,  websocket ";
-   comma_tokens.headers_[1].second = "keep-alive, upgrade";
-   comma_tokens.headers_[2].second =
+   auto comma_tokens                  = make_accept();
+   comma_tokens.headers_.at(0).second = "h2c,  websocket ";
+   comma_tokens.headers_.at(1).second = "keep-alive, upgrade";
+   comma_tokens.headers_.at(2).second =
      " " + transport::WebSocketHandshake::ExpectedAccept(built.key_) + " ";
    REQUIRE_NOTHROW(transport::WebSocketHandshake::ValidateClientResponse(comma_tokens, built.key_));
 }
@@ -686,12 +700,12 @@ TEST_CASE("Response builders and content decoding cover edge cases", "[client]")
    response.status_text_ = "Custom";
    REQUIRE(response.Serialize().starts_with("HTTP/1.1 200 Custom\r\n"));
    response.status_text_.clear();
-   response.status_code_ = 599;
+   response.status_code_ = VENDOR_STATUS_CODE;
    REQUIRE(response.Serialize().starts_with("HTTP/1.1 599 Unknown\r\n"));
    response.status_text_ = "bad\r\nphrase";
    REQUIRE_THROWS_AS(response.Serialize(), std::invalid_argument);
    response.status_text_.clear();
-   response.status_code_ = 200;
+   response.status_code_ = OK_CODE;
    response.headers_.emplace_back("Bad\r\nHeader", "value");
    REQUIRE_THROWS_AS(response.Serialize(), std::invalid_argument);
 
@@ -728,7 +742,7 @@ TEST_CASE("Small value helpers behave consistently", "[client]") {
    REQUIRE(transport::CompressionPolicy::Fast().threshold_bytes_ == 2048);
    REQUIRE(transport::CompressionPolicy::Default().gzip_level_ == 6);
 
-   transport::ByteLimit limit = 10;
+   transport::ByteLimit limit = SMALL_LIMIT_BYTES;
    REQUIRE(limit <= 10);
    REQUIRE_FALSE(limit <= 9);
    REQUIRE(limit < 11);

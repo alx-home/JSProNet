@@ -37,13 +37,27 @@ SOFTWARE.
 #include <catch2/catch_test_macros.hpp>
 #include <utils/Pool.h>
 
+#include <array>
+#include <bit>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <future>
 #include <span>
 #include <string_view>
 #include <utility>
 
 namespace {
+
+constexpr std::chrono::milliseconds SETTLE_DELAY{100};
+constexpr std::size_t               INTERIM_BUFFER_BYTES = 64;
+
+/** @brief View an IPv4 socket address as the generic `sockaddr` the socket API takes. */
+sockaddr*
+SockAddr(sockaddr_in& address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(&address);
+   return std::bit_cast<sockaddr*>(raw);
+}
 
 /** @brief Close an owned native socket unless its ownership was transferred. */
 class SocketOwner {
@@ -54,6 +68,13 @@ public:
          transport::SocketPlatform::Close(value_);
       }
    }
+
+   explicit SocketOwner(transport::NativeSocket value = transport::SocketPlatform::INVALID) noexcept
+      : value_{value} {}
+   SocketOwner(SocketOwner const&)            = delete;
+   SocketOwner& operator=(SocketOwner const&) = delete;
+   SocketOwner(SocketOwner&&)                 = delete;
+   SocketOwner& operator=(SocketOwner&&)      = delete;
 
    /** @brief Transfer native socket ownership to the caller. */
    transport::NativeSocket Release() {
@@ -81,26 +102,26 @@ TEST_CASE("HTTP reader handles concurrent clients and preserves upgrade bytes", 
    using namespace std::chrono_literals;
    Pool<true, 2>              pool{"HTTP reader test"};
    transport::SocketReadiness readiness{pool};
-   SocketOwner                listener{.value_ = transport::SocketPlatform::Listen(0)};
+   SocketOwner                listener{transport::SocketPlatform::Listen(0)};
    sockaddr_in                address{};
 #ifdef _WIN32
    int length = sizeof(address);
 #else
    socklen_t length = sizeof(address);
 #endif
-   REQUIRE(getsockname(listener.value_, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+   REQUIRE(getsockname(listener.value_, SockAddr(address), &length) == 0);
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-   SocketOwner slow{.value_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+   SocketOwner slow{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
    REQUIRE(transport::SocketPlatform::Valid(slow.value_));
-   REQUIRE(connect(slow.value_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
-   SocketOwner slow_server{.value_ = transport::SocketPlatform::Accept(listener.value_)};
+   REQUIRE(connect(slow.value_, SockAddr(address), sizeof(address)) == 0);
+   SocketOwner slow_server{transport::SocketPlatform::Accept(listener.value_)};
    REQUIRE(transport::SocketPlatform::Valid(slow_server.value_));
 
-   SocketOwner fast{.value_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+   SocketOwner fast{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
    REQUIRE(transport::SocketPlatform::Valid(fast.value_));
-   REQUIRE(connect(fast.value_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
-   SocketOwner fast_server{.value_ = transport::SocketPlatform::Accept(listener.value_)};
+   REQUIRE(connect(fast.value_, SockAddr(address), sizeof(address)) == 0);
+   SocketOwner fast_server{transport::SocketPlatform::Accept(listener.value_)};
    REQUIRE(transport::SocketPlatform::Valid(fast_server.value_));
 
    auto slow_socket = transport::AsyncSocket::Adopt(readiness, slow_server.Release());
@@ -126,13 +147,16 @@ TEST_CASE("HTTP reader handles concurrent clients and preserves upgrade bytes", 
                                "Upgrade: websocket\r\n\r\nFRAME";
    SendAll(fast.value_, upgrade);
    REQUIRE(fast_future.wait_for(5s) == std::future_status::ready);
-   REQUIRE(fast_future.get() == "/fastFRAME");
+   // `get()` consumes the future, so the value is read into a local before it is asserted.
+   auto const fast_value = fast_future.get();
+   REQUIRE(fast_value == "/fastFRAME");
    REQUIRE(slow_future.wait_for(0s) == std::future_status::timeout);
 
    std::string const rest = " localhost\r\n\r\n";
    SendAll(slow.value_, rest);
    REQUIRE(slow_future.wait_for(5s) == std::future_status::ready);
-   REQUIRE(slow_future.get() == "/slow");
+   auto const slow_value = slow_future.get();
+   REQUIRE(slow_value == "/slow");
 }
 
 TEST_CASE("A request with a body but no Expect gets no interim response", "[transport]") {
@@ -143,20 +167,20 @@ TEST_CASE("A request with a body but no Expect gets no interim response", "[tran
    using namespace std::chrono_literals;
    Pool<true, 2>              pool{"HTTP reader expect test"};
    transport::SocketReadiness readiness{pool};
-   SocketOwner                listener{.value_ = transport::SocketPlatform::Listen(0)};
+   SocketOwner                listener{transport::SocketPlatform::Listen(0)};
    sockaddr_in                address{};
 #ifdef _WIN32
    int length = sizeof(address);
 #else
    socklen_t length = sizeof(address);
 #endif
-   REQUIRE(getsockname(listener.value_, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+   REQUIRE(getsockname(listener.value_, SockAddr(address), &length) == 0);
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-   SocketOwner client{.value_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+   SocketOwner client{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
    REQUIRE(transport::SocketPlatform::Valid(client.value_));
-   REQUIRE(connect(client.value_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
-   SocketOwner server{.value_ = transport::SocketPlatform::Accept(listener.value_)};
+   REQUIRE(connect(client.value_, SockAddr(address), sizeof(address)) == 0);
+   SocketOwner server{transport::SocketPlatform::Accept(listener.value_)};
    REQUIRE(transport::SocketPlatform::Valid(server.value_));
 
    auto socket = transport::AsyncSocket::Adopt(readiness, server.Release());
@@ -172,7 +196,7 @@ TEST_CASE("A request with a body but no Expect gets no interim response", "[tran
    // in one segment they would complete the message in a single `Feed` and the decision would never
    // be reached - which is exactly why a bodyless request does not go through it either.
    SendAll(client.value_, "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n");
-   std::this_thread::sleep_for(100ms);
+   std::this_thread::sleep_for(SETTLE_DELAY);
    SendAll(client.value_, "body");
 
    auto const deadline = std::chrono::steady_clock::now() + 5s;
@@ -191,20 +215,20 @@ TEST_CASE("HTTP reader answers Expect according to the header and the callback",
    SECTION("an Expect value other than 100-continue is ignored") {
       Pool<true, 2>              pool{"HTTP reader expect value"};
       transport::SocketReadiness readiness{pool};
-      SocketOwner                listener{.value_ = transport::SocketPlatform::Listen(0)};
+      SocketOwner                listener{transport::SocketPlatform::Listen(0)};
       sockaddr_in                address{};
 #ifdef _WIN32
       int length = sizeof(address);
 #else
       socklen_t length = sizeof(address);
 #endif
-      REQUIRE(getsockname(listener.value_, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+      REQUIRE(getsockname(listener.value_, SockAddr(address), &length) == 0);
       address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-      SocketOwner client{.value_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+      SocketOwner client{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
       REQUIRE(transport::SocketPlatform::Valid(client.value_));
-      REQUIRE(connect(client.value_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
-      SocketOwner server{.value_ = transport::SocketPlatform::Accept(listener.value_)};
+      REQUIRE(connect(client.value_, SockAddr(address), sizeof(address)) == 0);
+      SocketOwner server{transport::SocketPlatform::Accept(listener.value_)};
       REQUIRE(transport::SocketPlatform::Valid(server.value_));
 
       auto socket = transport::AsyncSocket::Adopt(readiness, server.Release());
@@ -221,7 +245,7 @@ TEST_CASE("HTTP reader answers Expect according to the header and the callback",
         "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n"
         "Expect: 100-continuex\r\n\r\n"
       );
-      std::this_thread::sleep_for(100ms);
+      std::this_thread::sleep_for(SETTLE_DELAY);
       SendAll(client.value_, "body");
 
       auto const deadline = std::chrono::steady_clock::now() + 5s;
@@ -237,20 +261,20 @@ TEST_CASE("HTTP reader answers Expect according to the header and the callback",
    SECTION("Expect: 100-continue with no callback is answered automatically") {
       Pool<true, 2>              pool{"HTTP reader default expect"};
       transport::SocketReadiness readiness{pool};
-      SocketOwner                listener{.value_ = transport::SocketPlatform::Listen(0)};
+      SocketOwner                listener{transport::SocketPlatform::Listen(0)};
       sockaddr_in                address{};
 #ifdef _WIN32
       int length = sizeof(address);
 #else
       socklen_t length = sizeof(address);
 #endif
-      REQUIRE(getsockname(listener.value_, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+      REQUIRE(getsockname(listener.value_, SockAddr(address), &length) == 0);
       address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-      SocketOwner client{.value_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+      SocketOwner client{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
       REQUIRE(transport::SocketPlatform::Valid(client.value_));
-      REQUIRE(connect(client.value_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
-      SocketOwner server{.value_ = transport::SocketPlatform::Accept(listener.value_)};
+      REQUIRE(connect(client.value_, SockAddr(address), sizeof(address)) == 0);
+      SocketOwner server{transport::SocketPlatform::Accept(listener.value_)};
       REQUIRE(transport::SocketPlatform::Valid(server.value_));
 
       auto socket = transport::AsyncSocket::Adopt(readiness, server.Release());
@@ -264,7 +288,7 @@ TEST_CASE("HTTP reader answers Expect according to the header and the callback",
       );
 
       // The reader writes the interim response before the body has been sent.
-      std::array<char, 64> interim{};
+      std::array<char, INTERIM_BUFFER_BYTES> interim{};
       auto const got = recv(client.value_, interim.data(), static_cast<int>(interim.size()), 0);
       REQUIRE(got > 0);
       std::string const text(interim.data(), static_cast<std::size_t>(got));

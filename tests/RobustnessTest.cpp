@@ -53,11 +53,12 @@ SOFTWARE.
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_tostring.hpp>
 
-#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -90,6 +91,56 @@ StringMaker<std::string_view>::convert(std::string_view value) {
 namespace {
 
 using namespace std::chrono_literals;
+
+constexpr std::chrono::milliseconds SHORT_TIMEOUT{200};
+constexpr std::chrono::milliseconds MEDIUM_TIMEOUT{250};
+constexpr std::chrono::milliseconds REQUEST_TIMEOUT{350};
+constexpr std::chrono::milliseconds SERVER_TIMEOUT{300};
+constexpr std::chrono::milliseconds TRICKLE_INTERVAL{60};
+constexpr std::chrono::milliseconds TRICKLE_STEP{40};
+constexpr std::chrono::milliseconds LONG_WAIT{10'000};
+constexpr std::chrono::milliseconds WAIT_LIMIT{5'000};
+constexpr std::chrono::milliseconds FIVE_SECONDS{5'000};
+constexpr std::chrono::milliseconds SLEEP_5MS{5};
+constexpr std::chrono::milliseconds SLEEP_20MS{20};
+constexpr std::chrono::milliseconds SLEEP_50MS{50};
+constexpr std::chrono::milliseconds SLEEP_300MS{300};
+constexpr std::chrono::milliseconds SLEEP_400MS{400};
+constexpr std::chrono::milliseconds SLEEP_1500MS{1'500};
+constexpr std::chrono::milliseconds BACKOFF_64MS{64};
+constexpr std::chrono::milliseconds ELAPSED_FLOOR_200MS{200};
+constexpr std::chrono::milliseconds ELAPSED_FLOOR_150MS{150};
+constexpr std::chrono::milliseconds ELAPSED_FLOOR_250MS{250};
+constexpr std::chrono::milliseconds ELAPSED_CEILING_9S{9'000};
+constexpr std::chrono::milliseconds ELAPSED_CEILING_1500MS{1'500};
+constexpr std::chrono::milliseconds ELAPSED_CEILING_1800MS{1'800};
+constexpr std::chrono::milliseconds TWO_SECONDS{2'000};
+constexpr std::size_t               SMALL_BUFFER_BYTES      = 256;
+constexpr std::size_t               STACK_BUFFER_BYTES      = 1024;
+constexpr std::size_t               DEFAULT_BUFFER_BYTES    = 2048;
+constexpr std::size_t               READ_BUFFER_BYTES       = 4096;
+constexpr std::size_t               SMALL_BODY_LIMIT        = 64;
+constexpr std::size_t               POLLER_CONNECTION_COUNT = 8;
+constexpr std::size_t               MAX_CONNECTIONS         = 10;
+constexpr std::size_t               MAX_CONNECTIONS_TWO     = 2;
+constexpr std::size_t               MAX_CONNECTIONS_ONE     = 1;
+constexpr std::size_t               PAYLOAD_LIMIT           = 64;
+constexpr std::uint8_t              PEER_FAMILY_V6          = 6;
+constexpr std::uint8_t              LINK_LOCAL_FIRST_BYTE   = 0xfe;
+constexpr std::uint8_t              LINK_LOCAL_SECOND_BYTE  = 0x80;
+constexpr std::size_t               SLOTS_PER_CONNECTION    = 4;
+constexpr std::uint64_t             METRIC_BYTES            = 42;
+constexpr std::size_t               PIPELINE_RESPONSES      = 2;
+constexpr std::size_t               KIB                     = 1024;
+constexpr std::size_t               SMALL_BANNER_BYTES      = 5;
+
+/** @brief View an IPv4 socket address as the generic `sockaddr` the socket API takes. */
+template <typename ADDRESS>
+[[nodiscard]] sockaddr*
+SockAddr(ADDRESS& address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(&address);
+   return std::bit_cast<sockaddr*>(raw);
+}
 
 /** @brief Build a request with a `Sec-WebSocket-Key` and return its computed accept value. */
 std::string
@@ -133,8 +184,8 @@ Parses(std::string_view request) {
 class Pair {
 public:
    /** @brief Create a connected loopback TCP pair. */
-   Pair() {
-      listener_ = transport::SocketPlatform::Listen(0);
+   Pair()
+      : listener_{transport::SocketPlatform::Listen(0)} {
       REQUIRE(transport::SocketPlatform::Valid(listener_));
 
       sockaddr_in address{};
@@ -143,11 +194,11 @@ public:
 #else
       socklen_t length = sizeof(address);
 #endif
-      REQUIRE(getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+      REQUIRE(getsockname(listener_, SockAddr(address), &length) == 0);
 
       address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       client_                 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(connect(client_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client_, SockAddr(address), sizeof(address)) == 0);
       server_ = transport::SocketPlatform::Accept(listener_);
       REQUIRE(transport::SocketPlatform::Valid(server_));
    }
@@ -163,6 +214,8 @@ public:
 
    Pair(Pair const&)            = delete;
    Pair& operator=(Pair const&) = delete;
+   Pair(Pair&&)                 = delete;
+   Pair& operator=(Pair&&)      = delete;
 
    transport::NativeSocket listener_{transport::SocketPlatform::INVALID};
    transport::NativeSocket client_{transport::SocketPlatform::INVALID};
@@ -292,7 +345,7 @@ TEST_CASE("A transport read is bounded by its configured deadline", "[robustness
    Pair                       pair{};
 
    transport::Timeouts timeouts{transport::Timeouts::Default()};
-   timeouts.header_ = 200ms;
+   timeouts.header_ = SHORT_TIMEOUT;
 
    auto transport = std::make_shared<transport::PlainTransport>(
      readiness, pair.server_, transport::Limits::Default(), timeouts
@@ -303,13 +356,13 @@ TEST_CASE("A transport read is bounded by its configured deadline", "[robustness
    auto       read    = transport->ReadString();
 
    // Bounded spin: a broken deadline must fail the test, not hang the suite.
-   while (!read.Done() && (std::chrono::steady_clock::now() - started) < 10s) {
+   while (!read.Done() && (std::chrono::steady_clock::now() - started) < LONG_WAIT) {
       std::this_thread::sleep_for(1ms);
    }
 
    REQUIRE(read.Done());
    REQUIRE(read.Rejected());
-   REQUIRE(std::chrono::steady_clock::now() - started < 9s);
+   REQUIRE(std::chrono::steady_clock::now() - started < ELAPSED_CEILING_9S);
 
    auto const error = read.Exception();
    REQUIRE(error);
@@ -335,16 +388,16 @@ TEST_CASE("An armed read deadline holds across a trickle of readable bytes", "[r
      readiness, pair.server_, transport::Limits::Default(), timeouts
    );
    pair.server_ = transport::SocketPlatform::INVALID;
-   pipe->SetReadDeadline(250ms);
+   pipe->SetReadDeadline(MEDIUM_TIMEOUT);
 
    auto const started   = std::chrono::steady_clock::now();
    bool       timed_out = false;
-   while (!timed_out && (std::chrono::steady_clock::now() - started) < 5s) {
+   while (!timed_out && (std::chrono::steady_clock::now() - started) < FIVE_SECONDS) {
       char const byte = 'x';
       static_cast<void>(
         transport::SocketPlatform::Send(pair.client_, std::span<char const>{&byte, 1})
       );
-      std::this_thread::sleep_for(60ms);
+      std::this_thread::sleep_for(TRICKLE_INTERVAL);
 
       auto       read      = pipe->ReadString();
       auto const wait_from = std::chrono::steady_clock::now();
@@ -367,7 +420,7 @@ TEST_CASE("An armed read deadline holds across a trickle of readable bytes", "[r
 
    auto const elapsed = std::chrono::steady_clock::now() - started;
    REQUIRE(timed_out);
-   REQUIRE(elapsed >= 200ms);
+   REQUIRE(elapsed >= SHORT_TIMEOUT);
    REQUIRE(elapsed < 2s);
 
    // Clearing the deadline restores ordinary reads: a connection that was bounded for one phase
@@ -414,7 +467,7 @@ TEST_CASE(
 
       REQUIRE(transport::SocketPlatform::Send(pair.client_, head) == static_cast<int>(head.size()));
 
-      while (!read.Done() && (std::chrono::steady_clock::now() - started) < 10s) {
+      while (!read.Done() && (std::chrono::steady_clock::now() - started) < LONG_WAIT) {
          std::this_thread::sleep_for(interval);
          char const byte = 'x';
          static_cast<void>(
@@ -443,24 +496,24 @@ TEST_CASE(
       auto timeouts     = transport::Timeouts::Default();
       timeouts.idle_    = 2s;
       timeouts.header_  = 2s;
-      timeouts.body_    = 250ms;
-      timeouts.request_ = 5s;
+      timeouts.body_    = MEDIUM_TIMEOUT;
+      timeouts.request_ = FIVE_SECONDS;
 
-      auto const elapsed = trickle(timeouts, 40ms);
-      REQUIRE(elapsed >= 150ms);
-      REQUIRE(elapsed < 1500ms);
+      auto const elapsed = trickle(timeouts, TRICKLE_STEP);
+      REQUIRE(elapsed >= ELAPSED_FLOOR_150MS);
+      REQUIRE(elapsed < ELAPSED_CEILING_1500MS);
    }
 
    SECTION("the overall request budget caps the body even when the body budget is larger") {
       auto timeouts     = transport::Timeouts::Default();
       timeouts.idle_    = 0ms;  // no idle bound: the header budget starts with the wait
-      timeouts.header_  = 5s;
-      timeouts.body_    = 5s;
-      timeouts.request_ = 350ms;
+      timeouts.header_  = FIVE_SECONDS;
+      timeouts.body_    = FIVE_SECONDS;
+      timeouts.request_ = REQUEST_TIMEOUT;
 
-      auto const elapsed = trickle(timeouts, 40ms);
-      REQUIRE(elapsed >= 250ms);
-      REQUIRE(elapsed < 1800ms);
+      auto const elapsed = trickle(timeouts, TRICKLE_STEP);
+      REQUIRE(elapsed >= MEDIUM_TIMEOUT);
+      REQUIRE(elapsed < ELAPSED_CEILING_1800MS);
    }
 
    SECTION("an unbounded body phase leaves the overall request budget in charge") {
@@ -468,32 +521,32 @@ TEST_CASE(
       timeouts.idle_    = 2s;
       timeouts.header_  = 2s;
       timeouts.body_    = 0ms;
-      timeouts.request_ = 350ms;
+      timeouts.request_ = REQUEST_TIMEOUT;
 
-      auto const elapsed = trickle(timeouts, 40ms);
-      REQUIRE(elapsed >= 250ms);
-      REQUIRE(elapsed < 1800ms);
+      auto const elapsed = trickle(timeouts, TRICKLE_STEP);
+      REQUIRE(elapsed >= MEDIUM_TIMEOUT);
+      REQUIRE(elapsed < ELAPSED_CEILING_1800MS);
    }
 
    SECTION("a disabled overall budget leaves the phase budget in charge") {
       auto timeouts     = transport::Timeouts::Default();
       timeouts.idle_    = 2s;
       timeouts.header_  = 2s;
-      timeouts.body_    = 250ms;
+      timeouts.body_    = MEDIUM_TIMEOUT;
       timeouts.request_ = 0ms;
 
-      auto const elapsed = trickle(timeouts, 40ms);
-      REQUIRE(elapsed >= 150ms);
-      REQUIRE(elapsed < 1500ms);
+      auto const elapsed = trickle(timeouts, TRICKLE_STEP);
+      REQUIRE(elapsed >= ELAPSED_FLOOR_150MS);
+      REQUIRE(elapsed < ELAPSED_CEILING_1500MS);
    }
 }
 TEST_CASE("Server enforces its timeouts and body limit against slow HTTP/1.1 peers", "[server]") {
    transport::ServerConfig config{};
    config.port_                = 0;
-   config.timeouts_.header_    = 300ms;
-   config.timeouts_.body_      = 300ms;
-   config.timeouts_.idle_      = 300ms;
-   config.limits_.body_bytes_  = 64;
+   config.timeouts_.header_    = SERVER_TIMEOUT;
+   config.timeouts_.body_      = SERVER_TIMEOUT;
+   config.timeouts_.idle_      = SERVER_TIMEOUT;
+   config.limits_.body_bytes_  = SMALL_BODY_LIMIT;
    config.require_same_origin_ = false;
 
    auto server = transport::Server::Create(config);
@@ -509,7 +562,7 @@ TEST_CASE("Server enforces its timeouts and body limit against slow HTTP/1.1 pee
       address.sin_port        = htons(server->Port());
       auto const client       = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
       return client;
    };
 
@@ -518,7 +571,7 @@ TEST_CASE("Server enforces its timeouts and body limit against slow HTTP/1.1 pee
    // sees ECONNRESET / WSAECONNABORTED rather than a clean end-of-stream. Both mean closed.
    auto const drain = [](transport::NativeSocket client, std::string& out, bool& closed) {
       for (;;) {
-         std::array<char, 2048> buffer;
+         std::array<char, DEFAULT_BUFFER_BYTES> buffer{};
          auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
          if (count > 0) {
             out.append(buffer.data(), static_cast<std::size_t>(count));
@@ -539,11 +592,31 @@ TEST_CASE("Server enforces its timeouts and body limit against slow HTTP/1.1 pee
    // If an assertion below fails, Catch2 aborts the test case and this guard still stops the
    // server, so a failure reports quickly instead of hanging in the run handle's destructor.
    struct Shutdown {
-      transport::Server&   server_;
-      Promise<void> const& running_;
+      transport::Server*   server_;
+      Promise<void> const* running_;
+
+      Shutdown(transport::Server& server, Promise<void> const& running) noexcept
+         : server_{&server}
+         , running_{&running} {}
+
+      Shutdown(Shutdown const&)            = delete;
+      Shutdown& operator=(Shutdown const&) = delete;
+      Shutdown(Shutdown&&)                 = delete;
+      Shutdown& operator=(Shutdown&&)      = delete;
+
       ~Shutdown() {
-         server_.Stop();
-         running_.WaitDone();
+         try {
+            if (server_ != nullptr) {
+               server_->Stop();
+            }
+            if (running_ != nullptr) {
+               running_->WaitDone();
+            }
+         } catch (...) {
+            // The guard runs during stack unwinding; a shutdown failure must not terminate the
+            // test.
+            static_cast<void>(0);
+         }
       }
    };
 
@@ -565,7 +638,7 @@ TEST_CASE("Server enforces its timeouts and body limit against slow HTTP/1.1 pee
       while (!closed && std::chrono::steady_clock::now() < deadline) {
          char const byte = 'a';
          static_cast<void>(send(client, &byte, 1, 0));
-         std::this_thread::sleep_for(50ms);
+         std::this_thread::sleep_for(SLEEP_50MS);
          drain(client, response, closed);
       }
 
@@ -615,13 +688,13 @@ TEST_CASE("Server enforces its timeouts and body limit against slow HTTP/1.1 pee
       auto const  started  = std::chrono::steady_clock::now();
       auto const  deadline = started + 3s;
       while (!closed && std::chrono::steady_clock::now() < deadline) {
-         std::this_thread::sleep_for(5ms);
+         std::this_thread::sleep_for(SLEEP_5MS);
          drain(client, response, closed);
       }
 
       REQUIRE(response.find("200 OK") != std::string::npos);
       REQUIRE(closed);
-      REQUIRE(std::chrono::steady_clock::now() - started >= 250ms);
+      REQUIRE(std::chrono::steady_clock::now() - started >= MEDIUM_TIMEOUT);
       transport::SocketPlatform::Close(client);
    }
 }
@@ -632,11 +705,11 @@ TEST_CASE("A silent peer cannot hold a socket wait open forever", "[robustness]"
    transport::SocketReadiness readiness{pool};
    Pair                       pair{};
 
-   auto const deadline = std::chrono::steady_clock::now() + 200ms;
+   auto const deadline = std::chrono::steady_clock::now() + SHORT_TIMEOUT;
    auto wait = readiness.Wait(pair.server_, transport::SocketReadiness::Event::READ, deadline);
 
    auto const started = std::chrono::steady_clock::now();
-   while (!wait.Done() && (std::chrono::steady_clock::now() - started) < 10s) {
+   while (!wait.Done() && (std::chrono::steady_clock::now() - started) < LONG_WAIT) {
       std::this_thread::sleep_for(1ms);
    }
 
@@ -675,13 +748,13 @@ TEST_CASE(
    waits.reserve(COUNT + 1);
    for (std::size_t i = 0; i < COUNT; ++i) {
       waits.push_back(readiness.Wait(
-        pairs[i]->server_,
+        pairs.at(i)->server_,
         transport::SocketReadiness::Event::READ,
-        std::chrono::steady_clock::now() + 10s
+        std::chrono::steady_clock::now() + LONG_WAIT
       ));
    }
    waits.push_back(readiness.Wait(
-     pairs[COUNT]->server_,
+     pairs.at(COUNT)->server_,
      transport::SocketReadiness::Event::READ,
      std::chrono::steady_clock::now()
    ));
@@ -689,7 +762,7 @@ TEST_CASE(
    for (std::size_t i = 0; i < COUNT; ++i) {
       char const byte = static_cast<char>('a' + i);
       auto const sent =
-        transport::SocketPlatform::Send(pairs[i]->client_, std::span<char const>{&byte, 1});
+        transport::SocketPlatform::Send(pairs.at(i)->client_, std::span<char const>{&byte, 1});
       REQUIRE(sent == 1);
    }
 
@@ -699,17 +772,17 @@ TEST_CASE(
          return wait.Done();
       });
    };
-   while (!allDone() && (std::chrono::steady_clock::now() - started) < 10s) {
+   while (!allDone() && (std::chrono::steady_clock::now() - started) < LONG_WAIT) {
       std::this_thread::sleep_for(1ms);
    }
 
    REQUIRE(allDone());
    for (std::size_t i = 0; i < COUNT; ++i) {
-      REQUIRE(waits[i].Resolved());
+      REQUIRE(waits.at(i).Resolved());
    }
-   REQUIRE(waits[COUNT].Rejected());
+   REQUIRE(waits.at(COUNT).Rejected());
 
-   auto const error = waits[COUNT].Exception();
+   auto const error = waits.at(COUNT).Exception();
    REQUIRE(error);
    try {
       std::rethrow_exception(error);
@@ -722,12 +795,12 @@ TEST_CASE(
    for (std::size_t i = 0; i < COUNT; ++i) {
       char       buffer{};
       auto const received =
-        transport::SocketPlatform::Receive(pairs[i]->server_, std::span<char>{&buffer, 1});
+        transport::SocketPlatform::Receive(pairs.at(i)->server_, std::span<char>{&buffer, 1});
       REQUIRE(received == 1);
       REQUIRE(buffer == static_cast<char>('a' + i));
-      readiness.Cancel(pairs[i]->server_);
+      readiness.Cancel(pairs.at(i)->server_);
    }
-   readiness.Cancel(pairs[COUNT]->server_);
+   readiness.Cancel(pairs.at(COUNT)->server_);
 }
 TEST_CASE("Acceptor drains its backlog and refuses past the ceiling", "[robustness]") {
    Pool<true, 1>              pool{"acceptor pool"};
@@ -743,7 +816,7 @@ TEST_CASE("Acceptor drains its backlog and refuses past the ceiling", "[robustne
 #else
    socklen_t length = sizeof(address);
 #endif
-   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+   REQUIRE(getsockname(listener, SockAddr(address), &length) == 0);
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
    transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
@@ -755,7 +828,7 @@ TEST_CASE("Acceptor drains its backlog and refuses past the ceiling", "[robustne
    auto const connect_one = [&] {
       auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
       return client;
    };
 
@@ -786,8 +859,8 @@ TEST_CASE("Acceptor drains its backlog and refuses past the ceiling", "[robustne
    SECTION("releasing a slot admits the next connection") {
       // Releasing the one-shot token returns both the global and the per-peer slot; a second
       // release through the same token, or through the peer key afterwards, changes nothing.
-      REQUIRE(slots[0]->Release() == 1);
-      REQUIRE_FALSE(slots[0]->Release().has_value());
+      REQUIRE(slots.at(0)->Release() == 1);
+      REQUIRE_FALSE(slots.at(0)->Release().has_value());
       REQUIRE(acceptor.Connections() == 1);
 
       auto const extra = connect_one();
@@ -798,7 +871,7 @@ TEST_CASE("Acceptor drains its backlog and refuses past the ceiling", "[robustne
       transport::SocketPlatform::Close(next.socket_);
 
       REQUIRE(next.slot_->Release() == 1);
-      REQUIRE(slots[1]->Release() == 0);
+      REQUIRE(slots.at(1)->Release() == 0);
       REQUIRE(acceptor.Connections() == 0);
       transport::SocketPlatform::Close(extra);
    }
@@ -820,7 +893,7 @@ TEST_CASE("Acceptor back-off grows on exhaustion and resets on success", "[robus
    transport::SocketReadiness readiness{pool};
 
    transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
-   policy.accept_backoff_         = 64ms;
+   policy.accept_backoff_         = BACKOFF_64MS;
    policy.accept_backoff_initial_ = 4ms;
 
    // A listener that is valid but never has connections: the acceptor must report EMPTY and keep
@@ -879,7 +952,7 @@ TEST_CASE("Duplicate slot releases leave live connections counted", "[robustness
 #else
    socklen_t length = sizeof(address);
 #endif
-   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+   REQUIRE(getsockname(listener, SockAddr(address), &length) == 0);
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
    transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
@@ -890,7 +963,7 @@ TEST_CASE("Duplicate slot releases leave live connections counted", "[robustness
    auto const connect_one = [&] {
       auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
       return client;
    };
 
@@ -933,7 +1006,7 @@ TEST_CASE("Acceptor bounds the number of discarded connections per Next call", "
 #else
    socklen_t length = sizeof(address);
 #endif
-   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+   REQUIRE(getsockname(listener, SockAddr(address), &length) == 0);
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
    transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
@@ -949,7 +1022,7 @@ TEST_CASE("Acceptor bounds the number of discarded connections per Next call", "
    for (auto& client : clients) {
       client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
    }
 
    // The first call discards its bounded burst and reports EMPTY, leaving the rest queued.
@@ -969,8 +1042,10 @@ TEST_CASE("Acceptor bounds the number of discarded connections per Next call", "
 
 TEST_CASE("Peer keys compare family, full address and scope", "[robustness]") {
    transport::PeerKey base{};
-   base.family_   = 6;
-   base.address_  = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+   base.family_  = PEER_FAMILY_V6;
+   base.address_ = {
+     LINK_LOCAL_FIRST_BYTE, LINK_LOCAL_SECOND_BYTE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+   };
    base.scope_id_ = 3;
 
    auto same = base;
@@ -1002,7 +1077,7 @@ TEST_CASE("Acceptor keys an IPv4-mapped IPv6 peer as IPv4", "[robustness]") {
 #else
    socklen_t length = sizeof(bound);
 #endif
-   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&bound), &length) == 0);
+   REQUIRE(getsockname(listener, SockAddr(bound), &length) == 0);
 
    auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
    REQUIRE(transport::SocketPlatform::Valid(client));
@@ -1010,16 +1085,16 @@ TEST_CASE("Acceptor keys an IPv4-mapped IPv6 peer as IPv4", "[robustness]") {
    address.sin_family      = AF_INET;
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
    address.sin_port        = bound.sin6_port;
-   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
 
    transport::Acceptor acceptor{readiness, listener};
    auto const          result = acceptor.Next();
    REQUIRE(result.outcome_ == transport::AcceptOutcome::CONNECTED);
    REQUIRE(result.peer_.family_ == 4);
-   REQUIRE(result.peer_.address_[0] == 127);
-   REQUIRE(result.peer_.address_[1] == 0);
-   REQUIRE(result.peer_.address_[2] == 0);
-   REQUIRE(result.peer_.address_[3] == 1);
+   REQUIRE(result.peer_.address_.at(0) == 127);
+   REQUIRE(result.peer_.address_.at(1) == 0);
+   REQUIRE(result.peer_.address_.at(2) == 0);
+   REQUIRE(result.peer_.address_.at(3) == 1);
    REQUIRE(result.peer_.scope_id_ == 0);
    REQUIRE(acceptor.Connections() == 1);
 
@@ -1061,12 +1136,12 @@ TEST_CASE("Acceptor Stop racing a pending WaitNext resolves STOPPED", "[robustne
    auto                waiting = acceptor.WaitNext();
 
    std::thread stopper{[&] {
-      std::this_thread::sleep_for(20ms);
+      std::this_thread::sleep_for(SLEEP_20MS);
       acceptor.Stop();
    }};
    stopper.join();
 
-   auto const deadline = std::chrono::steady_clock::now() + 5s;
+   auto const deadline = std::chrono::steady_clock::now() + FIVE_SECONDS;
    while (!waiting.Done() && std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
    }
@@ -1093,7 +1168,7 @@ TEST_CASE("Concurrent releases decrement every connection exactly once", "[robus
 #else
    socklen_t length = sizeof(address);
 #endif
-   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+   REQUIRE(getsockname(listener, SockAddr(address), &length) == 0);
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
    constexpr std::size_t       COUNT   = 300;
@@ -1111,7 +1186,7 @@ TEST_CASE("Concurrent releases decrement every connection exactly once", "[robus
       // Connect and accept one at a time so the pending backlog stays tiny on every platform.
       auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
       clients.push_back(client);
 
       auto const result = acceptor.Next();
@@ -1135,15 +1210,15 @@ TEST_CASE("Concurrent releases decrement every connection exactly once", "[robus
          }
          std::size_t sum = 0;
          for (std::size_t i = t; i < COUNT; i += THREADS) {
-            if (auto const released = slots[i]->Release()) {
+            if (auto const released = slots.at(i)->Release()) {
                sum += *released;
             }
 
-            if (slots[i]->Release().has_value()) {
+            if (slots.at(i)->Release().has_value()) {
                ++duplicates;
             }
          }
-         returned[t] = sum;
+         returned.at(t) = sum;
       });
    }
    go.store(true, std::memory_order_release);
@@ -1182,7 +1257,7 @@ TEST_CASE("An over-limit connection is closed when shedding is not wanted", "[ro
 #else
    socklen_t length = sizeof(address);
 #endif
-   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+   REQUIRE(getsockname(listener, SockAddr(address), &length) == 0);
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
    transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
@@ -1193,7 +1268,7 @@ TEST_CASE("An over-limit connection is closed when shedding is not wanted", "[ro
 
    auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
    REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
 
    // The single pending connection is over the ceiling, so it is closed and the drain ends
    // EMPTY.
@@ -1252,13 +1327,17 @@ TEST_CASE("Server answers a request, honours Connection: close and drains", "[se
 
    auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
    REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
 
    auto const exchange_once = [&](std::string_view request) {
       std::size_t sent = 0;
       while (sent < request.size()) {
-         auto const count =
-           send(client, request.data() + sent, static_cast<int>(request.size() - sent), 0);
+         auto const count = send(
+           client,
+           std::span<char const>{request}.subspan(sent).data(),
+           static_cast<int>(request.size() - sent),
+           0
+         );
          if (count <= 0) {
             return std::string{};
          }
@@ -1266,13 +1345,13 @@ TEST_CASE("Server answers a request, honours Connection: close and drains", "[se
       }
 
       std::string response{};
-      auto const  deadline = std::chrono::steady_clock::now() + 10s;
+      auto const  deadline = std::chrono::steady_clock::now() + LONG_WAIT;
       while (response.find("\r\n\r\n") == std::string::npos
              && std::chrono::steady_clock::now() < deadline) {
-         char       buffer[4096];
-         auto const count = recv(client, buffer, sizeof(buffer), 0);
+         std::array<char, READ_BUFFER_BYTES> buffer{};
+         auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
          if (count > 0) {
-            response.append(buffer, static_cast<std::size_t>(count));
+            response.append(buffer.data(), static_cast<std::size_t>(count));
          } else {
             std::this_thread::sleep_for(1ms);
          }
@@ -1328,24 +1407,28 @@ TEST_CASE("Several pollers share the listener and each serves its own connection
    for (std::size_t i = 0; i < CONNECTIONS; ++i) {
       auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
 
       auto const target  = "/shard-" + std::to_string(i);
       auto const request = "GET " + target + " HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
 
       std::size_t sent = 0;
       while (sent < request.size()) {
-         auto const count =
-           send(client, request.data() + sent, static_cast<int>(request.size() - sent), 0);
+         auto const count = send(
+           client,
+           std::span<char const>{request}.subspan(sent).data(),
+           static_cast<int>(request.size() - sent),
+           0
+         );
          REQUIRE(count > 0);
          sent += static_cast<std::size_t>(count);
       }
 
       std::string response{};
-      auto const  deadline = std::chrono::steady_clock::now() + 10s;
+      auto const  deadline = std::chrono::steady_clock::now() + LONG_WAIT;
       while (response.find(target) == std::string::npos
              && std::chrono::steady_clock::now() < deadline) {
-         std::array<char, 4096> buffer;
+         std::array<char, READ_BUFFER_BYTES> buffer{};
          auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
          if (count > 0) {
             response.append(buffer.data(), static_cast<std::size_t>(count));
@@ -1469,13 +1552,13 @@ TEST_CASE("Expect: 100-continue is answered before the body arrives", "[robustne
 
    // Wait for the interim response, bounded so a missing one fails instead of hanging.
    std::string interim{};
-   auto const  deadline = std::chrono::steady_clock::now() + 10s;
+   auto const  deadline = std::chrono::steady_clock::now() + LONG_WAIT;
    while (interim.find("\r\n\r\n") == std::string::npos
           && std::chrono::steady_clock::now() < deadline) {
-      char       buffer[256];
-      auto const count = recv(pair.client_, buffer, sizeof(buffer), 0);
+      std::array<char, SMALL_BUFFER_BYTES> buffer{};
+      auto const count = recv(pair.client_, buffer.data(), static_cast<int>(buffer.size()), 0);
       if (count > 0) {
-         interim.append(buffer, static_cast<std::size_t>(count));
+         interim.append(buffer.data(), static_cast<std::size_t>(count));
       } else {
          std::this_thread::sleep_for(1ms);
       }
@@ -1515,13 +1598,13 @@ TEST_CASE("A refused Expect: 100-continue gets 417 and the body is never read", 
    );
 
    std::string interim{};
-   auto const  deadline = std::chrono::steady_clock::now() + 10s;
+   auto const  deadline = std::chrono::steady_clock::now() + LONG_WAIT;
    while (interim.find("\r\n\r\n") == std::string::npos
           && std::chrono::steady_clock::now() < deadline) {
-      char       buffer[256];
-      auto const count = recv(pair.client_, buffer, sizeof(buffer), 0);
+      std::array<char, SMALL_BUFFER_BYTES> buffer{};
+      auto const count = recv(pair.client_, buffer.data(), static_cast<int>(buffer.size()), 0);
       if (count > 0) {
-         interim.append(buffer, static_cast<std::size_t>(count));
+         interim.append(buffer.data(), static_cast<std::size_t>(count));
       } else {
          std::this_thread::sleep_for(1ms);
       }
@@ -1560,8 +1643,8 @@ TEST_CASE("A request without Expect gets no interim response", "[robustness]") {
    // The client socket is made non-blocking first, so "no interim response was sent" is provable
    // instead of blocking forever waiting for one.
    transport::SocketPlatform::Nonblocking(pair.client_);
-   char       buffer[64];
-   auto const count = recv(pair.client_, buffer, sizeof(buffer), 0);
+   std::array<char, PAYLOAD_LIMIT> buffer{};
+   auto const                      count = transport::SocketPlatform::Receive(pair.client_, buffer);
    REQUIRE(count < 0);
 
    server->Stop();
@@ -1611,7 +1694,7 @@ TEST_CASE("The poll overload without a timeout uses a bounded wait", "[transport
    auto const elapsed = std::chrono::steady_clock::now() - started;
 
    REQUIRE(ready == 0);
-   REQUIRE(elapsed < 5s);
+   REQUIRE(elapsed < FIVE_SECONDS);
 }
 
 TEST_CASE("A custom TLS engine can replace the transport for every connection", "[tls]") {
@@ -1722,19 +1805,22 @@ TEST_CASE("A custom TLS engine can replace the transport for every connection", 
 
    auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
    REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
 
-   char const request[] = "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
-   REQUIRE(send(client, request, sizeof(request) - 1, 0) == sizeof(request) - 1);
+   constexpr std::string_view request{"GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"};
+   REQUIRE(
+     send(client, request.data(), static_cast<int>(request.size()), 0)
+     == static_cast<int>(request.size())
+   );
 
    std::string response{};
-   auto const  deadline = std::chrono::steady_clock::now() + 10s;
+   auto const  deadline = std::chrono::steady_clock::now() + LONG_WAIT;
    while (response.find("\r\n\r\n") == std::string::npos
           && std::chrono::steady_clock::now() < deadline) {
-      char       buffer[4096];
-      auto const count = recv(client, buffer, sizeof(buffer), 0);
+      std::array<char, READ_BUFFER_BYTES> buffer{};
+      auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
       if (count > 0) {
-         response.append(buffer, static_cast<std::size_t>(count));
+         response.append(buffer.data(), static_cast<std::size_t>(count));
       } else {
          std::this_thread::sleep_for(1ms);
       }
@@ -1744,7 +1830,7 @@ TEST_CASE("A custom TLS engine can replace the transport for every connection", 
 
    // The request and the response both passed through the custom transport, which is the proof
    // that the engine replaced it rather than being ignored.
-   REQUIRE(bytes->load() >= sizeof(request) - 1);
+   REQUIRE(bytes->load() >= request.size());
 
    transport::SocketPlatform::Close(client);
    server->Drain(1s);
@@ -1819,7 +1905,7 @@ TEST_CASE("Metrics count real traffic through the server", "[observability]") {
 
    auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
    REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
 
    // One exchange on one connection.
    std::array<char, 4096> const request{"GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"};
@@ -1829,10 +1915,10 @@ TEST_CASE("Metrics count real traffic through the server", "[observability]") {
    );
 
    std::string response{};
-   auto const  deadline = std::chrono::steady_clock::now() + 10s;
+   auto const  deadline = std::chrono::steady_clock::now() + LONG_WAIT;
    while (response.find("\r\n\r\n") == std::string::npos
           && std::chrono::steady_clock::now() < deadline) {
-      std::array<char, 4096> buffer;
+      std::array<char, READ_BUFFER_BYTES> buffer{};
       auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
       if (count > 0) {
          response.append(buffer.data(), static_cast<std::size_t>(count));
@@ -1899,7 +1985,7 @@ TEST_CASE("A metrics sink observes every counter change", "[observability]") {
 
    // A metrics object with no sink still counts, so a server is observable even by scraping.
    transport::Metrics quiet{};
-   quiet.Add(transport::Metric::BYTES_IN, 42);
+   quiet.Add(transport::Metric::BYTES_IN, METRIC_BYTES);
    REQUIRE(quiet.Get(transport::Metric::BYTES_IN) == 42);
 }
 
@@ -1966,7 +2052,9 @@ TEST_CASE("The I/O backend is selectable and the poller survives the swap", "[ba
       REQUIRE(transport::SocketPlatform::Send(pair.client_, std::span<char const>{&byte, 1}) == 1);
 
       auto wait = readiness.Wait(
-        pair.server_, transport::SocketReadiness::Event::READ, std::chrono::steady_clock::now() + 5s
+        pair.server_,
+        transport::SocketReadiness::Event::READ,
+        std::chrono::steady_clock::now() + FIVE_SECONDS
       );
       wait.WaitDone();
       REQUIRE(wait.Resolved());
@@ -1989,10 +2077,11 @@ TEST_CASE("The I/O backend is selectable and the poller survives the swap", "[ba
       Pair pair{};
 
       auto const started = std::chrono::steady_clock::now();
-      auto       wait =
-        readiness.Wait(pair.server_, transport::SocketReadiness::Event::READ, started + 200ms);
+      auto       wait    = readiness.Wait(
+        pair.server_, transport::SocketReadiness::Event::READ, started + SHORT_TIMEOUT
+      );
 
-      while (!wait.Done() && (std::chrono::steady_clock::now() - started) < 10s) {
+      while (!wait.Done() && (std::chrono::steady_clock::now() - started) < LONG_WAIT) {
          std::this_thread::sleep_for(1ms);
       }
 
@@ -2046,10 +2135,10 @@ TEST_CASE("Stop closes live connections and body reads are handed over once", "[
    // One connection is left open on purpose so `Stop()` has something to force closed.
    auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
    REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
 
    auto const started = std::chrono::steady_clock::now();
-   while (server->Connections() == 0 && (std::chrono::steady_clock::now() - started) < 10s) {
+   while (server->Connections() == 0 && (std::chrono::steady_clock::now() - started) < LONG_WAIT) {
       std::this_thread::sleep_for(1ms);
    }
    REQUIRE(server->Connections() == 1);
@@ -2061,11 +2150,11 @@ TEST_CASE("Stop closes live connections and body reads are handed over once", "[
    // and ignored: a client that connected and sent nothing is answered `408 Request Timeout` when
    // the header deadline expires, so asserting "no bytes at all" raced the server's own deadline -
    // that was a flaw in this test's assumption, not in the server.
-   char       buffer[256];
-   auto const closed_deadline = std::chrono::steady_clock::now() + 10s;
+   std::array<char, SMALL_BUFFER_BYTES> buffer{};
+   auto const closed_deadline = std::chrono::steady_clock::now() + LONG_WAIT;
    int        received        = 1;
    while (std::chrono::steady_clock::now() < closed_deadline) {
-      received = recv(client, buffer, sizeof(buffer), 0);
+      received = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
       if (received <= 0) {
          break;
       }
@@ -2073,7 +2162,7 @@ TEST_CASE("Stop closes live connections and body reads are handed over once", "[
    REQUIRE(received <= 0);
 
    // And the server's own accounting agrees that nothing is live any more.
-   auto const released = std::chrono::steady_clock::now() + 5s;
+   auto const released = std::chrono::steady_clock::now() + FIVE_SECONDS;
    while (server->Connections() != 0 && std::chrono::steady_clock::now() < released) {
       std::this_thread::sleep_for(1ms);
    }
@@ -2122,13 +2211,17 @@ TEST_CASE("An upgrade handler owns the stream and its messages reach only it", "
 
    auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
    REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
 
    auto const send_all = [&](std::string_view bytes) {
       std::size_t sent = 0;
       while (sent < bytes.size()) {
-         auto const count =
-           send(client, bytes.data() + sent, static_cast<int>(bytes.size() - sent), 0);
+         auto const count = send(
+           client,
+           std::span<char const>{bytes}.subspan(sent).data(),
+           static_cast<int>(bytes.size() - sent),
+           0
+         );
          REQUIRE(count > 0);
          sent += static_cast<std::size_t>(count);
       }
@@ -2145,13 +2238,13 @@ TEST_CASE("An upgrade handler owns the stream and its messages reach only it", "
    send_all("\x81\x83\x01\x02\x03\x04\x75\x75\x6c");
 
    std::string response{};
-   auto const  deadline = std::chrono::steady_clock::now() + 10s;
+   auto const  deadline = std::chrono::steady_clock::now() + LONG_WAIT;
    while (response.find("\x81\x03two") == std::string::npos
           && std::chrono::steady_clock::now() < deadline) {
-      char       buffer[4096];
-      auto const count = recv(client, buffer, sizeof(buffer), 0);
+      std::array<char, READ_BUFFER_BYTES> buffer{};
+      auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
       if (count > 0) {
-         response.append(buffer, static_cast<std::size_t>(count));
+         response.append(buffer.data(), static_cast<std::size_t>(count));
       } else {
          std::this_thread::sleep_for(1ms);
       }
@@ -2162,7 +2255,7 @@ TEST_CASE("An upgrade handler owns the stream and its messages reach only it", "
    // socket.
    transport::SocketPlatform::Close(client);
    auto const started = std::chrono::steady_clock::now();
-   while (!finished && (std::chrono::steady_clock::now() - started) < 10s) {
+   while (!finished && (std::chrono::steady_clock::now() - started) < LONG_WAIT) {
       std::this_thread::sleep_for(1ms);
    }
 
@@ -2197,7 +2290,7 @@ TEST_CASE("A blocking handler does not stall the accept loop", "[server]") {
    server->OnRequest([](transport::Server::Request const&) {
       // Deliberately blocking: this is what a handler doing file or CPU work looks like to the
       // pool, and it is the case that used to take the accept loop down with it.
-      std::this_thread::sleep_for(1500ms);
+      std::this_thread::sleep_for(ELAPSED_CEILING_1500MS);
       return transport::HttpResponse::Text(transport::Status::OK, "slow");
    });
 
@@ -2211,7 +2304,7 @@ TEST_CASE("A blocking handler does not stall the accept loop", "[server]") {
    auto const connect_one = [&] {
       auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
       return client;
    };
 
@@ -2234,11 +2327,11 @@ TEST_CASE("A blocking handler does not stall the accept loop", "[server]") {
      [&] {
         return server->Connections() >= 1;
      },
-     10s
+     LONG_WAIT
    ));
 
    // Give the handler time to be entered and block the worker.
-   std::this_thread::sleep_for(300ms);
+   std::this_thread::sleep_for(SERVER_TIMEOUT);
 
    // Second connection while the worker is still blocked: it must be accepted well before the
    // handler returns, otherwise accepting is waiting on handler work.
@@ -2276,7 +2369,7 @@ TEST_CASE("Dropping the server handle while a handler runs is safe", "[server]")
    std::atomic<bool> completed{false};
    server->OnRequest([&entered, &completed](transport::Server::Request const&) {
       entered = true;
-      std::this_thread::sleep_for(400ms);
+      std::this_thread::sleep_for(SLEEP_400MS);
       completed = true;
       return transport::HttpResponse::Text(transport::Status::OK, "slow");
    });
@@ -2290,13 +2383,13 @@ TEST_CASE("Dropping the server handle while a handler runs is safe", "[server]")
 
    auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
    REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
 
    std::string const request = "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
    REQUIRE(send(client, request.data(), static_cast<int>(request.size()), 0) > 0);
 
    auto const started = std::chrono::steady_clock::now();
-   while (!entered.load() && (std::chrono::steady_clock::now() - started) < 10s) {
+   while (!entered.load() && (std::chrono::steady_clock::now() - started) < LONG_WAIT) {
       std::this_thread::sleep_for(1ms);
    }
    REQUIRE(entered.load());
@@ -2332,20 +2425,24 @@ TEST_CASE("A HEAD response carries the headers of a GET and no body", "[server]"
    auto const exchange = [&](std::string_view request) {
       auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
 
       std::size_t sent = 0;
       while (sent < request.size()) {
-         auto const count =
-           send(client, request.data() + sent, static_cast<int>(request.size() - sent), 0);
+         auto const count = send(
+           client,
+           std::span<char const>{request}.subspan(sent).data(),
+           static_cast<int>(request.size() - sent),
+           0
+         );
          REQUIRE(count > 0);
          sent += static_cast<std::size_t>(count);
       }
 
       std::string response{};
-      auto const  deadline = std::chrono::steady_clock::now() + 10s;
+      auto const  deadline = std::chrono::steady_clock::now() + LONG_WAIT;
       while (std::chrono::steady_clock::now() < deadline) {
-         std::array<char, 4096> buffer;
+         std::array<char, READ_BUFFER_BYTES> buffer{};
          auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
          if (count > 0) {
             response.append(buffer.data(), static_cast<std::size_t>(count));
@@ -2361,7 +2458,7 @@ TEST_CASE("A HEAD response carries the headers of a GET and no body", "[server]"
            response.find("Connection: close") != std::string::npos
            && response.find("\r\n\r\n") != std::string::npos
          ) {
-            std::this_thread::sleep_for(20ms);
+            std::this_thread::sleep_for(SLEEP_20MS);
             break;
          }
       }
@@ -2392,8 +2489,14 @@ TEST_CASE("ServerConfig::log_ receives the library's diagnostics", "[observabili
    class Collector final : public transport::LogSink {
    public:
       void Write(transport::LogLevel level, std::string_view message) noexcept override {
-         std::scoped_lock lock{mutex_};
-         records_.emplace_back(level, std::string{message});
+         try {
+            std::scoped_lock lock{mutex_};
+            records_.emplace_back(level, std::string{message});
+         } catch (...) {
+            // A diagnostic sink that cannot allocate must not terminate the process; the record is
+            // simply dropped.
+            static_cast<void>(0);
+         }
       }
 
       std::size_t Count() const noexcept {
@@ -2459,7 +2562,7 @@ TEST_CASE("ServerConfig::clock_ drives deadline expiry without sleeping", "[obse
    auto const reported = readiness.Now();
    REQUIRE(reported == clock->Now());
 
-   clock->Advance(5s);
+   clock->Advance(FIVE_SECONDS);
    REQUIRE(readiness.Now() == clock->Now());
    REQUIRE(readiness.Now() - reported == std::chrono::seconds(5));
 }
@@ -2485,7 +2588,7 @@ TEST_CASE("Two requests arriving in one segment are both answered", "[server]") 
 
    auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
    REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
 
    // Both requests in a single write: request two's bytes are already in the socket when the
    // parser finishes request one, so they land in `remaining_`.
@@ -2495,16 +2598,20 @@ TEST_CASE("Two requests arriving in one segment are both answered", "[server]") 
    transport::SocketPlatform::Nonblocking(client);
    std::size_t sent = 0;
    while (sent < pipelined.size()) {
-      auto const count =
-        send(client, pipelined.data() + sent, static_cast<int>(pipelined.size() - sent), 0);
+      auto const count = send(
+        client,
+        std::span<char const>{pipelined}.subspan(sent).data(),
+        static_cast<int>(pipelined.size() - sent),
+        0
+      );
       REQUIRE(count > 0);
       sent += static_cast<std::size_t>(count);
    }
 
    std::string response{};
-   auto const  deadline = std::chrono::steady_clock::now() + 10s;
+   auto const  deadline = std::chrono::steady_clock::now() + LONG_WAIT;
    while (std::chrono::steady_clock::now() < deadline) {
-      std::array<char, 4096> buffer;
+      std::array<char, READ_BUFFER_BYTES> buffer{};
       auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
       if (count > 0) {
          response.append(buffer.data(), static_cast<std::size_t>(count));
@@ -2546,22 +2653,26 @@ TEST_CASE("Requests without a valid Host are refused", "[server]") {
    auto const status_for = [&](std::string_view request) {
       auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
       transport::SocketPlatform::Nonblocking(client);
 
       std::size_t sent = 0;
       while (sent < request.size()) {
-         auto const count =
-           send(client, request.data() + sent, static_cast<int>(request.size() - sent), 0);
+         auto const count = send(
+           client,
+           std::span<char const>{request}.subspan(sent).data(),
+           static_cast<int>(request.size() - sent),
+           0
+         );
          REQUIRE(count > 0);
          sent += static_cast<std::size_t>(count);
       }
 
       std::string response{};
-      auto const  deadline = std::chrono::steady_clock::now() + 10s;
+      auto const  deadline = std::chrono::steady_clock::now() + LONG_WAIT;
       while (response.find("\r\n") == std::string::npos
              && std::chrono::steady_clock::now() < deadline) {
-         std::array<char, 1024> buffer;
+         std::array<char, STACK_BUFFER_BYTES> buffer{};
          auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
 
          if (count > 0) {
@@ -2628,7 +2739,7 @@ TEST_CASE("An authority outside allowed_hosts_ is refused", "[server]") {
    auto const status_for = [&](std::string_view request) {
       auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
 
       std::string const text{request};
       REQUIRE(
@@ -2636,10 +2747,10 @@ TEST_CASE("An authority outside allowed_hosts_ is refused", "[server]") {
       );
 
       std::string response{};
-      auto const  deadline = std::chrono::steady_clock::now() + 10s;
+      auto const  deadline = std::chrono::steady_clock::now() + LONG_WAIT;
       while (response.find("\r\n") == std::string::npos
              && std::chrono::steady_clock::now() < deadline) {
-         std::array<char, 1024> buffer{};
+         std::array<char, STACK_BUFFER_BYTES> buffer{};
          auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
          if (count > 0) {
             response.append(buffer.data(), static_cast<std::size_t>(count));
@@ -2704,7 +2815,7 @@ TEST_CASE("A cross-site WebSocket upgrade is refused", "[server]") {
    auto const status_for = [&](std::string_view request) {
       auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
 
       std::string const text{request};
       REQUIRE(
@@ -2712,10 +2823,10 @@ TEST_CASE("A cross-site WebSocket upgrade is refused", "[server]") {
       );
 
       std::string response{};
-      auto const  deadline = std::chrono::steady_clock::now() + 10s;
+      auto const  deadline = std::chrono::steady_clock::now() + LONG_WAIT;
       while (response.find("\r\n") == std::string::npos
              && std::chrono::steady_clock::now() < deadline) {
-         std::array<char, 1024> buffer{};
+         std::array<char, STACK_BUFFER_BYTES> buffer{};
          auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
          if (count > 0) {
             response.append(buffer.data(), static_cast<std::size_t>(count));
@@ -2755,7 +2866,7 @@ TEST_CASE("The access log reports every exchange", "[observability]") {
    // A direct-facing server has no reverse proxy recording what it served, so this hook is the
    // only per-request trace. It must fire for successes and failures alike.
    struct Record {
-      transport::Status status_{};
+      transport::Status status_{transport::Status::OK};
       std::size_t       bytes_{};
       bool              keep_alive_{};
       std::string       target_{};
@@ -2814,14 +2925,18 @@ TEST_CASE("The access log reports every exchange", "[observability]") {
 
    auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
    REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
    transport::SocketPlatform::Nonblocking(client);
 
    auto const exchange = [&](std::string_view request) {
       std::size_t sent = 0;
       while (sent < request.size()) {
-         auto const count =
-           send(client, request.data() + sent, static_cast<int>(request.size() - sent), 0);
+         auto const count = send(
+           client,
+           std::span<char const>{request}.subspan(sent).data(),
+           static_cast<int>(request.size() - sent),
+           0
+         );
          if (count <= 0) {
             return;
          }
@@ -2829,10 +2944,10 @@ TEST_CASE("The access log reports every exchange", "[observability]") {
          sent += static_cast<std::size_t>(count);
       }
 
-      auto const deadline = std::chrono::steady_clock::now() + 5s;
+      auto const deadline = std::chrono::steady_clock::now() + FIVE_SECONDS;
       auto const before   = log->Size();
       while (log->Size() == before && std::chrono::steady_clock::now() < deadline) {
-         std::array<char, 4096> buffer;
+         std::array<char, READ_BUFFER_BYTES> buffer{};
          auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
          (void)count;
 
@@ -2850,15 +2965,15 @@ TEST_CASE("The access log reports every exchange", "[observability]") {
    auto const recorded = log->Snapshot();
    REQUIRE(recorded.size() == 2);
 
-   REQUIRE(recorded[0].status_ == transport::Status::OK);
-   REQUIRE(recorded[0].target_ == "/kept");
-   REQUIRE(recorded[0].keep_alive_);
-   REQUIRE(recorded[0].bytes_ > 0);
+   REQUIRE(recorded.at(0).status_ == transport::Status::OK);
+   REQUIRE(recorded.at(0).target_ == "/kept");
+   REQUIRE(recorded.at(0).keep_alive_);
+   REQUIRE(recorded.at(0).bytes_ > 0);
 
-   REQUIRE(recorded[1].status_ == transport::Status::NOT_FOUND);
-   REQUIRE(recorded[1].target_ == "/missing");
+   REQUIRE(recorded.at(1).status_ == transport::Status::NOT_FOUND);
+   REQUIRE(recorded.at(1).target_ == "/missing");
    // `Connection: close` was echoed, so the log must say the connection is not reusable.
-   REQUIRE_FALSE(recorded[1].keep_alive_);
+   REQUIRE_FALSE(recorded.at(1).keep_alive_);
 }
 
 TEST_CASE("A retained body is handed to the handler exactly once", "[server]") {
@@ -2905,11 +3020,11 @@ TEST_CASE("A peer that disconnects without a request is not a server failure", "
 
    auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
    REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
    transport::SocketPlatform::Close(client);
 
    // The connection has to be released even though nothing was ever read from it.
-   auto const deadline = std::chrono::steady_clock::now() + 5s;
+   auto const deadline = std::chrono::steady_clock::now() + FIVE_SECONDS;
    while (server->Connections() != 0 && std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
    }
@@ -2944,7 +3059,7 @@ TEST_CASE("The handler pool is sized from ServerConfig::threads_", "[server]") {
 
       auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
 
       std::string const request = "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
       REQUIRE(
@@ -2953,10 +3068,10 @@ TEST_CASE("The handler pool is sized from ServerConfig::threads_", "[server]") {
       );
 
       std::string response{};
-      auto const  deadline = std::chrono::steady_clock::now() + 10s;
+      auto const  deadline = std::chrono::steady_clock::now() + LONG_WAIT;
       while (response.find(std::to_string(threads)) == std::string::npos
              && std::chrono::steady_clock::now() < deadline) {
-         std::array<char, 4096> buffer{};
+         std::array<char, READ_BUFFER_BYTES> buffer{};
          auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
          if (count > 0) {
             response.append(buffer.data(), static_cast<std::size_t>(count));
@@ -2987,19 +3102,19 @@ TEST_CASE("Acceptor enforces the per-peer ceiling and treats zero as unlimited",
 #else
    socklen_t length = sizeof(address);
 #endif
-   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+   REQUIRE(getsockname(listener, SockAddr(address), &length) == 0);
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
    auto const connect_one = [&] {
       auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
       return client;
    };
 
    SECTION("a peer over its share is shed while the total ceiling still has room") {
       transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
-      policy.max_connections_ = 10;
+      policy.max_connections_ = MAX_CONNECTIONS;
       policy.max_per_peer_    = 1;
       policy.shed_with_503_   = true;
 
@@ -3027,7 +3142,7 @@ TEST_CASE("Acceptor enforces the per-peer ceiling and treats zero as unlimited",
 
    SECTION("zero means unlimited rather than refusing every connection") {
       transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
-      policy.max_connections_ = 10;
+      policy.max_connections_ = MAX_CONNECTIONS;
       policy.max_per_peer_    = 0;
 
       transport::Acceptor acceptor{readiness, listener, policy};
@@ -3075,7 +3190,7 @@ TEST_CASE("WebSocket origin checks accept only what they are configured to", "[s
 
       auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
 
       std::string request = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
                             "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
@@ -3092,10 +3207,10 @@ TEST_CASE("WebSocket origin checks accept only what they are configured to", "[s
       );
 
       std::string response{};
-      auto const  deadline = std::chrono::steady_clock::now() + 10s;
+      auto const  deadline = std::chrono::steady_clock::now() + LONG_WAIT;
       while (response.find("\r\n") == std::string::npos
              && std::chrono::steady_clock::now() < deadline) {
-         std::array<char, 1024> buffer{};
+         std::array<char, STACK_BUFFER_BYTES> buffer{};
          auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
          if (count > 0) {
             response.append(buffer.data(), static_cast<std::size_t>(count));
@@ -3161,7 +3276,7 @@ TEST_CASE("IPv6 bracket literals are compared as bracketed authorities", "[serve
    auto const status_for = [&](std::string_view host) {
       auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
 
       std::string const request =
         "GET / HTTP/1.1\r\nHost: " + std::string{host} + "\r\nConnection: close\r\n\r\n";
@@ -3171,10 +3286,10 @@ TEST_CASE("IPv6 bracket literals are compared as bracketed authorities", "[serve
       );
 
       std::string response{};
-      auto const  deadline = std::chrono::steady_clock::now() + 10s;
+      auto const  deadline = std::chrono::steady_clock::now() + LONG_WAIT;
       while (response.find("\r\n") == std::string::npos
              && std::chrono::steady_clock::now() < deadline) {
-         std::array<char, 1024> buffer{};
+         std::array<char, STACK_BUFFER_BYTES> buffer{};
          auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
          if (count > 0) {
             response.append(buffer.data(), static_cast<std::size_t>(count));
@@ -3216,7 +3331,7 @@ TEST_CASE("A throwing access log never breaks the response", "[observability]") 
 
    auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
    REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
 
    std::string const request = "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
    REQUIRE(
@@ -3225,10 +3340,10 @@ TEST_CASE("A throwing access log never breaks the response", "[observability]") 
    );
 
    std::string response{};
-   auto const  deadline = std::chrono::steady_clock::now() + 10s;
+   auto const  deadline = std::chrono::steady_clock::now() + LONG_WAIT;
    while (response.find("still served") == std::string::npos
           && std::chrono::steady_clock::now() < deadline) {
-      std::array<char, 1024> buffer{};
+      std::array<char, STACK_BUFFER_BYTES> buffer{};
       auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
       if (count > 0) {
          response.append(buffer.data(), static_cast<std::size_t>(count));
@@ -3255,7 +3370,7 @@ TEST_CASE("Drain reports connections still open when its deadline expires", "[se
    std::atomic<bool> finished{false};
    server->OnRequest([&entered, &finished](transport::Server::Request const&) {
       entered = true;
-      std::this_thread::sleep_for(300ms);
+      std::this_thread::sleep_for(SERVER_TIMEOUT);
       finished = true;
       return transport::HttpResponse::Text(transport::Status::OK, "slow");
    });
@@ -3269,7 +3384,7 @@ TEST_CASE("Drain reports connections still open when its deadline expires", "[se
 
    auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
    REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
 
    std::string const request = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
    REQUIRE(
@@ -3277,7 +3392,7 @@ TEST_CASE("Drain reports connections still open when its deadline expires", "[se
      == static_cast<int>(request.size())
    );
 
-   auto const entered_by = std::chrono::steady_clock::now() + 10s;
+   auto const entered_by = std::chrono::steady_clock::now() + LONG_WAIT;
    while (!entered.load() && std::chrono::steady_clock::now() < entered_by) {
       std::this_thread::sleep_for(1ms);
    }
@@ -3289,7 +3404,7 @@ TEST_CASE("Drain reports connections still open when its deadline expires", "[se
    REQUIRE(remaining >= 1);
    REQUIRE(server->Stopped());
 
-   auto const finished_by = std::chrono::steady_clock::now() + 5s;
+   auto const finished_by = std::chrono::steady_clock::now() + FIVE_SECONDS;
    while (!finished.load() && std::chrono::steady_clock::now() < finished_by) {
       std::this_thread::sleep_for(1ms);
    }
@@ -3331,11 +3446,11 @@ TEST_CASE(
 
    REQUIRE_FALSE(pipe->Stopped());
    auto read = pipe->ReadString();
-   std::this_thread::sleep_for(20ms);
+   std::this_thread::sleep_for(SLEEP_20MS);
    std::string const sent = "hi";
    REQUIRE(transport::SocketPlatform::Send(pair.client_, sent) == static_cast<int>(sent.size()));
 
-   auto const deadline = std::chrono::steady_clock::now() + 5s;
+   auto const deadline = std::chrono::steady_clock::now() + FIVE_SECONDS;
    while (!read.Done() && std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
    }
@@ -3360,7 +3475,7 @@ TEST_CASE("A shed connection does not release the slot it never held", "[server]
    // `live=0` with hundreds of connections still open.
    transport::ServerConfig config{};
    config.port_                    = 0;
-   config.policy_.max_connections_ = 10;
+   config.policy_.max_connections_ = MAX_CONNECTIONS;
    config.policy_.max_per_peer_    = 1;
    config.policy_.shed_with_503_   = true;
 
@@ -3373,11 +3488,31 @@ TEST_CASE("A shed connection does not release the slot it never held", "[server]
    // If an assertion below fails, Catch2 unwinds the test case while the server still runs and the
    // run handle's destructor would wait for a loop that never ends. Stop it on scope exit instead.
    struct Shutdown {
-      transport::Server&   server_;
-      Promise<void> const& running_;
+      transport::Server*   server_;
+      Promise<void> const* running_;
+
+      Shutdown(transport::Server& server, Promise<void> const& running) noexcept
+         : server_{&server}
+         , running_{&running} {}
+
+      Shutdown(Shutdown const&)            = delete;
+      Shutdown& operator=(Shutdown const&) = delete;
+      Shutdown(Shutdown&&)                 = delete;
+      Shutdown& operator=(Shutdown&&)      = delete;
+
       ~Shutdown() {
-         server_.Stop();
-         running_.WaitDone();
+         try {
+            if (server_ != nullptr) {
+               server_->Stop();
+            }
+            if (running_ != nullptr) {
+               running_->WaitDone();
+            }
+         } catch (...) {
+            // The guard runs during stack unwinding; a shutdown failure must not terminate the
+            // test.
+            static_cast<void>(0);
+         }
       }
    };
 
@@ -3391,7 +3526,7 @@ TEST_CASE("A shed connection does not release the slot it never held", "[server]
    auto const connect_one = [&] {
       auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
       transport::SocketPlatform::Nonblocking(client);
       return client;
    };
@@ -3400,17 +3535,16 @@ TEST_CASE("A shed connection does not release the slot it never held", "[server]
       std::string response{};
       bool        closed   = false;
       auto const  started  = std::chrono::steady_clock::now();
-      auto const  deadline = started + 5s;
+      auto const  deadline = started + FIVE_SECONDS;
       while (!closed && std::chrono::steady_clock::now() < deadline) {
-         std::array<char, 1024> buffer{};
+         std::array<char, STACK_BUFFER_BYTES> buffer{};
          auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
          if (count > 0) {
             response.append(buffer.data(), static_cast<std::size_t>(count));
-         } else if (count == 0) {
-            closed = true;
-         } else if (!transport::SocketPlatform::WouldBlock(
-                      transport::SocketPlatform::LastError()
-                    )) {
+         } else if (
+           count == 0
+           || !transport::SocketPlatform::WouldBlock(transport::SocketPlatform::LastError())
+         ) {
             closed = true;
          } else {
             std::this_thread::sleep_for(1ms);
@@ -3425,7 +3559,7 @@ TEST_CASE("A shed connection does not release the slot it never held", "[server]
    // First connection: admitted and kept open, so the peer's only slot is held.
    auto const first = connect_one();
    REQUIRE(send(first, keep_alive.data(), static_cast<int>(keep_alive.size()), 0) > 0);
-   auto const first_deadline = std::chrono::steady_clock::now() + 5s;
+   auto const first_deadline = std::chrono::steady_clock::now() + FIVE_SECONDS;
    while (server->Connections() != 1 && std::chrono::steady_clock::now() < first_deadline) {
       std::this_thread::sleep_for(1ms);
    }
@@ -3439,7 +3573,7 @@ TEST_CASE("A shed connection does not release the slot it never held", "[server]
    transport::SocketPlatform::Close(second);
 
    // Let the shed session finish its cleanup before looking at the counters.
-   auto const closed_deadline = std::chrono::steady_clock::now() + 5s;
+   auto const closed_deadline = std::chrono::steady_clock::now() + FIVE_SECONDS;
    while (config.metrics_->Get(transport::Metric::CONNECTIONS_CLOSED) < 1
           && std::chrono::steady_clock::now() < closed_deadline) {
       std::this_thread::sleep_for(1ms);
@@ -3473,14 +3607,34 @@ TEST_CASE("Over-limit refusals beyond the pending cap are dropped and counted", 
    auto const running = server->Run();
 
    struct Shutdown {
-      transport::Server&   server_;
-      Promise<void> const& running_;
+      transport::Server*   server_;
+      Promise<void> const* running_;
+
+      Shutdown(transport::Server& server, Promise<void> const& running) noexcept
+         : server_{&server}
+         , running_{&running} {}
+
+      Shutdown(Shutdown const&)            = delete;
+      Shutdown& operator=(Shutdown const&) = delete;
+      Shutdown(Shutdown&&)                 = delete;
+      Shutdown& operator=(Shutdown&&)      = delete;
+
       ~Shutdown() {
-         server_.Stop();
-         running_.WaitDone();
+         try {
+            if (server_ != nullptr) {
+               server_->Stop();
+            }
+            if (running_ != nullptr) {
+               running_->WaitDone();
+            }
+         } catch (...) {
+            // The guard runs during stack unwinding; a shutdown failure must not terminate the
+            // test.
+            static_cast<void>(0);
+         }
       }
    };
-   Shutdown const shutdown{.server_ = *server, .running_ = running};
+   Shutdown const shutdown{*server, running};
 
    sockaddr_in address{};
    address.sin_family      = AF_INET;
@@ -3490,7 +3644,7 @@ TEST_CASE("Over-limit refusals beyond the pending cap are dropped and counted", 
    auto const connect_one = [&] {
       auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
       transport::SocketPlatform::Nonblocking(client);
       return client;
    };
@@ -3498,17 +3652,16 @@ TEST_CASE("Over-limit refusals beyond the pending cap are dropped and counted", 
    auto const read_until_eof = [](transport::NativeSocket client) {
       std::string response{};
       bool        closed   = false;
-      auto const  deadline = std::chrono::steady_clock::now() + 5s;
+      auto const  deadline = std::chrono::steady_clock::now() + FIVE_SECONDS;
       while (!closed && std::chrono::steady_clock::now() < deadline) {
-         std::array<char, 1024> buffer{};
+         std::array<char, STACK_BUFFER_BYTES> buffer{};
          auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
          if (count > 0) {
             response.append(buffer.data(), static_cast<std::size_t>(count));
-         } else if (count == 0) {
-            closed = true;
-         } else if (!transport::SocketPlatform::WouldBlock(
-                      transport::SocketPlatform::LastError()
-                    )) {
+         } else if (
+           count == 0
+           || !transport::SocketPlatform::WouldBlock(transport::SocketPlatform::LastError())
+         ) {
             closed = true;
          } else {
             std::this_thread::sleep_for(1ms);
@@ -3530,7 +3683,7 @@ TEST_CASE("Over-limit refusals beyond the pending cap are dropped and counted", 
    REQUIRE(first_response.starts_with("HTTP/1.1 503"));
    REQUIRE(second_response.empty());
 
-   auto const deadline = std::chrono::steady_clock::now() + 5s;
+   auto const deadline = std::chrono::steady_clock::now() + FIVE_SECONDS;
    while (config.metrics_->Get(transport::Metric::CONNECTIONS_DROPPED) == 0
           && std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);

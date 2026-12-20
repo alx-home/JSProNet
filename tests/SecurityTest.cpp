@@ -69,14 +69,19 @@ constexpr std::uint16_t TLS_PORT          = 8443;
 constexpr int           SOCKET_TIMEOUT_MS = 5000;
 constexpr std::size_t   IO_CHUNK_BYTES    = 4096;
 
-std::string const PROXY_SECRET = "0123456789abcdef-proxy-secret";
+/** @brief Shared secret used by the reverse-proxy scenarios. */
+std::string const&
+ProxySecret() {
+   static std::string const SECRET = "0123456789abcdef-proxy-secret";
+   return SECRET;
+}
 
 SecurityOptions
 ProxyOptions() {
    SecurityOptions options{
      .exposure_      = Exposure::REVERSE_PROXY,
      .allowed_hosts_ = {"vfrnav.example.com"},
-     .shared_secret_ = PROXY_SECRET,
+     .shared_secret_ = ProxySecret(),
      .port_          = PROXY_PORT,
    };
 
@@ -588,7 +593,7 @@ TEST_CASE("The ReverseProxy profile requires a secret and loopback bind", "[secu
      policy.AllowedOrigins()
      == std::vector<std::string>{"https://vfrnav.example.com", "http://vfrnav.example.com"}
    );
-   REQUIRE(policy.CheckSecret(PROXY_SECRET));
+   REQUIRE(policy.CheckSecret(ProxySecret()));
    REQUIRE_FALSE(policy.CheckSecret("0123456789abcdef-wrong"));
    REQUIRE_FALSE(policy.CheckSecret(policy.LocalToken()));
 
@@ -603,7 +608,7 @@ TEST_CASE("The ReverseProxy profile requires a secret and loopback bind", "[secu
 
    SecurityOptions missing_hosts{};
    missing_hosts.exposure_      = Exposure::REVERSE_PROXY;
-   missing_hosts.shared_secret_ = PROXY_SECRET;
+   missing_hosts.shared_secret_ = ProxySecret();
    REQUIRE_THROWS_AS(SecurityPolicy{missing_hosts}, std::invalid_argument);
 
    SecurityOptions public_bind = ProxyOptions();
@@ -615,7 +620,7 @@ TEST_CASE("The Direct profile requires TLS and marks responses Secure", "[securi
    SecurityOptions options{};
    options.exposure_      = Exposure::DIRECT;
    options.allowed_hosts_ = {"vfrnav.example.com"};
-   options.shared_secret_ = PROXY_SECRET;
+   options.shared_secret_ = ProxySecret();
    options.port_          = TLS_PORT;
    options.tls_           = std::make_shared<StubTlsEngine>();
 
@@ -728,13 +733,13 @@ TEST_CASE("Authorization enforces credentials and origin policy", "[security]") 
       REQUIRE(missing.status_ == Status::UNAUTHORIZED);
 
       auto const header = policy.Authorize(
-        MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", PROXY_SECRET}}), "127.0.0.1", false
+        MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", ProxySecret()}}), "127.0.0.1", false
       );
       REQUIRE(header.allowed_);
       REQUIRE(header.credential_presented_);
 
       auto const bearer = policy.Authorize(
-        MakeRequest(Method::GET, "/", {{"Authorization", "bearer " + PROXY_SECRET}}),
+        MakeRequest(Method::GET, "/", {{"Authorization", "bearer " + ProxySecret()}}),
         "127.0.0.1",
         false
       );
@@ -746,12 +751,12 @@ TEST_CASE("Authorization enforces credentials and origin policy", "[security]") 
       REQUIRE_FALSE(bad_bearer.allowed_);
 
       auto const query =
-        policy.Authorize(MakeRequest(Method::GET, "/?token=" + PROXY_SECRET), "127.0.0.1", false);
+        policy.Authorize(MakeRequest(Method::GET, "/?token=" + ProxySecret()), "127.0.0.1", false);
       REQUIRE(query.allowed_);
 
       auto const foreign = policy.Authorize(
         MakeRequest(
-          Method::GET, "/", {{"X-JSProNet-Auth", PROXY_SECRET}, {"Origin", "https://evil.example"}}
+          Method::GET, "/", {{"X-JSProNet-Auth", ProxySecret()}, {"Origin", "https://evil.example"}}
         ),
         "127.0.0.1",
         true
@@ -763,7 +768,7 @@ TEST_CASE("Authorization enforces credentials and origin policy", "[security]") 
         MakeRequest(
           Method::GET,
           "/",
-          {{"X-JSProNet-Auth", PROXY_SECRET}, {"Origin", "https://vfrnav.example.com"}}
+          {{"X-JSProNet-Auth", ProxySecret()}, {"Origin", "https://vfrnav.example.com"}}
         ),
         "127.0.0.1",
         true
@@ -912,7 +917,7 @@ TEST_CASE("Client identity honours X-Forwarded-For only from trusted proxies", "
    SecurityOptions direct{};
    direct.exposure_      = Exposure::DIRECT;
    direct.allowed_hosts_ = {"vfrnav.example.com"};
-   direct.shared_secret_ = PROXY_SECRET;
+   direct.shared_secret_ = ProxySecret();
    direct.port_          = TLS_PORT;
    direct.tls_           = std::make_shared<StubTlsEngine>();
    SecurityPolicy direct_policy{direct};
@@ -963,7 +968,7 @@ TEST_CASE("Response hardening adds headers, request ids and cookies", "[security
    // Filter mints a session when the request proved knowledge of the secret.
    auto authenticated = HttpResponse::Text(Status::OK, "ok");
    policy.Filter(
-     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", PROXY_SECRET}}), authenticated, "127.0.0.1"
+     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", ProxySecret()}}), authenticated, "127.0.0.1"
    );
    auto const cookie = HeaderValue(authenticated, "Set-Cookie");
    REQUIRE(cookie.has_value());
@@ -1043,7 +1048,7 @@ TEST_CASE("The guard produces hardened refusal statuses and quotas", "[security]
    SecurityOptions options{};
    options.exposure_            = Exposure::REVERSE_PROXY;
    options.allowed_hosts_       = {"vfrnav.example.com"};
-   options.shared_secret_       = PROXY_SECRET;
+   options.shared_secret_       = ProxySecret();
    options.port_                = PROXY_PORT;
    options.request_burst_       = 2;
    options.requests_per_second_ = 1;
@@ -1056,13 +1061,13 @@ TEST_CASE("The guard produces hardened refusal statuses and quotas", "[security]
    REQUIRE(HeaderValue(anonymous_response, "WWW-Authenticate") == R"(Bearer realm="jspronet")");
 
    auto const allowed = policy.Guard(
-     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", PROXY_SECRET}}), "127.0.0.1", false
+     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", ProxySecret()}}), "127.0.0.1", false
    );
    REQUIRE_FALSE(allowed.has_value());
 
    // Burst of two exhausted: the third call is rate limited before authorization is checked.
    auto const limited = policy.Guard(
-     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", PROXY_SECRET}}), "127.0.0.1", false
+     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", ProxySecret()}}), "127.0.0.1", false
    );
    REQUIRE(limited.has_value());
    auto const& limited_response = limited.value_or(HttpResponse{});
@@ -1144,13 +1149,13 @@ TEST_CASE("InMemorySessionStore purges expired records and caps capacity", "[sec
 TEST_CASE("Secrets can be rotated without dropping the previous one", "[security]") {
    SecurityPolicy policy{ProxyOptions()};
    REQUIRE(policy.ActiveSecretCount() == 1);
-   REQUIRE(policy.CheckSecret(PROXY_SECRET));
+   REQUIRE(policy.CheckSecret(ProxySecret()));
 
    auto const new_secret = std::string{"fedcba9876543210-new-secret"};
    policy.RotateSecret(new_secret);
    REQUIRE(policy.ActiveSecretCount() == 2);
    REQUIRE(policy.CheckSecret(new_secret));
-   REQUIRE(policy.CheckSecret(PROXY_SECRET));
+   REQUIRE(policy.CheckSecret(ProxySecret()));
    REQUIRE(policy.GetStats().secrets_rotated_ == 1);
 
    // A second rotation drops the first previous secret.
@@ -1159,7 +1164,7 @@ TEST_CASE("Secrets can be rotated without dropping the previous one", "[security
    REQUIRE(policy.ActiveSecretCount() == 2);
    REQUIRE(policy.CheckSecret(third));
    REQUIRE(policy.CheckSecret(new_secret));
-   REQUIRE_FALSE(policy.CheckSecret(PROXY_SECRET));
+   REQUIRE_FALSE(policy.CheckSecret(ProxySecret()));
 
    // Rotated secrets are accepted on both header and bearer paths.
    REQUIRE(policy.HasValidSecret(MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", third}})));
@@ -1167,7 +1172,7 @@ TEST_CASE("Secrets can be rotated without dropping the previous one", "[security
      MakeRequest(Method::GET, "/", {{"Authorization", "Bearer " + new_secret}})
    ));
    REQUIRE_FALSE(
-     policy.HasValidSecret(MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", PROXY_SECRET}}))
+     policy.HasValidSecret(MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", ProxySecret()}}))
    );
 
    // Too-short secrets are refused and leave the state untouched.
@@ -1185,7 +1190,7 @@ TEST_CASE("Bans and automatic banning block clients with 403", "[security]") {
    SecurityOptions                options{};
    options.exposure_            = Exposure::REVERSE_PROXY;
    options.allowed_hosts_       = {"vfrnav.example.com"};
-   options.shared_secret_       = PROXY_SECRET;
+   options.shared_secret_       = ProxySecret();
    options.port_                = PROXY_PORT;
    options.request_burst_       = BAN_TEST_RATE;
    options.requests_per_second_ = BAN_TEST_RATE;
@@ -1245,7 +1250,7 @@ TEST_CASE("Security options customise headers and session caps", "[security]") {
    SecurityOptions                options{};
    options.exposure_                = Exposure::REVERSE_PROXY;
    options.allowed_hosts_           = {"vfrnav.example.com"};
-   options.shared_secret_           = PROXY_SECRET;
+   options.shared_secret_           = ProxySecret();
    options.port_                    = PROXY_PORT;
    options.content_security_policy_ = "default-src 'none'";
    options.session_absolute_ttl_    = ABSOLUTE_TTL;
@@ -1267,7 +1272,7 @@ TEST_CASE("Security options customise headers and session caps", "[security]") {
    SecurityOptions direct{};
    direct.exposure_                  = Exposure::DIRECT;
    direct.allowed_hosts_             = {"vfrnav.example.com"};
-   direct.shared_secret_             = PROXY_SECRET;
+   direct.shared_secret_             = ProxySecret();
    direct.port_                      = TLS_PORT;
    direct.tls_                       = std::make_shared<StubTlsEngine>();
    direct.strict_transport_security_ = "max-age=63072000; includeSubDomains; preload";
@@ -1288,7 +1293,7 @@ TEST_CASE("Proxy-injected header is only trusted from a trusted proxy", "[securi
    REQUIRE(
      policy
        .Authorize(
-         MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", PROXY_SECRET}}), "127.0.0.1", false
+         MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", ProxySecret()}}), "127.0.0.1", false
        )
        .allowed_
    );
@@ -1296,7 +1301,7 @@ TEST_CASE("Proxy-injected header is only trusted from a trusted proxy", "[securi
    // From a direct peer (backend port exposed by misconfiguration): ignored even if it matches,
    // so a direct client cannot bypass bearer/query requirements with the proxy header.
    auto const direct_header = policy.Authorize(
-     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", PROXY_SECRET}}), "203.0.113.50", false
+     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", ProxySecret()}}), "203.0.113.50", false
    );
    REQUIRE_FALSE(direct_header.allowed_);
    REQUIRE(direct_header.status_ == Status::UNAUTHORIZED);
@@ -1304,7 +1309,7 @@ TEST_CASE("Proxy-injected header is only trusted from a trusted proxy", "[securi
    // Bearer/query tokens still work from any peer (they are explicit client credentials).
    REQUIRE(policy
              .Authorize(
-               MakeRequest(Method::GET, "/", {{"Authorization", "Bearer " + PROXY_SECRET}}),
+               MakeRequest(Method::GET, "/", {{"Authorization", "Bearer " + ProxySecret()}}),
                "203.0.113.50",
                false
              )
@@ -1336,7 +1341,7 @@ TEST_CASE("Secure configures a hardened listener", "[security]") {
    SecurityOptions direct{};
    direct.exposure_      = Exposure::DIRECT;
    direct.allowed_hosts_ = {"vfrnav.example.com"};
-   direct.shared_secret_ = PROXY_SECRET;
+   direct.shared_secret_ = ProxySecret();
    direct.port_          = TLS_PORT;
    REQUIRE_THROWS_AS(Secure(direct_config, direct), std::invalid_argument);
 
@@ -1363,7 +1368,7 @@ TEST_CASE(
    SecurityOptions         options{};
    options.exposure_            = Exposure::REVERSE_PROXY;
    options.allowed_hosts_       = {"localhost"};
-   options.shared_secret_       = PROXY_SECRET;
+   options.shared_secret_       = ProxySecret();
    options.port_                = 0;
    options.request_burst_       = PIPELINE_RATE;
    options.requests_per_second_ = PIPELINE_RATE;
@@ -1413,7 +1418,7 @@ TEST_CASE(
 
    // 2. Proxy-injected secret authorizes the request and bootstraps a session cookie.
    auto const authorized = post(
-     "GET /?alive HTTP/1.1\r\nHost: localhost\r\nX-JSProNet-Auth: " + PROXY_SECRET
+     "GET /?alive HTTP/1.1\r\nHost: localhost\r\nX-JSProNet-Auth: " + ProxySecret()
      + "\r\nConnection: close\r\n\r\n"
    );
    REQUIRE(StatusCodeOf(authorized) == 200);
@@ -1435,7 +1440,7 @@ TEST_CASE(
 
    // 4. Wrong Host is refused by the listener before the handler (DNS rebinding).
    auto const wrong_host = post(
-     "GET /?alive HTTP/1.1\r\nHost: evil.example\r\nX-JSProNet-Auth: " + PROXY_SECRET
+     "GET /?alive HTTP/1.1\r\nHost: evil.example\r\nX-JSProNet-Auth: " + ProxySecret()
      + "\r\nConnection: close\r\n\r\n"
    );
    REQUIRE(StatusCodeOf(wrong_host) != 200);
@@ -1446,7 +1451,7 @@ TEST_CASE(
      "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
      "Origin: https://evil.example\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
      "Sec-WebSocket-Version: 13\r\nX-JSProNet-Auth: "
-     + PROXY_SECRET + "\r\n\r\n"
+     + ProxySecret() + "\r\n\r\n"
    );
    REQUIRE(StatusCodeOf(hijack) == 403);
    REQUIRE(HeaderFromWire(hijack, "X-Content-Type-Options") == "nosniff");
@@ -1465,14 +1470,14 @@ TEST_CASE(
      "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
      "Origin: https://localhost\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
      "Sec-WebSocket-Version: 13\r\nX-JSProNet-Auth: "
-     + PROXY_SECRET + "\r\n\r\n"
+     + ProxySecret() + "\r\n\r\n"
    );
    REQUIRE(StatusCodeOf(upgrade) == 200);
    REQUIRE(BodyOf(upgrade) == "ACCEPTED");
 
    // 8. Token bootstrap over HTTP is accepted and redacted from the access log.
    auto const bootstrap = post(
-     "GET /?alive&token=" + PROXY_SECRET
+     "GET /?alive&token=" + ProxySecret()
      + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
    );
    REQUIRE(StatusCodeOf(bootstrap) == 200);
@@ -1483,7 +1488,7 @@ TEST_CASE(
    bool saw_forbidden    = false;
    for (auto const& line : access_lines) {
       INFO(line);
-      REQUIRE(line.find(PROXY_SECRET) == std::string::npos);
+      REQUIRE(line.find(ProxySecret()) == std::string::npos);
       REQUIRE(line.find("Bearer") == std::string::npos);
       saw_unauthorized = saw_unauthorized || line.find("\"status\":401") != std::string::npos;
       saw_forbidden    = saw_forbidden || line.find("\"status\":403") != std::string::npos;
@@ -1847,7 +1852,7 @@ TEST_CASE("The policy writes access records to a rotating log file", "[security]
    SecurityPolicy policy{options};
 
    auto const request = MakeRequest(
-     Method::GET, "/ws?token=" + PROXY_SECRET + "&x=1", {{"X-JSProNet-Auth", PROXY_SECRET}}
+     Method::GET, "/ws?token=" + ProxySecret() + "&x=1", {{"X-JSProNet-Auth", ProxySecret()}}
    );
 
    for (int i = 0; i < LOG_ENTRY_COUNT; ++i) {
@@ -1866,7 +1871,7 @@ TEST_CASE("The policy writes access records to a rotating log file", "[security]
    auto const active = ReadFile(log_path);
    REQUIRE(active.find("\"event\":\"http_access\"") != std::string::npos);
    REQUIRE(active.find("\"target\":\"/ws?token=[redacted]&x=1\"") != std::string::npos);
-   REQUIRE(active.find(PROXY_SECRET) == std::string::npos);
+   REQUIRE(active.find(ProxySecret()) == std::string::npos);
    REQUIRE(std::filesystem::exists(log_path + ".1"));
 }
 
@@ -1875,7 +1880,7 @@ TEST_CASE("TLS reload and version policy", "[security]") {
       SecurityOptions options{};
       options.exposure_      = Exposure::DIRECT;
       options.allowed_hosts_ = {"vfrnav.example.com"};
-      options.shared_secret_ = PROXY_SECRET;
+      options.shared_secret_ = ProxySecret();
       options.port_          = TLS_PORT;
       auto const stub        = std::make_shared<StubTlsEngine>();
       options.tls_           = stub;

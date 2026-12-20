@@ -27,7 +27,9 @@ SOFTWARE.
 
 #include <stdexcept>
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 
 #if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
@@ -43,6 +45,61 @@ SOFTWARE.
 #endif
 
 namespace transport {
+namespace {
+
+/** @brief Length in bytes of the RFC 6455 client key nonce. */
+constexpr std::size_t WS_KEY_NONCE_BYTES = 16;
+/** @brief Base64 text length of the client key (`Sec-WebSocket-Key`). */
+constexpr std::size_t WS_KEY_TEXT_BYTES = 24;
+/** @brief Number of Base64 characters before the `==` padding of the client key. */
+constexpr std::size_t WS_KEY_BODY_CHARS = 22;
+/** @brief Index of the final Base64 character of the client key body. */
+constexpr std::size_t WS_KEY_LAST_CHAR = WS_KEY_BODY_CHARS - 1;
+/** @brief Bits of the final Base64 character that are padding and must be zero. */
+constexpr std::string_view::size_type WS_KEY_PADDING_MASK = 0x0Fu;
+
+/** @brief Bytes that follow the 16-byte nonce in the WebSocket accept GUID digest input. */
+constexpr std::string_view WS_ACCEPT_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+/** @brief Initial reservation for the serialized client upgrade request. */
+constexpr std::size_t WS_REQUEST_RESERVE_BYTES = 256;
+/** @brief Status code of a successful protocol switch. */
+constexpr std::uint16_t HTTP_SWITCHING_PROTOCOLS = 101;
+
+/** @brief Bits shifted out of the 24-bit group for each Base64 character. */
+constexpr unsigned BASE64_SHIFT_FIRST = 18;
+/** @brief Bits shifted out for the second Base64 character. */
+constexpr unsigned BASE64_SHIFT_SECOND = 12;
+/** @brief Bits shifted out for the third Base64 character. */
+constexpr unsigned BASE64_SHIFT_THIRD = 6;
+/** @brief Bit mask selecting six bits of the group. */
+constexpr unsigned BASE64_CHAR_MASK = 63;
+/** @brief Input bytes encoded by one Base64 group. */
+constexpr std::size_t BASE64_GROUP_BYTES = 3;
+
+/** @brief Lower-case an ASCII letter, leaving every other byte unchanged. */
+[[nodiscard]] constexpr char
+LowerAscii(char value) noexcept {
+   return value >= 'A' && value <= 'Z' ? static_cast<char>(value + ('a' - 'A')) : value;
+}
+
+/** @brief Case-insensitive equality of two ASCII strings of equal length. */
+[[nodiscard]] bool
+EqualIgnoreCase(std::string_view left, std::string_view right) noexcept {
+   return std::ranges::equal(left, right, [](char first, char second) {
+      return LowerAscii(first) == LowerAscii(second);
+   });
+}
+
+/** @brief View a pointer as a pointer to another byte type without `reinterpret_cast`. */
+template <typename T, typename U>
+[[nodiscard]] T*
+BytePtr(U* pointer) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(pointer);
+   return std::bit_cast<T*>(raw);
+}
+
+}  // namespace
+
 #if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
 namespace {
 
@@ -61,21 +118,7 @@ TrimToken(std::string_view value) {
 /** @brief Case-insensitive equality of two ASCII tokens. */
 bool
 SameToken(std::string_view left, std::string_view right) {
-   if (left.size() != right.size()) {
-      return false;
-   }
-
-   for (std::size_t i = 0; i < left.size(); ++i) {
-      auto const lower = [](char value) {
-         return value >= 'A' && value <= 'Z' ? static_cast<char>(value + ('a' - 'A')) : value;
-      };
-
-      if (lower(left[i]) != lower(right[i])) {
-         return false;
-      }
-   }
-
-   return true;
+   return EqualIgnoreCase(left, right);
 }
 
 /** @brief Split a comma- or semicolon-separated header into its raw pieces. */
@@ -94,10 +137,19 @@ SplitHeader(std::string_view value, char separator) {
    }
 }
 
+/** @brief Lowest `max_window_bits` value RFC 7692 allows. */
+constexpr unsigned WINDOW_BITS_MIN = 9;
+/** @brief Highest `max_window_bits` value RFC 7692 allows. */
+constexpr unsigned WINDOW_BITS_MAX = 15;
+/** @brief Decimal radix of a `max_window_bits` value. */
+constexpr unsigned WINDOW_BITS_RADIX = 10;
+/** @brief Maximum number of decimal digits in a two-digit window size. */
+constexpr std::size_t WINDOW_BITS_MAX_DIGITS = 2;
+
 /** @brief Parse a `*_max_window_bits` value: a decimal window size from 9 to 15. */
 std::optional<std::uint8_t>
 ParseWindowBits(std::string_view value) {
-   if (value.empty() || value.size() > 2) {
+   if (value.empty() || value.size() > WINDOW_BITS_MAX_DIGITS) {
       return std::nullopt;
    }
 
@@ -107,10 +159,10 @@ ParseWindowBits(std::string_view value) {
          return std::nullopt;
       }
 
-      number = number * 10 + static_cast<unsigned>(character - '0');
+      number = number * WINDOW_BITS_RADIX + static_cast<unsigned>(character - '0');
    }
 
-   if (number < 9 || number > 15) {
+   if (number < WINDOW_BITS_MIN || number > WINDOW_BITS_MAX) {
       return std::nullopt;
    }
 
@@ -128,7 +180,7 @@ DeflateOffer
 ParseDeflateOffer(std::string_view offer) {
    DeflateOffer result{};
    auto const   pieces = SplitHeader(offer, ';');
-   if (pieces.empty() || !SameToken(TrimToken(pieces[0]), "permessage-deflate")) {
+   if (pieces.empty() || !SameToken(TrimToken(pieces.front()), "permessage-deflate")) {
       return result;
    }
 
@@ -143,7 +195,7 @@ ParseDeflateOffer(std::string_view offer) {
    bool seen_client_bits        = false;
 
    for (std::size_t i = 1; i < pieces.size(); ++i) {
-      auto const parameter = TrimToken(pieces[i]);
+      auto const parameter = TrimToken(pieces.at(i));
       if (parameter.empty()) {
          return result;
       }
@@ -266,7 +318,8 @@ WebSocketHandshake::RequireCompleteUpgrade(Upgrade const& upgrade) {
 
 std::string
 WebSocketHandshake::AcceptResponse(std::string_view key, std::string_view extensions) {
-   auto const  digest = Digest(std::string{key} + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+   auto const  material = std::string{key}.append(WS_ACCEPT_GUID);
+   auto const  digest   = Digest(material);
    std::string response =
      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
      "Sec-WebSocket-Accept: "
@@ -355,8 +408,8 @@ WebSocketHandshake::NegotiateClientExtensions(HttpResponseMessage const& respons
       throw TransportError{ErrorCode::INVALID_UPGRADE, "Invalid WebSocket extension response"};
    }
 
-   auto const pieces = SplitHeader(TrimToken(offers[0]), ';');
-   if (pieces.empty() || !SameToken(TrimToken(pieces[0]), "permessage-deflate")) {
+   auto const pieces = SplitHeader(TrimToken(offers.at(0)), ';');
+   if (pieces.empty() || !SameToken(TrimToken(pieces.at(0)), "permessage-deflate")) {
       throw TransportError{
         ErrorCode::INVALID_UPGRADE, "Server selected an unsupported WebSocket extension"
       };
@@ -369,7 +422,7 @@ WebSocketHandshake::NegotiateClientExtensions(HttpResponseMessage const& respons
    bool seen_client_bits        = false;
 
    for (std::size_t i = 1; i < pieces.size(); ++i) {
-      auto const parameter = TrimToken(pieces[i]);
+      auto const parameter = TrimToken(pieces.at(i));
       auto const invalid   = [&]() -> WebSocketDeflate {
          throw TransportError{ErrorCode::INVALID_UPGRADE, "Invalid WebSocket extension response"};
       };
@@ -477,7 +530,7 @@ WebSocketHandshake::BuildClientRequest(
 ) {
    RequireClientTarget(host, target);
 
-   std::array<std::uint8_t, 16> nonce{};
+   std::array<std::uint8_t, WS_KEY_NONCE_BYTES> nonce{};
 #ifdef _WIN32
    auto const status = BCryptGenRandom(
      nullptr, nonce.data(), static_cast<ULONG>(nonce.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG
@@ -496,7 +549,7 @@ WebSocketHandshake::BuildClientRequest(
    result.key_ = Base64(nonce);
 
    std::string request{};
-   request.reserve(256);
+   request.reserve(WS_REQUEST_RESERVE_BYTES);
    request.append("GET ")
      .append(target)
      .append(" HTTP/1.1\r\nHost: ")
@@ -516,7 +569,8 @@ WebSocketHandshake::BuildClientRequest(
 
 std::string
 WebSocketHandshake::ExpectedAccept(std::string_view key) {
-   auto const digest = Digest(std::string{key} + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+   auto const material = std::string{key}.append(WS_ACCEPT_GUID);
+   auto const digest   = Digest(material);
    return Base64(digest);
 }
 
@@ -525,7 +579,7 @@ WebSocketHandshake::ValidateClientResponse(
   HttpResponseMessage const& response,
   std::string_view           key
 ) {
-   if (response.status_code_ != 101) {
+   if (response.status_code_ != HTTP_SWITCHING_PROTOCOLS) {
       throw TransportError{ErrorCode::INVALID_UPGRADE, "WebSocket upgrade was rejected"};
    }
 
@@ -543,21 +597,7 @@ WebSocketHandshake::ValidateClientResponse(
 
 bool
 WebSocketHandshake::EqualAscii(std::string_view left, std::string_view right) {
-   if (left.size() != right.size()) {
-      return false;
-   }
-
-   for (std::size_t i = 0; i < left.size(); ++i) {
-      auto lower = [](char value) {
-         return value >= 'A' && value <= 'Z' ? static_cast<char>(value + ('a' - 'A')) : value;
-      };
-
-      if (lower(left[i]) != lower(right[i])) {
-         return false;
-      }
-   }
-
-   return true;
+   return EqualIgnoreCase(left, right);
 }
 
 std::string_view
@@ -593,34 +633,40 @@ bool
 WebSocketHandshake::ValidKey(std::string_view key) {
    static constexpr std::string_view ALPHABET =
      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-   if (key.size() != 24 || key.substr(22) != "==") {
+   if (key.size() != WS_KEY_TEXT_BYTES || key.substr(WS_KEY_BODY_CHARS) != "==") {
       return false;
    }
 
-   for (std::size_t i = 0; i < 22; ++i) {
-      auto const index = ALPHABET.find(key[i]);
-      if (index == std::string_view::npos || (i == 21 && index % 16 != 0)) {
+   std::size_t position = 0;
+   for (auto const character : key.substr(0, WS_KEY_BODY_CHARS)) {
+      auto const index = ALPHABET.find(character);
+      if (
+        index == std::string_view::npos
+        || (position == WS_KEY_LAST_CHAR && (index & WS_KEY_PADDING_MASK) != 0)
+      ) {
          return false;
       }
+      ++position;
    }
 
    return true;
 }
 
-std::array<std::uint8_t, 20>
+std::array<std::uint8_t, SHA1_DIGEST_BYTES>
 WebSocketHandshake::Digest(std::string_view input) {
-   std::array<std::uint8_t, 20> result{};
+   std::array<std::uint8_t, SHA1_DIGEST_BYTES> result{};
 #ifdef _WIN32
    // `BCryptHash` is stateless and accepts the predefined SHA-1 pseudohandle, so opening and
    // closing a provider per handshake - which costs several times the digest itself - is
-   // unnecessary. The caller's bytes are hashed in place: the digest input is the
-   // `Sec-WebSocket-Key`, which is never mutated here.
-   auto const status = BCryptHash(
+   // unnecessary. `BCryptHash` takes a mutable input pointer although it only reads it, so the
+   // input is copied into a local buffer instead of casting away constness.
+   std::string const owned{input};
+   auto const        status = BCryptHash(
      BCRYPT_SHA1_ALG_HANDLE,
      nullptr,
      0,
-     reinterpret_cast<PUCHAR>(const_cast<char*>(input.data())),
-     static_cast<ULONG>(input.size()),
+     BytePtr<UCHAR>(owned.data()),
+     static_cast<ULONG>(owned.size()),
      result.data(),
      static_cast<ULONG>(result.size())
    );
@@ -649,15 +695,21 @@ WebSocketHandshake::Base64(std::span<std::uint8_t const> bytes) {
    std::string result{};
    result.reserve(((bytes.size() + 2) / 3) * 4);
 
-   for (std::size_t i = 0; i < bytes.size(); i += 3) {
-      auto const remaining = bytes.size() - i;
-      auto const value     = (static_cast<unsigned>(bytes[i]) << 16)
-                             | (remaining > 1 ? static_cast<unsigned>(bytes[i + 1]) << 8 : 0)
-                             | (remaining > 2 ? static_cast<unsigned>(bytes[i + 2]) : 0);
-      result += ALPHABET[(value >> 18) & 63];
-      result += ALPHABET[(value >> 12) & 63];
-      result += remaining > 1 ? ALPHABET[(value >> 6) & 63] : '=';
-      result += remaining > 2 ? ALPHABET[value & 63] : '=';
+   auto remaining = bytes;
+   while (!remaining.empty()) {
+      auto const count  = remaining.size();
+      auto const first  = static_cast<unsigned>(remaining.front());
+      auto const second = count > 1 ? static_cast<unsigned>(remaining.subspan(1).front()) << 8 : 0U;
+      auto const third  = count > 2 ? static_cast<unsigned>(remaining.subspan(2).front()) : 0U;
+      auto const value  = (first << 16) | second | third;
+
+      result.append(ALPHABET.substr((value >> BASE64_SHIFT_FIRST) & BASE64_CHAR_MASK, 1));
+      result.append(ALPHABET.substr((value >> BASE64_SHIFT_SECOND) & BASE64_CHAR_MASK, 1));
+      result +=
+        count > 1 ? ALPHABET.substr((value >> BASE64_SHIFT_THIRD) & BASE64_CHAR_MASK, 1) : "=";
+      result += count > 2 ? ALPHABET.substr(value & BASE64_CHAR_MASK, 1) : "=";
+
+      remaining = remaining.subspan(std::min(count, BASE64_GROUP_BYTES));
    }
 
    return result;

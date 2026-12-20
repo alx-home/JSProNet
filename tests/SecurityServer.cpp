@@ -48,10 +48,13 @@ SOFTWARE.
 #include <jspronet/websocket/WebSocketStream.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -59,15 +62,35 @@ namespace {
 
 using namespace std::chrono_literals;
 
+constexpr std::uint16_t       DEFAULT_PORT       = 18080;
+constexpr int                 DECIMAL_BASE       = 10;
+constexpr std::size_t         KIB                = 1024;
+constexpr std::size_t         HEADER_BYTES_LIMIT = 8 * KIB;
+constexpr std::size_t         BODY_BYTES_LIMIT   = 64 * KIB;
+constexpr std::size_t         WS_MESSAGE_LIMIT   = 64 * KIB;
+constexpr std::size_t         WS_OUTPUT_LIMIT    = 256 * KIB;
+constexpr transport::Duration HEADER_TIMEOUT{2'000};
+constexpr transport::Duration BODY_TIMEOUT{3'000};
+constexpr transport::Duration WRITE_STALL_TIMEOUT{3'000};
+constexpr transport::Duration IDLE_TIMEOUT{5'000};
+constexpr transport::Duration REQUEST_TIMEOUT{15'000};
+constexpr transport::Duration ACCEPT_BACKOFF{250};
+constexpr std::size_t         MAX_CONNECTIONS = 200;
+constexpr std::size_t         MAX_PER_PEER    = 100;
+
 /** @brief In-memory web assets served by the target, small on purpose so scanners stay quick. */
-std::map<std::string, std::string, std::less<>> const RESOURCES = {
-  {"index.html",
-   "<!doctype html><html><head><title>JSProNet security target</title>"
-   "<link rel=\"stylesheet\" href=\"/style.css\"></head>"
-   "<body><h1>ok</h1><script src=\"/app.js\"></script></body></html>\n"},
-  {"app.js", "console.log('jspronet');\n"},
-  {"style.css", "body { font-family: sans-serif; }\n"},
-};
+std::map<std::string, std::string, std::less<>> const&
+Resources() {
+   static std::map<std::string, std::string, std::less<>> const ASSETS = {
+     {"index.html",
+      "<!doctype html><html><head><title>JSProNet security target</title>"
+      "<link rel=\"stylesheet\" href=\"/style.css\"></head>"
+      "<body><h1>ok</h1><script src=\"/app.js\"></script></body></html>\n"},
+     {"app.js", "console.log('jspronet');\n"},
+     {"style.css", "body { font-family: sans-serif; }\n"},
+   };
+   return ASSETS;
+}
 
 /** @brief Response to every health probe: the suite checks this after every hostile stage. */
 transport::HttpResponse
@@ -87,7 +110,7 @@ Health(transport::Server::Request const& request) {
 transport::Server::RequestHandler
 MakeHandler() {
    auto const static_files = transport::StaticFiles(
-     RESOURCES,
+     Resources(),
      transport::StaticFilesConfig{
        .fallback_      = transport::SpaFallback::NONE,
        .cache_control_ = "no-store",
@@ -108,13 +131,19 @@ MakeHandler() {
    };
 }
 
+/** @brief Command-line argument at @p index, which the caller bounds-checks through @p args. */
+char*
+ArgAt(std::span<char*> args, std::size_t index) {
+   return args.subspan(index).front();
+}
+
 /** @brief Parse `--port N` and `--quiet`; returns false on a usage error. */
 bool
-Parse(int argc, char** argv, std::uint16_t& port, bool& quiet) {
-   for (int i = 1; i < argc; ++i) {
-      auto const flag = std::string_view{argv[i]};
-      if (flag == "--port" && i + 1 < argc) {
-         port = static_cast<std::uint16_t>(std::strtoul(argv[++i], nullptr, 10));
+Parse(std::span<char*> args, std::uint16_t& port, bool& quiet) {
+   for (std::size_t i = 1; i < args.size(); ++i) {
+      auto const flag = std::string_view{ArgAt(args, i)};
+      if (flag == "--port" && i + 1 < args.size()) {
+         port = static_cast<std::uint16_t>(std::strtoul(ArgAt(args, ++i), nullptr, DECIMAL_BASE));
       } else if (flag == "--quiet") {
          quiet = true;
       } else {
@@ -128,35 +157,36 @@ Parse(int argc, char** argv, std::uint16_t& port, bool& quiet) {
 
 }  // namespace
 
+/** @brief Run the security target; exceptions are contained by `main`. */
 int
-main(int argc, char** argv) {
-   std::uint16_t port  = 18080;
+Run(std::span<char*> args) {
+   std::uint16_t port  = DEFAULT_PORT;
    bool          quiet = false;
-   if (!Parse(argc, argv, port, quiet)) {
+   if (!Parse(args, port, quiet)) {
       return 2;
    }
 
    transport::ServerConfig config{};
    config.port_                     = port;
-   config.limits_.header_bytes_     = 8 * 1024;
-   config.limits_.body_bytes_       = 64 * 1024;
-   config.limits_.ws_message_bytes_ = 64 * 1024;
-   config.limits_.ws_output_bytes_  = 256 * 1024;
-   config.timeouts_.header_         = transport::Duration{2'000};
-   config.timeouts_.body_           = transport::Duration{3'000};
-   config.timeouts_.write_stall_    = transport::Duration{3'000};
-   config.timeouts_.idle_           = transport::Duration{5'000};
-   config.timeouts_.request_        = transport::Duration{15'000};
-   config.policy_.max_connections_  = 200;
-   config.policy_.max_per_peer_     = 100;
-   config.policy_.accept_backoff_   = transport::Duration{250};
+   config.limits_.header_bytes_     = HEADER_BYTES_LIMIT;
+   config.limits_.body_bytes_       = BODY_BYTES_LIMIT;
+   config.limits_.ws_message_bytes_ = WS_MESSAGE_LIMIT;
+   config.limits_.ws_output_bytes_  = WS_OUTPUT_LIMIT;
+   config.timeouts_.header_         = HEADER_TIMEOUT;
+   config.timeouts_.body_           = BODY_TIMEOUT;
+   config.timeouts_.write_stall_    = WRITE_STALL_TIMEOUT;
+   config.timeouts_.idle_           = IDLE_TIMEOUT;
+   config.timeouts_.request_        = REQUEST_TIMEOUT;
+   config.policy_.max_connections_  = MAX_CONNECTIONS;
+   config.policy_.max_per_peer_     = MAX_PER_PEER;
+   config.policy_.accept_backoff_   = ACCEPT_BACKOFF;
    config.policy_.shed_with_503_    = true;
    config.allowed_hosts_            = {"localhost", "127.0.0.1"};
    config.require_same_origin_      = true;
 
-   // The origin carries the configured port unless the caller asked for an ephemeral one, in which
-   // case the bound port is read after Create and cannot be in the list; the tests that need an
-   // exact origin pass --port explicitly.
+   // The origin carries the configured port unless the caller asked for an ephemeral one, in
+   // which case the bound port is read after Create and cannot be in the list; the tests that
+   // need an exact origin pass --port explicitly.
    if (port != 0) {
       config.allowed_origins_ = {
         "http://localhost:" + std::to_string(port),
@@ -211,4 +241,21 @@ main(int argc, char** argv) {
    auto running = server->Run();
    running.WaitDone();
    return 0;
+}
+
+int
+main(int argc, char** argv) {
+   try {
+      return Run(std::span{argv, static_cast<std::size_t>(argc)});
+   } catch (std::exception const& error) {
+      // `fputs` cannot throw where a stream insertion could allocate, keeping the handler itself
+      // exception-free.
+      static_cast<void>(std::fputs("security_server: fatal error: ", stderr));
+      static_cast<void>(std::fputs(error.what(), stderr));
+      static_cast<void>(std::fputc('\n', stderr));
+      return 1;
+   } catch (...) {
+      static_cast<void>(std::fputs("security_server: fatal error\n", stderr));
+      return 1;
+   }
 }

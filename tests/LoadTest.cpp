@@ -54,10 +54,13 @@ SOFTWARE.
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <span>
 #include <string>
@@ -107,6 +110,51 @@ using Clock = std::chrono::steady_clock;
 /** @brief Body every HTTP response carries, so the client knows when a response is complete. */
 constexpr std::string_view BODY = R"({"status":"ok"})";
 
+constexpr std::size_t               DEFAULT_CONNECTIONS        = 1000;
+constexpr std::size_t               DEFAULT_DURATION_SECONDS   = 30;
+constexpr int                       DECIMAL_BASE               = 10;
+constexpr std::size_t               KIB                        = 1024;
+constexpr std::size_t               DEFAULT_HEADER_LIMIT_BYTES = 8 * KIB;
+constexpr std::size_t               DEFAULT_BODY_LIMIT_BYTES   = 64 * KIB;
+constexpr std::size_t               WARM_STABILITY_BYTES       = 512 * KIB;
+constexpr std::size_t               READ_CHUNK_BYTES           = 4096;
+constexpr std::size_t               BYTES_PER_KIB              = 1024;
+constexpr double                    BYTES_PER_MIB              = 1024.0 * 1024.0;
+constexpr std::chrono::milliseconds POLL_TIMEOUT{50};
+constexpr std::chrono::milliseconds SHUTDOWN_SETTLE_DELAY{500};
+constexpr std::size_t               POLL_DESCRIPTOR_COUNT     = 1;
+constexpr std::size_t               WS_MASK_BYTES             = 4;
+constexpr std::uint8_t              WS_FIN_TEXT_FRAME         = 0x81;
+constexpr std::uint8_t              WS_MASK_BIT               = 0x80;
+constexpr int                       WS_EXTENDED_LENGTH_MARKER = 126;
+constexpr std::size_t               H2_HEADER_COUNT           = 8;
+constexpr std::size_t               H2_HTTP_INDEX             = 5;
+constexpr std::size_t               H2_ROOT_INDEX             = 6;
+constexpr std::size_t               H2_LOAD_INDEX             = 7;
+constexpr int                       WS_PAYLOAD_LENGTH_MASK    = 0x7F;
+constexpr std::string_view          WS_PING_PAYLOAD           = "ping";
+
+#ifdef _WIN32
+constexpr std::size_t STACK_FRAME_CAPTURE     = 48;
+constexpr std::size_t SYMBOL_NAME_EXTRA_BYTES = 256;
+constexpr DWORD       MAX_SYMBOL_NAME_LEN     = 255;
+#endif
+
+/** @brief View a pointer as a pointer to another byte type without `reinterpret_cast`. */
+template <typename T, typename U>
+[[nodiscard]] T*
+BytePtr(U* pointer) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(pointer);
+   return std::bit_cast<T*>(raw);
+}
+
+/** @brief View an IPv4 socket address as the generic `sockaddr` the socket API takes. */
+sockaddr*
+SockAddr(sockaddr_in& address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(&address);
+   return std::bit_cast<sockaddr*>(raw);
+}
+
 #ifdef _WIN32
 /**
  * @brief Print a symbolized stack when the process faults.
@@ -135,19 +183,23 @@ FaultHandler(EXCEPTION_POINTERS* info) {
 
    std::cerr << "\n=== fault 0x" << std::hex << code << std::dec << "\n";
 
-   std::array<void*, 48> frames{};
-   auto const            count = CaptureStackBackTrace(0, 48, frames.data(), nullptr);
-   alignas(SYMBOL_INFO) std::array<std::byte, sizeof(SYMBOL_INFO) + 256> storage{};
-   auto* symbol         = reinterpret_cast<SYMBOL_INFO*>(storage.data());
+   std::array<void*, STACK_FRAME_CAPTURE> frames{};
+   auto const count = CaptureStackBackTrace(0, STACK_FRAME_CAPTURE, frames.data(), nullptr);
+   alignas(SYMBOL_INFO) std::array<std::byte, sizeof(SYMBOL_INFO) + SYMBOL_NAME_EXTRA_BYTES>
+         storage{};
+   auto* symbol         = BytePtr<SYMBOL_INFO>(storage.data());
    symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
-   symbol->MaxNameLen   = 255;
+   symbol->MaxNameLen   = MAX_SYMBOL_NAME_LEN;
 
    for (WORD i = 0; i < count; ++i) {
-      DWORD64 const address = reinterpret_cast<DWORD64>(frames[i]);
-      DWORD64       offset  = 0;
+      auto const frame   = frames.at(static_cast<std::size_t>(i));
+      auto const address = static_cast<DWORD64>(std::bit_cast<std::uintptr_t>(frame));
+      DWORD64    offset  = 0;
 
       if (SymFromAddr(process, address, &offset, symbol)) {
-         std::cerr << "  " << i << ": " << symbol->Name << " + 0x" << std::hex << offset << std::dec
+         auto const name =
+           std::string_view{static_cast<char const*>(symbol->Name), symbol->NameLen};
+         std::cerr << "  " << i << ": " << name << " + 0x" << std::hex << offset << std::dec
                    << "\n";
       } else {
          std::cerr << "  " << i << ": 0x" << std::hex << address << std::dec << "\n";
@@ -225,8 +277,8 @@ DescriptorCount() {
 
 /** @brief Options parsed from the command line. */
 struct Options {
-   std::size_t connections_{1000};
-   std::size_t duration_{30};
+   std::size_t connections_{DEFAULT_CONNECTIONS};
+   std::size_t duration_{DEFAULT_DURATION_SECONDS};
    std::size_t body_bytes_{0};
    bool        websocket_{false};
    bool        http2_{false};
@@ -238,18 +290,24 @@ struct Options {
    std::size_t proactor_threads_{4};
 };
 
+/** @brief Command-line argument at @p index, which the caller bounds-checks through @p args. */
+char*
+ArgAt(std::span<char*> args, std::size_t index) {
+   return args.subspan(index).front();
+}
+
 /** @brief Parse the command line, or report why it is unusable. */
 bool
-Parse(int argc, char** argv, Options& options) {
-   for (int i = 1; i < argc; ++i) {
-      auto const flag = std::string_view{argv[i]};
+Parse(std::span<char*> args, Options& options) {
+   for (std::size_t i = 1; i < args.size(); ++i) {
+      auto const flag = std::string_view{ArgAt(args, i)};
 
       auto const next = [&](std::size_t& target) {
-         if (i + 1 >= argc) {
+         if (i + 1 >= args.size()) {
             std::cerr << flag << " needs a value\n";
             return false;
          }
-         target = static_cast<std::size_t>(std::strtoull(argv[++i], nullptr, 10));
+         target = static_cast<std::size_t>(std::strtoull(ArgAt(args, ++i), nullptr, DECIMAL_BASE));
          return target != 0;
       };
 
@@ -346,18 +404,19 @@ std::string
 MaskedFrame(std::string_view payload) {
    // A fixed mask is fine here: it is a load generator, not a security boundary, and a constant
    // keeps the client allocation-free.
-   constexpr unsigned char MASK[4] = {0x01, 0x02, 0x03, 0x04};
+   std::array<std::uint8_t, WS_MASK_BYTES> const mask{0x01, 0x02, 0x03, 0x04};
+   auto const                                    bytes = std::span{payload};
 
    std::string frame{};
-   frame.push_back(static_cast<char>(0x81));  // FIN + text
-   frame.push_back(static_cast<char>(0x80 | payload.size()));
+   frame.push_back(static_cast<char>(WS_FIN_TEXT_FRAME));
+   frame.push_back(static_cast<char>(WS_MASK_BIT | bytes.size()));
 
-   for (std::size_t i = 0; i < 4; ++i) {
-      frame.push_back(static_cast<char>(MASK[i]));
+   for (auto const mask_byte : mask) {
+      frame.push_back(static_cast<char>(mask_byte));
    }
 
-   for (std::size_t i = 0; i < payload.size(); ++i) {
-      frame.push_back(static_cast<char>(payload[i] ^ MASK[i % 4]));
+   for (std::size_t i = 0; i < bytes.size(); ++i) {
+      frame.push_back(static_cast<char>(bytes.subspan(i).front() ^ mask.at(i % mask.size())));
    }
 
    return frame;
@@ -407,7 +466,7 @@ Connect(std::uint16_t port) {
    // A non-blocking connect completes asynchronously: the return value is -1 and the interesting
    // part is the error, which is "in progress" on every path that works.
    if (
-     ::connect(socket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0
+     ::connect(socket, SockAddr(address), sizeof(address)) != 0
      && !ConnectPending(transport::SocketPlatform::LastError())
    ) {
       transport::SocketPlatform::Close(socket);
@@ -417,18 +476,30 @@ Connect(std::uint16_t port) {
    return socket;
 }
 
+/** @brief Handler answering every request with a fixed body. */
+struct FixedBodyHandler {
+   std::string body_{};
+
+   transport::HttpResponse operator()(transport::Server::Request const&) const {
+      return transport::HttpResponse::Text(transport::Status::OK, body_);
+   }
+};
+
+/** @brief Handler answering every request with the default OK JSON body. */
+struct DefaultHandler {
+   transport::HttpResponse operator()(transport::Server::Request const&) const {
+      return transport::HttpResponse::Json(transport::Status::OK, std::string{BODY});
+   }
+};
+
 /** @brief Server-side handlers for the run. */
 transport::Server::RequestHandler
 RequestHandler(std::string const& large_body) {
    if (!large_body.empty()) {
-      return [large_body](transport::Server::Request const&) {
-         return transport::HttpResponse::Text(transport::Status::OK, large_body);
-      };
+      return FixedBodyHandler{large_body};
    }
 
-   return [](transport::Server::Request const&) {
-      return transport::HttpResponse::Json(transport::Status::OK, std::string{BODY});
-   };
+   return DefaultHandler{};
 }
 
 /**
@@ -463,12 +534,12 @@ SendAll(transport::NativeSocket socket, std::string_view data) {
             return false;
          }
 
-         std::array<transport::SocketPlatform::PollDescriptor, 1> descriptor{};
-         descriptor[0].fd      = socket;
-         descriptor[0].events  = POLLOUT;
-         descriptor[0].revents = 0;
+         std::array<transport::SocketPlatform::PollDescriptor, POLL_DESCRIPTOR_COUNT> descriptor{};
+         descriptor.at(0).fd      = socket;
+         descriptor.at(0).events  = POLLOUT;
+         descriptor.at(0).revents = 0;
 
-         auto const ready = platform.Poll(std::span{descriptor}, std::chrono::milliseconds{50});
+         auto const ready = platform.Poll(std::span{descriptor}, POLL_TIMEOUT);
          if (
            ready < 0
            && !transport::SocketPlatform::Interrupted(transport::SocketPlatform::LastError())
@@ -517,24 +588,40 @@ H2OnData(
 /** @brief Queue a GET on a fresh stream of the client's session. */
 bool
 H2Submit(Client& client) {
-   auto* const method = const_cast<std::uint8_t*>(reinterpret_cast<std::uint8_t const*>(":method"));
-   auto* const scheme = const_cast<std::uint8_t*>(reinterpret_cast<std::uint8_t const*>(":scheme"));
-   auto* const path   = const_cast<std::uint8_t*>(reinterpret_cast<std::uint8_t const*>(":path"));
-   auto* const authority =
-     const_cast<std::uint8_t*>(reinterpret_cast<std::uint8_t const*>(":authority"));
-   auto* const get  = const_cast<std::uint8_t*>(reinterpret_cast<std::uint8_t const*>("GET"));
-   auto* const http = const_cast<std::uint8_t*>(reinterpret_cast<std::uint8_t const*>("http"));
-   auto* const root = const_cast<std::uint8_t*>(reinterpret_cast<std::uint8_t const*>("/"));
-   auto* const load = const_cast<std::uint8_t*>(reinterpret_cast<std::uint8_t const*>("load"));
+   // nghttp2 reads names and values through mutable pointers although it never writes them, so
+   // the literals live in owned strings and the views point into those.
+   std::array<std::string, H2_HEADER_COUNT> storage{
+     ":method", ":scheme", ":path", ":authority", "GET", "http", "/", "load"
+   };
+   auto const& method    = storage.at(0);
+   auto const& scheme    = storage.at(1);
+   auto const& path      = storage.at(2);
+   auto const& authority = storage.at(3);
+   auto const& get       = storage.at(4);
+   auto const& http      = storage.at(H2_HTTP_INDEX);
+   auto const& root      = storage.at(H2_ROOT_INDEX);
+   auto const& load      = storage.at(H2_LOAD_INDEX);
 
    std::array<nghttp2_nv, 4> headers{{
-     {.name = method, .value = get, .namelen = 7, .valuelen = 3, .flags = NGHTTP2_NV_FLAG_NONE},
-     {.name = scheme, .value = http, .namelen = 7, .valuelen = 4, .flags = NGHTTP2_NV_FLAG_NONE},
-     {.name = path, .value = root, .namelen = 5, .valuelen = 1, .flags = NGHTTP2_NV_FLAG_NONE},
-     {.name     = authority,
-      .value    = load,
-      .namelen  = 10,
-      .valuelen = 4,
+     {.name     = BytePtr<std::uint8_t>(method.data()),
+      .value    = BytePtr<std::uint8_t>(get.data()),
+      .namelen  = method.size(),
+      .valuelen = get.size(),
+      .flags    = NGHTTP2_NV_FLAG_NONE},
+     {.name     = BytePtr<std::uint8_t>(scheme.data()),
+      .value    = BytePtr<std::uint8_t>(http.data()),
+      .namelen  = scheme.size(),
+      .valuelen = http.size(),
+      .flags    = NGHTTP2_NV_FLAG_NONE},
+     {.name     = BytePtr<std::uint8_t>(path.data()),
+      .value    = BytePtr<std::uint8_t>(root.data()),
+      .namelen  = path.size(),
+      .valuelen = root.size(),
+      .flags    = NGHTTP2_NV_FLAG_NONE},
+     {.name     = BytePtr<std::uint8_t>(authority.data()),
+      .value    = BytePtr<std::uint8_t>(load.data()),
+      .namelen  = authority.size(),
+      .valuelen = load.size(),
       .flags    = NGHTTP2_NV_FLAG_NONE},
    }};
 
@@ -592,7 +679,7 @@ H2Output(Client& client) {
          break;
       }
 
-      output.append(reinterpret_cast<char const*>(buffer), static_cast<std::size_t>(written));
+      output.append(BytePtr<char const>(buffer), static_cast<std::size_t>(written));
    }
 
    return output;
@@ -601,10 +688,11 @@ H2Output(Client& client) {
 
 }  // namespace
 
+/** @brief Run the load harness; exceptions are contained by `main`. */
 int
-main(int argc, char** argv) {
+Run(std::span<char*> args) {
    Options options{};
-   if (!Parse(argc, argv, options)) {
+   if (!Parse(args, options)) {
       return 2;
    }
 
@@ -615,8 +703,8 @@ main(int argc, char** argv) {
    // The server owns its own pool and poller; the client fleet is driven from this thread.
    transport::ServerConfig config{};
    config.port_                 = 0;  // ephemeral, so concurrent runs never collide
-   config.limits_.header_bytes_ = 8 * 1024;
-   config.limits_.body_bytes_   = 64 * 1024;
+   config.limits_.header_bytes_ = DEFAULT_HEADER_LIMIT_BYTES;
+   config.limits_.body_bytes_   = DEFAULT_BODY_LIMIT_BYTES;
    // Churn reconnects while the previous session is still unwinding server-side, so the headroom
    // covers a full second fleet rather than the incidental keep-alive overlap.
    auto const headroom = options.churn_ ? options.connections_ * 2 + 64 : options.connections_ + 64;
@@ -720,10 +808,9 @@ main(int argc, char** argv) {
    // traffic flows: the warm-up has to cover the bounded ramp, or a quick soak charges it to
    // post-warm growth and fails on slower runners. The cap takes the sample anyway, so a run with
    // a real leak still measures continuous growth for the rest of the duration.
-   constexpr std::size_t    WARM_SAMPLES         = 5;
-   constexpr std::size_t    WARM_STABILITY_BYTES = 512 * 1024;
-   auto const               started              = Clock::now();
-   auto const               warm_deadline        = started + 90s;
+   constexpr std::size_t    WARM_SAMPLES  = 5;
+   auto const               started       = Clock::now();
+   auto const               warm_deadline = started + 90s;
    std::vector<std::size_t> warm_samples{};
 
    std::size_t requests     = 0;
@@ -760,12 +847,12 @@ main(int argc, char** argv) {
 
       descriptors.resize(live.size());
       for (std::size_t i = 0; i < live.size(); ++i) {
-         descriptors[i].fd      = live[i]->socket_;
-         descriptors[i].events  = live[i]->awaiting_ > 0 ? POLLIN : (POLLIN | POLLOUT);
-         descriptors[i].revents = 0;
+         descriptors.at(i).fd      = live.at(i)->socket_;
+         descriptors.at(i).events  = live.at(i)->awaiting_ > 0 ? POLLIN : (POLLIN | POLLOUT);
+         descriptors.at(i).revents = 0;
       }
 
-      auto const ready = platform.Poll(std::span{descriptors}, std::chrono::milliseconds{50});
+      auto const ready = platform.Poll(std::span{descriptors}, POLL_TIMEOUT);
       if (ready < 0) {
          auto const error = transport::SocketPlatform::LastError();
          if (transport::SocketPlatform::Interrupted(error)) {
@@ -777,8 +864,8 @@ main(int argc, char** argv) {
       }
 
       for (std::size_t i = 0; i < live.size(); ++i) {
-         auto&      client = *live[i];
-         auto const events = descriptors[i].revents;
+         auto&      client = *live.at(i);
+         auto const events = descriptors.at(i).revents;
 
          // In churn mode the server closes right after the response, so a hang-up can arrive
          // together with the last response bytes. Read what arrived first and only treat an
@@ -834,10 +921,8 @@ main(int argc, char** argv) {
             continue;
          }
 
-         char       buffer[4096];
-         auto const count = transport::SocketPlatform::Receive(
-           client.socket_, std::span<char>{buffer, sizeof(buffer)}
-         );
+         std::array<char, READ_CHUNK_BYTES> buffer{};
+         auto const count = transport::SocketPlatform::Receive(client.socket_, buffer);
 
          if (count <= 0) {
             auto const error = transport::SocketPlatform::LastError();
@@ -859,7 +944,7 @@ main(int argc, char** argv) {
          if (options.http2_) {
             auto const consumed = nghttp2_session_mem_recv(
               client.h2_,
-              reinterpret_cast<std::uint8_t const*>(buffer),
+              BytePtr<std::uint8_t const>(buffer.data()),
               static_cast<std::size_t>(count)
             );
 
@@ -896,7 +981,7 @@ main(int argc, char** argv) {
          }
 #endif
 
-         client.pending_.append(buffer, static_cast<std::size_t>(count));
+         client.pending_.append(buffer.data(), static_cast<std::size_t>(count));
 
          if (client.websocket_ && !client.upgraded_) {
             // The upgrade is answered once, with a 101 and no body.
@@ -914,7 +999,7 @@ main(int argc, char** argv) {
             client.pending_.clear();
             client.upgraded_ = true;
 
-            auto const frame = MaskedFrame("ping");
+            auto const frame = MaskedFrame(WS_PING_PAYLOAD);
             static_cast<void>(
               transport::SocketPlatform::Send(client.socket_, std::span<char const>{frame})
             );
@@ -924,8 +1009,9 @@ main(int argc, char** argv) {
          if (client.websocket_) {
             // One masked frame answered by one unmasked echo: 0x81, a length below 126, payload.
             while (client.pending_.size() >= 2) {
-               auto const length = static_cast<unsigned char>(client.pending_[1]) & 0x7f;
-               if (length >= 126) {
+               auto const length =
+                 static_cast<unsigned char>(client.pending_.at(1)) & WS_PAYLOAD_LENGTH_MASK;
+               if (length >= WS_EXTENDED_LENGTH_MARKER) {
                   client.done_ = true;  // never produced by this harness
                   ++errors;
                   break;
@@ -938,7 +1024,7 @@ main(int argc, char** argv) {
                client.pending_.erase(0, 2 + static_cast<std::size_t>(length));
                ++requests;
 
-               auto const frame = MaskedFrame("ping");
+               auto const frame = MaskedFrame(WS_PING_PAYLOAD);
                static_cast<void>(
                  transport::SocketPlatform::Send(client.socket_, std::span<char const>{frame})
                );
@@ -1006,7 +1092,8 @@ main(int argc, char** argv) {
                warm_samples.erase(warm_samples.begin());
             }
 
-            auto const [low, high] = std::minmax_element(warm_samples.begin(), warm_samples.end());
+            auto const [low, high] =
+              std::ranges::minmax_element(warm_samples.begin(), warm_samples.end());
             bool const settled =
               warm_samples.size() >= WARM_SAMPLES && (*high - *low) <= WARM_STABILITY_BYTES;
             if (settled || sample_now >= warm_deadline) {
@@ -1020,7 +1107,7 @@ main(int argc, char** argv) {
          }
 
          if (!options.quiet_) {
-            std::cout << "  requests=" << requests << " rss=" << (rss / 1024)
+            std::cout << "  requests=" << requests << " rss=" << (rss / BYTES_PER_KIB)
                       << "KiB fds=" << DescriptorCount() << " accepted="
                       << config.metrics_->Get(transport::Metric::CONNECTIONS_ACCEPTED)
                       << " live=" << server->Connections() << "\n";
@@ -1065,7 +1152,7 @@ main(int argc, char** argv) {
    }
 
    // Give the pollers a moment to unwind their registrations before counting descriptors.
-   std::this_thread::sleep_for(500ms);
+   std::this_thread::sleep_for(SHUTDOWN_SETTLE_DELAY);
    auto const after_fds    = DescriptorCount();
    auto const after_memory = ResidentBytes();
 
@@ -1077,7 +1164,7 @@ main(int argc, char** argv) {
    auto const open_after      = server->Connections();
 
    auto const mib = [](std::size_t bytes) {
-      return bytes / (1024.0 * 1024.0);
+      return static_cast<double>(bytes) / BYTES_PER_MIB;
    };
 
    std::cout << "\n--- results\n"
@@ -1186,4 +1273,21 @@ main(int argc, char** argv) {
 
    std::cout << (ok ? "\nPASS\n" : "\nFAIL\n");
    return ok ? 0 : 1;
+}
+
+int
+main(int argc, char** argv) {
+   try {
+      return Run(std::span{argv, static_cast<std::size_t>(argc)});
+   } catch (std::exception const& error) {
+      // `fputs` cannot throw where a stream insertion could allocate, keeping the handler itself
+      // exception-free.
+      static_cast<void>(std::fputs("transport_load: fatal error: ", stderr));
+      static_cast<void>(std::fputs(error.what(), stderr));
+      static_cast<void>(std::fputc('\n', stderr));
+      return 1;
+   } catch (...) {
+      static_cast<void>(std::fputs("transport_load: fatal error\n", stderr));
+      return 1;
+   }
 }

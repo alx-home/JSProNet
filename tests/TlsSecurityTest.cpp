@@ -92,7 +92,12 @@ extern "C" BIO* jspronet_openssl_socket_bio(transport::NativeSocket socket);
 
 namespace {
 
-std::string const DIRECT_SECRET = "0123456789abcdef-direct-secret";
+/** @brief Shared secret used by the direct-exposure scenarios. */
+std::string const&
+DirectSecret() {
+   static std::string const SECRET = "0123456789abcdef-direct-secret";
+   return SECRET;
+}
 
 constexpr std::size_t TOKEN_BYTES = 8;
 
@@ -712,7 +717,7 @@ TEST_CASE(
    transport::SecurityOptions probe_options{};
    probe_options.exposure_      = transport::Exposure::DIRECT;
    probe_options.allowed_hosts_ = {"localhost"};
-   probe_options.shared_secret_ = DIRECT_SECRET;
+   probe_options.shared_secret_ = DirectSecret();
    probe_options.port_          = 0;
    probe_options.tls_           = transport::MakeOpenSslTlsEngine(
      transport::OpenSslServerConfig{
@@ -758,7 +763,7 @@ TEST_CASE(
    OpenSslClient authenticated_client{port, client_options};
    REQUIRE(authenticated_client.Handshake());
    auto const ok = authenticated_client.Request(
-     "GET / HTTP/1.1\r\nHost: localhost\r\nX-JSProNet-Auth: " + DIRECT_SECRET
+     "GET / HTTP/1.1\r\nHost: localhost\r\nX-JSProNet-Auth: " + DirectSecret()
      + "\r\nConnection: close\r\n\r\n"
    );
    REQUIRE(StatusCodeOf(ok) == 200);
@@ -780,7 +785,7 @@ TEST_CASE("OpenSSL TLS version policy is enforced", "[security][tls][openssl]") 
    transport::SecurityOptions options{};
    options.exposure_      = transport::Exposure::DIRECT;
    options.allowed_hosts_ = {"localhost"};
-   options.shared_secret_ = DIRECT_SECRET;
+   options.shared_secret_ = DirectSecret();
    options.port_          = 0;
    options.tls_           = transport::MakeOpenSslTlsEngine(
      transport::OpenSslServerConfig{
@@ -855,7 +860,7 @@ TEST_CASE("OpenSSL certificate hot reload serves the new certificate", "[securit
    transport::SecurityOptions options{};
    options.exposure_      = transport::Exposure::DIRECT;
    options.allowed_hosts_ = {"localhost"};
-   options.shared_secret_ = DIRECT_SECRET;
+   options.shared_secret_ = DirectSecret();
    options.port_          = 0;
    options.tls_           = tls;
 
@@ -915,7 +920,7 @@ TEST_CASE(
    transport::SecurityOptions options{};
    options.exposure_      = transport::Exposure::DIRECT;
    options.allowed_hosts_ = {"localhost"};
-   options.shared_secret_ = DIRECT_SECRET;
+   options.shared_secret_ = DirectSecret();
    options.port_          = 0;
    options.tls_           = transport::MakeOpenSslTlsEngine(
      transport::OpenSslServerConfig{
@@ -960,7 +965,7 @@ TEST_CASE(
       OpenSslClient client{port, with_cert};
       REQUIRE(client.Handshake());
       auto const response = client.Request(
-        "GET / HTTP/1.1\r\nHost: localhost\r\nX-JSProNet-Auth: " + DIRECT_SECRET
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-JSProNet-Auth: " + DirectSecret()
         + "\r\nConnection: close\r\n\r\n"
       );
       REQUIRE(StatusCodeOf(response) == 200);
@@ -1066,7 +1071,7 @@ TEST_CASE("OpenSSL engine validates TLS policy settings", "[security][tls][opens
       transport::SecurityOptions options{};
       options.exposure_      = transport::Exposure::DIRECT;
       options.allowed_hosts_ = {"localhost"};
-      options.shared_secret_ = DIRECT_SECRET;
+      options.shared_secret_ = DirectSecret();
       options.port_          = 0;
       options.tls_           = transport::MakeOpenSslTlsEngine(
         transport::OpenSslServerConfig{
@@ -1174,7 +1179,7 @@ TEST_CASE("OpenSSL ALPN negotiates HTTP/2 over TLS", "[security][tls][openssl][h
    transport::SecurityOptions options{};
    options.exposure_      = transport::Exposure::DIRECT;
    options.allowed_hosts_ = {"localhost"};
-   options.shared_secret_ = DIRECT_SECRET;
+   options.shared_secret_ = DirectSecret();
    options.port_          = 0;
    options.tls_           = transport::MakeOpenSslTlsEngine(
      transport::OpenSslServerConfig{
@@ -1373,7 +1378,7 @@ TEST_CASE(
    transport::SecurityOptions options{};
    options.exposure_      = transport::Exposure::DIRECT;
    options.allowed_hosts_ = {"localhost"};
-   options.shared_secret_ = DIRECT_SECRET;
+   options.shared_secret_ = DirectSecret();
    options.port_          = 0;
    options.tls_           = transport::MakeSchannelTlsEngine(
      transport::SchannelServerConfig{
@@ -1423,7 +1428,7 @@ TEST_CASE(
    transport::HttpClientRequest request{};
    request.method_ = transport::Method::GET;
    request.url_    = url("/");
-   request.headers_.emplace_back("X-JSProNet-Auth", DIRECT_SECRET);
+   request.headers_.emplace_back("X-JSProNet-Auth", DirectSecret());
    auto       sent = client.Send(std::move(request));
    auto const ok   = ValueOf(sent);
    REQUIRE(ok.status_code_ == 200);
@@ -1446,7 +1451,7 @@ TEST_CASE(
    transport::HttpClientRequest after_corrupt{};
    after_corrupt.method_ = transport::Method::GET;
    after_corrupt.url_    = url("/");
-   after_corrupt.headers_.emplace_back("X-JSProNet-Auth", DIRECT_SECRET);
+   after_corrupt.headers_.emplace_back("X-JSProNet-Auth", DirectSecret());
    auto       sent_after = client.Send(std::move(after_corrupt));
    auto const still_ok   = ValueOf(sent_after);
    REQUIRE(still_ok.status_code_ == 200);

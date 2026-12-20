@@ -43,7 +43,10 @@ SOFTWARE.
 #   include <ws2tcpip.h>
 
 #   include <array>
+#   include <bit>
 #   include <chrono>
+#   include <cstddef>
+#   include <cstdint>
 #   include <memory>
 #   include <string>
 #   include <thread>
@@ -52,20 +55,37 @@ namespace {
 
 using namespace std::chrono_literals;
 
+constexpr std::size_t               KIB                   = 1024;
+constexpr std::size_t               SMALL_BUFFER_BYTES    = 16;
+constexpr std::size_t               GATHER_BUFFER_BYTES   = 64;
+constexpr std::size_t               EXPECTED_GATHER_BYTES = 16;
+constexpr std::size_t               LARGE_PART_BYTES      = 128 * KIB;
+constexpr std::size_t               READ_CHUNK_BYTES      = 16 * KIB;
+constexpr std::chrono::milliseconds DEFAULT_WAIT_BUDGET{10'000};
+constexpr std::chrono::milliseconds LARGE_TRANSFER_BUDGET{30'000};
+constexpr std::chrono::milliseconds SHORT_HEADER_TIMEOUT{150};
+
+/** @brief View an IPv4 socket address as the generic `sockaddr` the socket API takes. */
+sockaddr*
+SockAddr(sockaddr_in& address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(&address);
+   return std::bit_cast<sockaddr*>(raw);
+}
+
 /** @brief Connected loopback sockets, closed on destruction. */
 class Pair {
 public:
-   Pair() {
-      listener_ = transport::SocketPlatform::Listen(0);
+   Pair()
+      : listener_{transport::SocketPlatform::Listen(0)} {
       REQUIRE(transport::SocketPlatform::Valid(listener_));
 
       sockaddr_in address{};
       int         length = sizeof(address);
-      REQUIRE(getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+      REQUIRE(getsockname(listener_, SockAddr(address), &length) == 0);
 
       address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       client_                 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(connect(client_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(connect(client_, SockAddr(address), sizeof(address)) == 0);
       server_ = transport::SocketPlatform::Accept(listener_);
       REQUIRE(transport::SocketPlatform::Valid(server_));
    }
@@ -80,6 +100,8 @@ public:
 
    Pair(Pair const&)            = delete;
    Pair& operator=(Pair const&) = delete;
+   Pair(Pair&&)                 = delete;
+   Pair& operator=(Pair&&)      = delete;
 
    /** @brief Owns the socket runtime (`WSAStartup`); the statics below need it up first. */
    transport::SocketPlatform platform_{};
@@ -104,7 +126,7 @@ MakeTransport(
 /** @brief Wait for a promise with a bound, so a regression fails instead of hanging. */
 template <class T>
 bool
-DoneWithin(Promise<T> const& promise, std::chrono::milliseconds budget = 10s) {
+DoneWithin(Promise<T> const& promise, std::chrono::milliseconds budget = DEFAULT_WAIT_BUDGET) {
    auto const deadline = std::chrono::steady_clock::now() + budget;
    while (!promise.Done() && std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
@@ -138,7 +160,7 @@ TEST_CASE("The completion transport carries data in both directions", "[iocp]") 
    REQUIRE(DoneWithin(write));
    REQUIRE(write.Resolved());
 
-   std::array<char, 16> buffer{};
+   std::array<char, SMALL_BUFFER_BYTES> buffer{};
    REQUIRE(transport::SocketPlatform::Receive(pair.client_, buffer) == 4);
    REQUIRE(std::string{buffer.data(), 4} == "pong");
 
@@ -164,11 +186,11 @@ TEST_CASE("A gathered write keeps part order across the completion path", "[iocp
    // nothing into a hung test instead of a failing one.
    transport::SocketPlatform::Nonblocking(pair.client_);
 
-   std::string          received{};
-   std::array<char, 64> buffer{};
-   auto const           deadline = std::chrono::steady_clock::now() + 10s;
+   std::string                           received{};
+   std::array<char, GATHER_BUFFER_BYTES> buffer{};
+   auto const                            deadline = std::chrono::steady_clock::now() + 10s;
    // 7 + 5 + 4 bytes.
-   while (received.size() < 16 && std::chrono::steady_clock::now() < deadline) {
+   while (received.size() < EXPECTED_GATHER_BYTES && std::chrono::steady_clock::now() < deadline) {
       auto const count = transport::SocketPlatform::Receive(pair.client_, buffer);
       if (count > 0) {
          received.append(buffer.data(), static_cast<std::size_t>(count));
@@ -192,7 +214,7 @@ TEST_CASE("A large transfer resumes inside a part rather than at its boundary", 
    std::string                        expected{};
    std::vector<std::span<char const>> views{};
    for (std::size_t i = 0; i < 3; ++i) {
-      parts.emplace_back(128 * 1024, static_cast<char>('a' + i));
+      parts.emplace_back(LARGE_PART_BYTES, static_cast<char>('a' + i));
       expected += parts.back();
    }
    for (auto const& part : parts) {
@@ -201,7 +223,7 @@ TEST_CASE("A large transfer resumes inside a part rather than at its boundary", 
 
    std::string received{};
    auto        reader = std::thread([&] {
-      std::array<char, 16 * 1024> buffer{};
+      std::array<char, READ_CHUNK_BYTES> buffer{};
       while (received.size() < expected.size()) {
          auto const count = transport::SocketPlatform::Receive(pair.client_, buffer);
          if (count <= 0) {
@@ -212,7 +234,7 @@ TEST_CASE("A large transfer resumes inside a part rather than at its boundary", 
    });
 
    auto write = transport->WriteMany(views);
-   auto done  = DoneWithin(write, 30s);
+   auto done  = DoneWithin(write, LARGE_TRANSFER_BUDGET);
    reader.join();
 
    REQUIRE(done);
@@ -227,7 +249,7 @@ TEST_CASE("A read that misses its deadline reports TIMEOUT", "[iocp]") {
 
    // A tight header deadline, with a peer that never sends: the timer cancels the posted receive.
    transport::Timeouts timeouts{};
-   timeouts.header_ = 150ms;
+   timeouts.header_ = SHORT_HEADER_TIMEOUT;
 
    Pair pair{};
    auto transport = MakeTransport(proactor, pair.server_, timeouts);

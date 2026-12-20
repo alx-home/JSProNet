@@ -47,9 +47,9 @@ TEST_CASE(
    REQUIRE(parsed.minor_ == 1);
    REQUIRE(parsed.upgrade_);
    REQUIRE(parsed.headers_.size() == 6);
-   REQUIRE(parsed.headers_[3].first == "X-Empty");
-   REQUIRE(parsed.headers_[3].second.empty());
-   REQUIRE(parsed.headers_[5].second == "second");
+   REQUIRE(parsed.headers_.at(3).first == "X-Empty");
+   REQUIRE(parsed.headers_.at(3).second.empty());
+   REQUIRE(parsed.headers_.at(5).second == "second");
 
    transport::HttpRequestParser combined;
    auto const                   input = request + "frame bytes";
@@ -150,8 +150,10 @@ TEST_CASE("HTTP request parsing enforces trailer limits on names and values", "[
 TEST_CASE("A chunked body over the limit is refused as it arrives", "[transport]") {
    // A declared `Content-Length` is checked when the headers complete; a chunked body has no
    // declared size, so the limit can only be enforced on the bytes that actually arrive.
+   constexpr std::size_t SMALL_BODY_LIMIT = 8;
+
    transport::Limits limits{};
-   limits.body_bytes_ = 8;
+   limits.body_bytes_ = SMALL_BODY_LIMIT;
 
    transport::HttpRequestParser parser{limits};
    std::string const            request = "POST / HTTP/1.1\r\nHost: localhost\r\n"

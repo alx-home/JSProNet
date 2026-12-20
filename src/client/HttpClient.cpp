@@ -41,13 +41,25 @@ SOFTWARE.
 #include <map>
 #include <mutex>
 #include <optional>
-#include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace transport {
 namespace {
+
+/** @brief `301 Moved Permanently`: redirects may change a POST into a GET. */
+constexpr std::uint16_t HTTP_MOVED_PERMANENTLY = 301;
+/** @brief `302 Found`: redirects may change a POST into a GET. */
+constexpr std::uint16_t HTTP_FOUND = 302;
+/** @brief `303 See Other`: always redirects to a GET. */
+constexpr std::uint16_t HTTP_SEE_OTHER = 303;
+/** @brief `307 Temporary Redirect`: the method and body are preserved. */
+constexpr std::uint16_t HTTP_TEMPORARY_REDIRECT = 307;
+/** @brief `308 Permanent Redirect`: the method and body are preserved. */
+constexpr std::uint16_t HTTP_PERMANENT_REDIRECT = 308;
+/** @brief `408 Request Timeout`: a reused idle connection was closed by the server. */
+constexpr std::uint16_t HTTP_REQUEST_TIMEOUT = 408;
 
 bool
 HasHeader(std::vector<std::pair<std::string, std::string>> const& headers, std::string_view name) {
@@ -80,7 +92,8 @@ EraseHeader(std::vector<std::pair<std::string, std::string>>& headers, std::stri
 
 bool
 IsRedirect(std::uint16_t code) noexcept {
-   return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
+   return code == HTTP_MOVED_PERMANENTLY || code == HTTP_FOUND || code == HTTP_SEE_OTHER
+          || code == HTTP_TEMPORARY_REDIRECT || code == HTTP_PERMANENT_REDIRECT;
 }
 
 bool
@@ -246,11 +259,11 @@ ReadHttp1Message(
 
 bool
 RedirectsToGet(std::uint16_t status, Method method) noexcept {
-   if (status == 303 && method != Method::HEAD) {
+   if (status == HTTP_SEE_OTHER && method != Method::HEAD) {
       return true;
    }
 
-   return (status == 301 || status == 302) && method == Method::POST;
+   return (status == HTTP_MOVED_PERMANENTLY || status == HTTP_FOUND) && method == Method::POST;
 }
 
 bool
@@ -261,7 +274,12 @@ HasLocation(HttpClientResponse const& response) noexcept {
 
 Url
 RedirectTarget(HttpClientRequest const& request, HttpClientResponse const& response) {
-   auto const next = Url::Resolve(request.url_, *response.Get(Header::LOCATION));
+   auto const location = response.Get(Header::LOCATION);
+   if (!location.has_value() || location.value().empty()) {
+      throw TransportError{ErrorCode::INVALID_URL, "Redirect is missing a Location header"};
+   }
+
+   auto const next = Url::Resolve(request.url_, location.value());
    if (next.scheme_ != UrlScheme::HTTP && next.scheme_ != UrlScheme::HTTPS) {
       throw TransportError{ErrorCode::INVALID_URL, "Redirect to unsupported scheme"};
    }
@@ -319,6 +337,11 @@ public:
       , config_(std::move(config)) {}
 
    ~Impl() { Stop(); }
+
+   Impl(Impl const&)            = delete;
+   Impl& operator=(Impl const&) = delete;
+   Impl(Impl&&)                 = delete;
+   Impl& operator=(Impl&&)      = delete;
 
    Promise<HttpClientResponse> Send(HttpClientRequest request) {
       return Promise<HttpClientResponse>{[self    = shared_from_this(),
@@ -406,8 +429,12 @@ private:
 
    Promise<std::shared_ptr<Http2ClientConnection>>
    GetOrCreateH2Prior(Url const& url, std::string const& origin) {
+      // Copied before the task is built so the lambda capture moves (noexcept) instead of
+      // copying, which would let an allocation failure escape the task construction.
+      Url         url_copy    = url;
+      std::string origin_copy = origin;
       return Promise<std::shared_ptr<Http2ClientConnection>>{
-        [self = shared_from_this(), url, origin]() {
+        [self = shared_from_this(), url = std::move(url_copy), origin = std::move(origin_copy)]() {
            return self->GetOrCreateH2PriorImpl(url, origin);
         }
       };
@@ -551,7 +578,7 @@ private:
 
          bool const keep_alive =
            message.WantsKeepAlive() && !request_close && !had_leftover && !Stopped();
-         co_return H1Result{std::move(response), keep_alive};
+         co_return H1Result{.response_ = std::move(response), .keep_alive_ = keep_alive};
       } catch (...) {
          connection->socket_->Stop();
          throw;
@@ -658,49 +685,56 @@ HttpClient::Impl::Stop() noexcept {
       return;
    }
 
-   std::vector<std::shared_ptr<AsyncSocket>> sockets{};
+   // Collecting handles into vectors allocates, so the whole teardown is guarded: under memory
+   // exhaustion the remaining handles are still released as the containers are destroyed and the
+   // already stopped flag keeps every later operation from starting.
+   try {
+      std::vector<std::shared_ptr<AsyncSocket>> sockets{};
 #if JSPRONET_HAS_HTTP2
-   std::vector<std::shared_ptr<Http2ClientConnection>> h2s{};
+      std::vector<std::shared_ptr<Http2ClientConnection>> h2s{};
 #endif
-   {
-      std::scoped_lock lock{mutex_};
-      for (auto& [origin, queue] : idle_h1_) {
-         for (auto& connection : queue) {
-            if (connection && connection->socket_) {
-               sockets.push_back(connection->socket_);
+      {
+         std::scoped_lock lock{mutex_};
+         for (auto& [origin, queue] : idle_h1_) {
+            for (auto& connection : queue) {
+               if (connection && connection->socket_) {
+                  sockets.push_back(connection->socket_);
+               }
             }
          }
-      }
 
-      idle_h1_.clear();
+         idle_h1_.clear();
 
 #if JSPRONET_HAS_HTTP2
-      for (auto& [origin, connections] : h2_) {
-         for (auto& connection : connections) {
-            if (connection) {
-               h2s.push_back(connection);
+         for (auto& [origin, connections] : h2_) {
+            for (auto& connection : connections) {
+               if (connection) {
+                  h2s.push_back(connection);
+               }
             }
          }
-      }
-      h2_.clear();
+         h2_.clear();
 #endif
 
-      sockets.insert(sockets.end(), sockets_.begin(), sockets_.end());
-      sockets_.clear();
-   }
+         sockets.insert(sockets.end(), sockets_.begin(), sockets_.end());
+         sockets_.clear();
+      }
 
 #if JSPRONET_HAS_HTTP2
-   for (auto& connection : h2s) {
-      connection->Close();
-   }
+      for (auto& connection : h2s) {
+         connection->Close();
+      }
 
-   for (auto& connection : h2s) {
-      connection->WaitClosed();
-   }
+      for (auto& connection : h2s) {
+         connection->WaitClosed();
+      }
 
 #endif
-   for (auto& socket : sockets) {
-      socket->Stop();
+      for (auto& socket : sockets) {
+         socket->Stop();
+      }
+   } catch (...) {
+      static_cast<void>(0);
    }
 }
 
@@ -771,8 +805,10 @@ HttpClient::Impl::DialImpl(Url url, std::vector<std::string> alpn) -> Promise<Di
            .alpn_protocols_ = std::move(alpn),
          };
 
+         // The inner transport is passed by copy: if `Wrap` throws, the catch below still owns a
+         // live handle to stop instead of a moved-from pointer.
          auto secured = co_await config_.tls_->Wrap(
-           std::move(params), std::move(transport), config_.limits_, config_.timeouts_
+           std::move(params), transport, config_.limits_, config_.timeouts_
          );
 
          if (!secured.transport_) {
@@ -811,7 +847,7 @@ HttpClient::Impl::ReturnIdleH1(
   std::string const&               origin,
   std::shared_ptr<Http1Connection> connection
 ) {
-   bool close = false;
+   std::shared_ptr<Http1Connection> to_close{};
    {
       std::scoped_lock lock{mutex_};
       auto&            queue = idle_h1_[origin];
@@ -820,14 +856,14 @@ HttpClient::Impl::ReturnIdleH1(
         stopped_.load(std::memory_order_acquire)
         || queue.size() >= config_.max_connections_per_origin_
       ) {
-         close = true;
+         to_close = std::move(connection);
       } else {
          queue.push_back(std::move(connection));
       }
    }
 
-   if (close && connection && connection->socket_) {
-      connection->socket_->Stop();
+   if (to_close && to_close->socket_) {
+      to_close->socket_->Stop();
    }
 }
 
@@ -898,7 +934,8 @@ HttpClient::Impl::SendHttp1OnExistingImpl(
    try {
       auto result = co_await ExchangeHttp1(connection, request, strip_credentials);
       if (
-        reused && result.response_.status_code_ == 408 && Idempotent(request.method_) && !Stopped()
+        reused && result.response_.status_code_ == HTTP_REQUEST_TIMEOUT
+        && Idempotent(request.method_) && !Stopped()
       ) {
          // A server that answered a reused idle connection with 408 has usually already
          // discarded it; retry the idempotent request on a fresh connection.

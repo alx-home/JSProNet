@@ -45,33 +45,56 @@ SOFTWARE.
 #include <catch2/catch_test_macros.hpp>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <string_view>
 #include <thread>
 
 namespace {
+
+constexpr std::size_t WORD_BYTES               = 5;
+constexpr std::size_t POOL_THREADS             = 10;
+constexpr int         CANCEL_LOOP_ITERATIONS   = 50;
+constexpr std::size_t THREAD_NAME_BUFFER_BYTES = 16;
+
+/** @brief View an IPv4 socket address as the generic `sockaddr` the socket API takes. */
+sockaddr*
+SockAddr(sockaddr_in& address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(&address);
+   return std::bit_cast<sockaddr*>(raw);
+}
+
+/** @brief Build an enum from its raw representation, including values with no enumerator. */
+template <typename ENUM, typename RAW>
+[[nodiscard]] ENUM
+FromRaw(RAW raw) noexcept {
+   return std::bit_cast<ENUM>(raw);
+}
 
 class Datagram {
 public:
    transport::NativeSocket socket_;
    sockaddr_in             address_{};
 
+   Datagram(Datagram const&)            = delete;
+   Datagram& operator=(Datagram const&) = delete;
+   Datagram(Datagram&&)                 = delete;
+   Datagram& operator=(Datagram&&)      = delete;
+
    Datagram()
       : socket_(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)) {
-#ifdef _WIN32
-      REQUIRE(socket_ != INVALID_SOCKET);
-#else
-      REQUIRE(socket_ >= 0);
-#endif
+      REQUIRE(transport::SocketPlatform::Valid(socket_));
       address_.sin_family      = AF_INET;
       address_.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-      REQUIRE(bind(socket_, reinterpret_cast<sockaddr*>(&address_), sizeof(address_)) == 0);
+      REQUIRE(bind(socket_, SockAddr(address_), sizeof(address_)) == 0);
 #ifdef _WIN32
       int length = sizeof(address_);
 #else
       socklen_t length = sizeof(address_);
 #endif
-      REQUIRE(getsockname(socket_, reinterpret_cast<sockaddr*>(&address_), &length) == 0);
+      REQUIRE(getsockname(socket_, SockAddr(address_), &length) == 0);
    }
    ~Datagram() {
       if (socket_ == transport::SocketPlatform::INVALID) {
@@ -105,18 +128,8 @@ TEST_CASE("Asynchronous socket reads, writes and cancels", "[transport]") {
    transport::SocketReadiness readiness{pool};
    Datagram                   receiver;
    Datagram                   sender;
-   REQUIRE(
-     connect(
-       sender.socket_, reinterpret_cast<sockaddr*>(&receiver.address_), sizeof(receiver.address_)
-     )
-     == 0
-   );
-   REQUIRE(
-     connect(
-       receiver.socket_, reinterpret_cast<sockaddr*>(&sender.address_), sizeof(sender.address_)
-     )
-     == 0
-   );
+   REQUIRE(connect(sender.socket_, SockAddr(receiver.address_), sizeof(receiver.address_)) == 0);
+   REQUIRE(connect(receiver.socket_, SockAddr(sender.address_), sizeof(sender.address_)) == 0);
 
    auto socket      = transport::AsyncSocket::Adopt(readiness, receiver.socket_);
    receiver.socket_ = transport::SocketPlatform::INVALID;
@@ -132,7 +145,7 @@ TEST_CASE("Asynchronous socket reads, writes and cancels", "[transport]") {
    auto output = socket->Write("world");
    REQUIRE(PromiseCheck::DoneWithin(output));
    REQUIRE(output.Resolved());
-   std::array<char, 5> buffer{};
+   std::array<char, WORD_BYTES> buffer{};
    REQUIRE(recv(sender.socket_, buffer.data(), static_cast<int>(buffer.size()), 0) == 5);
    REQUIRE(std::string(buffer.begin(), buffer.end()) == "world");
 
@@ -155,7 +168,7 @@ TEST_CASE("Socket readiness resolves without blocking pool workers", "[transport
    std::atomic<bool> resumed_on_pool{false};
    auto              readable = Promise<void>{[&]() -> Promise<void> {
       co_await readiness.Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
-      resumed_on_pool = std::this_thread::get_id() == pool.ThreadIds()[0];
+      resumed_on_pool = std::this_thread::get_id() == pool.ThreadIds().at(0);
       resumed         = true;
    }};
    auto writable = readiness.Wait(sender.socket_, transport::SocketReadiness::Event::WRITE);
@@ -165,14 +178,7 @@ TEST_CASE("Socket readiness resolves without blocking pool workers", "[transport
 
    char const message = 'x';
    REQUIRE(
-     sendto(
-       sender.socket_,
-       &message,
-       1,
-       0,
-       reinterpret_cast<sockaddr*>(&receiver.address_),
-       sizeof(receiver.address_)
-     )
+     sendto(sender.socket_, &message, 1, 0, SockAddr(receiver.address_), sizeof(receiver.address_))
      == 1
    );
    REQUIRE(PromiseCheck::DoneWithin(readable));
@@ -184,7 +190,7 @@ TEST_CASE("Socket readiness resolves without blocking pool workers", "[transport
 }
 
 TEST_CASE("Repeated cancellation releases the socket before it is closed", "[transport]") {
-   Pool<true, 10>             pool{"socket readiness test"};
+   Pool<true, POOL_THREADS>   pool{"socket readiness test"};
    transport::SocketReadiness readiness{pool};
 
    // One socket for the whole loop, deliberately. `Cancel` removes the waiter synchronously, but
@@ -195,7 +201,7 @@ TEST_CASE("Repeated cancellation releases the socket before it is closed", "[tra
    // also how a real connection behaves: it is cancelled, then closed once the transport is gone.
    Datagram receiver;
 
-   for (int i = 0; i < 50; ++i) {
+   for (int i = 0; i < CANCEL_LOOP_ITERATIONS; ++i) {
       auto wait = readiness.Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
       readiness.Cancel(receiver.socket_);
       REQUIRE(PromiseCheck::DoneWithin(wait));
@@ -204,7 +210,7 @@ TEST_CASE("Repeated cancellation releases the socket before it is closed", "[tra
 }
 
 TEST_CASE("Socket readiness cancels pending waits and stops", "[transport]") {
-   Pool<true, 10>             pool{"socket readiness test"};
+   Pool<true, POOL_THREADS>   pool{"socket readiness test"};
    transport::SocketReadiness readiness{pool};
    Datagram                   receiver;
 
@@ -216,7 +222,7 @@ TEST_CASE("Socket readiness cancels pending waits and stops", "[transport]") {
    REQUIRE(invalid.Rejected());
 
    auto invalid_event =
-     readiness.Wait(receiver.socket_, static_cast<transport::SocketReadiness::Event>(-1));
+     readiness.Wait(receiver.socket_, FromRaw<transport::SocketReadiness::Event>(-1));
    REQUIRE(invalid_event.Rejected());
 
    auto cancelled = readiness.Wait(receiver.socket_, transport::SocketReadiness::Event::READ);
@@ -305,14 +311,7 @@ TEST_CASE("A stopped pool can reject and destroy readiness on the poller thread"
    pool.Stop();
    char const message = 'x';
    REQUIRE(
-     sendto(
-       sender.socket_,
-       &message,
-       1,
-       0,
-       reinterpret_cast<sockaddr*>(&receiver.address_),
-       sizeof(receiver.address_)
-     )
+     sendto(sender.socket_, &message, 1, 0, SockAddr(receiver.address_), sizeof(receiver.address_))
      == 1
    );
    REQUIRE(PromiseCheck::DoneWithin(observer));
@@ -341,7 +340,7 @@ TEST_CASE("Socket readiness poller has a debug thread name", "[transport]") {
             LocalFree(description);
          }
 #   else
-         std::array<char, 16> description{};
+         std::array<char, THREAD_NAME_BUFFER_BYTES> description{};
          if (pthread_getname_np(pthread_self(), description.data(), description.size()) == 0) {
             named = std::string_view{description.data()} == "SocketReadiness";
          }
@@ -352,14 +351,7 @@ TEST_CASE("Socket readiness poller has a debug thread name", "[transport]") {
    pool.Stop();
    char const message = 'x';
    REQUIRE(
-     sendto(
-       sender.socket_,
-       &message,
-       1,
-       0,
-       reinterpret_cast<sockaddr*>(&receiver.address_),
-       sizeof(receiver.address_)
-     )
+     sendto(sender.socket_, &message, 1, 0, SockAddr(receiver.address_), sizeof(receiver.address_))
      == 1
    );
    REQUIRE(PromiseCheck::DoneWithin(observer));

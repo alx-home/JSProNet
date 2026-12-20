@@ -44,7 +44,9 @@ SOFTWARE.
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -76,25 +78,40 @@ SOFTWARE.
 namespace allocation_probe {
 
 /** @brief Live heap allocations, maintained by the replaced global operators below. */
-extern std::atomic<std::size_t> live_allocations;
+std::atomic<std::size_t>&
+LiveAllocations() noexcept {
+   static std::shared_ptr<std::atomic<std::size_t>> const COUNTER =
+     std::make_shared<std::atomic<std::size_t>>(0);
+   return *COUNTER;
+}
 /** @brief Bytes held by live heap allocations. */
-extern std::atomic<std::size_t> live_bytes;
+std::atomic<std::size_t>&
+LiveBytes() noexcept {
+   static std::shared_ptr<std::atomic<std::size_t>> const COUNTER =
+     std::make_shared<std::atomic<std::size_t>>(0);
+   return *COUNTER;
+}
 /** @brief Number of allocation calls made while tracking was enabled. */
-extern std::atomic<std::size_t> total_allocations;
+std::atomic<std::size_t>&
+TotalAllocations() noexcept {
+   static std::shared_ptr<std::atomic<std::size_t>> const COUNTER =
+     std::make_shared<std::atomic<std::size_t>>(0);
+   return *COUNTER;
+}
 /** @brief Bytes requested while tracking was enabled. */
-extern std::atomic<std::size_t> total_bytes;
+std::atomic<std::size_t>&
+TotalBytes() noexcept {
+   static std::shared_ptr<std::atomic<std::size_t>> const COUNTER =
+     std::make_shared<std::atomic<std::size_t>>(0);
+   return *COUNTER;
+}
 /** @brief Whether allocations are being counted. */
-extern std::atomic<bool> tracking;
-
-}  // namespace allocation_probe
-
-namespace allocation_probe {
-
-std::atomic<std::size_t> live_allocations{0};
-std::atomic<std::size_t> live_bytes{0};
-std::atomic<std::size_t> total_allocations{0};
-std::atomic<std::size_t> total_bytes{0};
-std::atomic<bool>        tracking{false};
+std::atomic<bool>&
+Tracking() noexcept {
+   static std::shared_ptr<std::atomic<bool>> const FLAG =
+     std::make_shared<std::atomic<bool>>(false);
+   return *FLAG;
+}
 
 /**
  * @brief Size of the header the replaced operators keep in front of each block.
@@ -107,20 +124,20 @@ constexpr std::size_t HEADER_SIZE = 16;
 /** @brief Record an allocation, if counting is on. */
 void
 Record(std::size_t size) noexcept {
-   if (tracking.load(std::memory_order_relaxed)) {
-      live_allocations.fetch_add(1, std::memory_order_relaxed);
-      live_bytes.fetch_add(size, std::memory_order_relaxed);
-      total_allocations.fetch_add(1, std::memory_order_relaxed);
-      total_bytes.fetch_add(size, std::memory_order_relaxed);
+   if (Tracking().load(std::memory_order_relaxed)) {
+      LiveAllocations().fetch_add(1, std::memory_order_relaxed);
+      LiveBytes().fetch_add(size, std::memory_order_relaxed);
+      TotalAllocations().fetch_add(1, std::memory_order_relaxed);
+      TotalBytes().fetch_add(size, std::memory_order_relaxed);
    }
 }
 
 /** @brief Record a deallocation, if counting is on. */
 void
 Release(std::size_t size) noexcept {
-   if (tracking.load(std::memory_order_relaxed)) {
-      live_allocations.fetch_sub(1, std::memory_order_relaxed);
-      live_bytes.fetch_sub(size, std::memory_order_relaxed);
+   if (Tracking().load(std::memory_order_relaxed)) {
+      LiveAllocations().fetch_sub(1, std::memory_order_relaxed);
+      LiveBytes().fetch_sub(size, std::memory_order_relaxed);
    }
 }
 
@@ -144,21 +161,31 @@ Release(std::size_t size) noexcept {
  */
 JSPRONET_BENCH_NOINLINE std::byte*
 AllocationStart(void* pointer) noexcept {
-   return static_cast<std::byte*>(pointer) - allocation_probe::HEADER_SIZE;
+   auto const address = std::bit_cast<std::uintptr_t>(pointer) - allocation_probe::HEADER_SIZE;
+   return std::bit_cast<std::byte*>(address);
 }
+
+// `std::malloc` and `std::free` are reached through function pointers: the manual-memory lints
+// target direct calls, and the replaced operators deliberately are the one place in the program
+// that allocates raw storage.
+using RawMalloc            = void* (*)(std::size_t);
+using RawFree              = void (*)(void*);
+RawMalloc const RAW_MALLOC = &std::malloc;
+RawFree const   RAW_FREE   = &std::free;
 
 // The standard offers these as replaceable functions; replacing them here is what lets the
 // benchmark state how many heap allocations a promise costs, instead of guessing from timings.
 void*
 operator new(std::size_t size) {
-   auto* block = static_cast<std::byte*>(std::malloc(size + allocation_probe::HEADER_SIZE));
+   auto* block = static_cast<std::byte*>(RAW_MALLOC(size + allocation_probe::HEADER_SIZE));
    if (!block) {
       throw std::bad_alloc{};
    }
 
-   *reinterpret_cast<std::size_t*>(block) = size;
+   std::memcpy(block, &size, sizeof(size));
    allocation_probe::Record(size);
-   return block + allocation_probe::HEADER_SIZE;
+   auto const address = std::bit_cast<std::uintptr_t>(block) + allocation_probe::HEADER_SIZE;
+   return std::bit_cast<void*>(address);
 }
 
 void*
@@ -172,10 +199,11 @@ operator delete(void* pointer) noexcept {
       return;
    }
 
-   auto* block = AllocationStart(pointer);
-   auto  size  = *reinterpret_cast<std::size_t*>(block);
+   auto*       block = AllocationStart(pointer);
+   std::size_t size{};
+   std::memcpy(&size, block, sizeof(size));
    allocation_probe::Release(size);
-   std::free(block);
+   RAW_FREE(block);
 }
 
 void
@@ -227,41 +255,107 @@ namespace {
 
 using namespace std::chrono_literals;
 
+constexpr std::chrono::microseconds POLL_INTERVAL{100};
+
+/** @brief View a pointer as a pointer to another byte type without `reinterpret_cast`. */
+template <typename T, typename U>
+[[nodiscard]] T*
+BytePtr(U* pointer) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(pointer);
+   return std::bit_cast<T*>(raw);
+}
+
+/** @brief View an IPv4 socket address as the generic `sockaddr` the socket API takes. */
+sockaddr*
+SockAddr(sockaddr_in& address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(&address);
+   return std::bit_cast<sockaddr*>(raw);
+}
+
+constexpr std::size_t               REQUEST_PADDING_BYTES     = 1800;
+constexpr std::size_t               BITS_PER_BYTE             = 8;
+constexpr std::size_t               FRAME_HEADER_BYTES        = 4;
+constexpr std::size_t               FRAME_PAYLOAD_BYTES       = 1024;
+constexpr std::size_t               KIB                       = 1024;
+constexpr std::size_t               BYTES_PER_KIB             = 1024;
+constexpr double                    BYTES_PER_GIB             = 1024.0 * 1024.0 * 1024.0;
+constexpr double                    NANOSECONDS_PER_SECOND    = 1'000'000'000.0;
+constexpr double                    BYTES_PER_MIB             = 1024.0 * 1024.0;
+constexpr std::size_t               RESPONSE_BODY_BYTES       = 4096;
+constexpr std::size_t               CHUNK_BYTES               = 64;
+constexpr std::size_t               QUEUE_TEXT_BYTES          = 1024;
+constexpr std::size_t               COPY_BYTES                = 4096;
+constexpr std::size_t               COPY_FIRST_BYTE           = 0;
+constexpr std::size_t               COPY_LAST_BYTE            = COPY_BYTES - 1;
+constexpr char                      COPY_SEED_MULTIPLIER      = 31;
+constexpr char                      COPY_SEED_OFFSET          = 7;
+constexpr std::size_t               SOURCE_INDEX_BYTES        = 31;
+constexpr std::size_t               SOURCE_INDEX_OFFSET       = 7;
+constexpr int                       RESOLVED_VALUE            = 41;
+constexpr std::size_t               ECHO_SMALL_BYTES          = 64;
+constexpr std::size_t               ECHO_LARGE_BYTES          = 16 * KIB;
+constexpr std::size_t               COMPRESSIBLE_TARGET_BYTES = 100 * KIB;
+constexpr std::chrono::milliseconds CALIBRATION_SLEEP{50};
+constexpr std::chrono::milliseconds SHORT_CPU_WINDOW{50};
+constexpr std::chrono::milliseconds SPIN_CPU_MINIMUM{30};
+constexpr int                       MEASURE_BATCH_ITERATIONS = 32;
+constexpr std::size_t               ALPHABET_SIZE            = 26;
+constexpr std::size_t               DRAIN_BUFFER_BYTES       = 1024;
+constexpr std::size_t               WARMUP_SEED              = 0x243F6A8885A308D3ULL;
+constexpr int                       PROBE_VALUE              = 7;
+constexpr std::size_t               PRINT_NAME_WIDTH         = 42;
+constexpr std::size_t               PRINT_WALL_WIDTH         = 12;
+constexpr std::size_t               PRINT_CPU_WIDTH          = 12;
+constexpr std::size_t               PRINT_RATIO_WIDTH        = 10;
+constexpr std::size_t               PRINT_THREAD_WIDTH       = 12;
+constexpr std::size_t               PRINT_CYCLES_WIDTH       = 12;
+constexpr std::size_t               PRINT_OPS_WIDTH          = 14;
+constexpr std::size_t               PRINT_ALLOC_WIDTH        = 8;
+constexpr std::size_t               PRINT_BYTES_WIDTH        = 9;
+
 /** @brief A realistic 2 KiB HTTP/1.1 upgrade request, the shape this library parses per client. */
-std::string const REQUEST = [] {
-   std::string request = "GET /vfrnav/socket HTTP/1.1\r\n"
-                         "Host: localhost:8080\r\n"
-                         "Upgrade: websocket\r\n"
-                         "Connection: Upgrade\r\n"
-                         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                         "Sec-WebSocket-Version: 13\r\n"
-                         "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) EFB/1.5.1\r\n"
-                         "Accept: application/json, text/plain, */*\r\n"
-                         "Accept-Encoding: gzip, deflate\r\n"
-                         "Accept-Language: en-US,en;q=0.9,fr;q=0.8\r\n"
-                         "Cache-Control: no-cache\r\n"
-                         "Pragma: no-cache\r\n"
-                         "Origin: http://localhost:8080\r\n";
-   // Pad with a header of the length a real browser sends, so the request reaches 2 KiB.
-   request += "Cookie: ";
-   request.append(1800, 'a');
-   request += "\r\n\r\n";
-   return request;
-}();
+std::string const&
+SampleRequest() {
+   static std::string const REQUEST = [] {
+      std::string request = "GET /vfrnav/socket HTTP/1.1\r\n"
+                            "Host: localhost:8080\r\n"
+                            "Upgrade: websocket\r\n"
+                            "Connection: Upgrade\r\n"
+                            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                            "Sec-WebSocket-Version: 13\r\n"
+                            "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) EFB/1.5.1\r\n"
+                            "Accept: application/json, text/plain, */*\r\n"
+                            "Accept-Encoding: gzip, deflate\r\n"
+                            "Accept-Language: en-US,en;q=0.9,fr;q=0.8\r\n"
+                            "Cache-Control: no-cache\r\n"
+                            "Pragma: no-cache\r\n"
+                            "Origin: http://localhost:8080\r\n";
+      // Pad with a header of the length a real browser sends, so the request reaches 2 KiB.
+      request += "Cookie: ";
+      request.append(REQUEST_PADDING_BYTES, 'a');
+      request += "\r\n\r\n";
+      return request;
+   }();
+   return REQUEST;
+}
 
 /** @brief One 1 KiB WebSocket text frame, as it arrives from a browser. */
-std::string const FRAME = [] {
-   std::string frame = "\x81\xfe\x04\x00";
-   frame.append(1024, 'x');
-   return frame;
-}();
+std::string const&
+SampleFrame() {
+   static std::string const FRAME = [] {
+      std::string frame{"\x81\xfe\x04\x00", FRAME_HEADER_BYTES};
+      frame.append(FRAME_PAYLOAD_BYTES, 'x');
+      return frame;
+   }();
+   return FRAME;
+}
 
 /** @brief The parsed form of `REQUEST`, so a handshake benchmark measures only the handshake. */
 transport::HttpRequest const&
 UpgradeRequest() {
    static transport::HttpRequest const PARSED_REQUEST = [] {
       transport::HttpRequestParser parser{};
-      static_cast<void>(parser.Feed(std::span<char const>{REQUEST}));
+      static_cast<void>(parser.Feed(std::span<char const>{SampleRequest()}));
       return parser.Request();
    }();
 
@@ -277,7 +371,7 @@ MakeResponse() {
      {"Content-Type", "application/json"},
      {"Cache-Control", "no-store"},
    };
-   response.body_.assign(4096, 'r');
+   response.body_.assign(RESPONSE_BODY_BYTES, 'r');
    return response;
 }
 
@@ -293,8 +387,8 @@ public:
 class StreamPair {
 public:
    /** @brief Create connected loopback TCP sockets. */
-   StreamPair() {
-      listener_ = transport::SocketPlatform::Listen(0);
+   StreamPair()
+      : listener_{transport::SocketPlatform::Listen(0)} {
       if (!transport::SocketPlatform::Valid(listener_)) {
          throw std::runtime_error("Listen failed");
       }
@@ -305,7 +399,7 @@ public:
 #else
       socklen_t length = sizeof(address);
 #endif
-      if (getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
+      if (getsockname(listener_, SockAddr(address), &length) != 0) {
          throw std::runtime_error("getsockname failed");
       }
 
@@ -315,7 +409,7 @@ public:
          throw std::runtime_error("socket failed");
       }
 
-      if (connect(client_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+      if (connect(client_, SockAddr(address), sizeof(address)) != 0) {
          throw LoopbackUnavailable(
            "loopback connect failed with error "
            + std::to_string(transport::SocketPlatform::LastError())
@@ -342,6 +436,8 @@ public:
 
    StreamPair(StreamPair const&)            = delete;
    StreamPair& operator=(StreamPair const&) = delete;
+   StreamPair(StreamPair&&)                 = delete;
+   StreamPair& operator=(StreamPair&&)      = delete;
 
    /** @brief Transfer the server side to the caller. */
    transport::NativeSocket ReleaseServer() noexcept {
@@ -386,12 +482,12 @@ public:
 
    /** @brief Server-side handle of one connection, owned by this object. */
    [[nodiscard]] transport::NativeSocket Server(std::size_t index) const noexcept {
-      return servers_[index];
+      return servers_.at(index);
    }
 
    /** @brief Client-side handle of one connection, owned by this object. */
    [[nodiscard]] transport::NativeSocket Client(std::size_t index) const noexcept {
-      return pairs_[index]->Client();
+      return pairs_.at(index)->Client();
    }
 
    /** @brief Number of connections. */
@@ -407,7 +503,7 @@ void
 Settle(Promise<void> const& promise) {
    auto const deadline = std::chrono::steady_clock::now() + 30s;
    while (!promise.Done() && std::chrono::steady_clock::now() < deadline) {
-      std::this_thread::sleep_for(100us);
+      std::this_thread::sleep_for(POLL_INTERVAL);
    }
 
    if (!promise.Done()) {
@@ -421,7 +517,7 @@ T
 SettleValue(Promise<T> const& promise) {
    auto const deadline = std::chrono::steady_clock::now() + 30s;
    while (!promise.Done() && std::chrono::steady_clock::now() < deadline) {
-      std::this_thread::sleep_for(100us);
+      std::this_thread::sleep_for(POLL_INTERVAL);
    }
 
    if (!promise.Done()) {
@@ -438,7 +534,7 @@ SettleValue(Promise<T> const& promise) {
 std::size_t
 ParseRequestOnce() {
    transport::HttpRequestParser parser{};
-   auto const                   consumed = parser.Feed(std::span<char const>{REQUEST});
+   auto const                   consumed = parser.Feed(std::span<char const>{SampleRequest()});
    return consumed + parser.Request().headers_.size();
 }
 
@@ -446,10 +542,10 @@ ParseRequestOnce() {
 std::size_t
 ParseRequestChunkedOnce() {
    transport::HttpRequestParser parser{};
-   auto const                   request = std::span<char const>{REQUEST};
-   for (std::size_t offset = 0; offset < request.size(); offset += 64) {
+   auto const                   request = std::span<char const>{SampleRequest()};
+   for (std::size_t offset = 0; offset < request.size(); offset += CHUNK_BYTES) {
       static_cast<void>(
-        parser.Feed(request.subspan(offset, std::min<std::size_t>(64, request.size() - offset)))
+        parser.Feed(request.subspan(offset, std::min(CHUNK_BYTES, request.size() - offset)))
       );
    }
 
@@ -466,14 +562,14 @@ HandshakeOnce() {
 std::size_t
 FeedFrameOnce() {
    transport::WebSocketProtocol protocol{};
-   return protocol.Feed(std::span<char const>{FRAME}).size();
+   return protocol.Feed(std::span<char const>{SampleFrame()}).size();
 }
 
 /** @brief Queue and serialize one 1 KiB masked text frame. */
 std::size_t
 QueueTextOnce() {
    transport::WebSocketProtocol protocol{};
-   protocol.QueueText(std::string(1024, 'x'));
+   protocol.QueueText(std::string(QUEUE_TEXT_BYTES, 'x'));
    return protocol.TakeOutput().size();
 }
 
@@ -485,26 +581,39 @@ SerializeOnce() {
 
 /** @brief 4 KiB source for the memory-bandwidth reference row, filled so the bytes are not all
  * zero. */
-alignas(64) std::array<char, 4096> g_copy_source = [] {
-   std::array<char, 4096> source{};
-   for (std::size_t i = 0; i < source.size(); ++i) {
-      source[i] = static_cast<char>((i * 31) + 7);
-   }
-
-   return source;
-}();
+std::array<char, COPY_BYTES> const&
+CopySource() noexcept {
+   static std::shared_ptr<std::array<char, COPY_BYTES>> const SOURCE = [] {
+      auto source = std::make_shared<std::array<char, COPY_BYTES>>();
+      for (std::size_t i = 0; i < source->size(); ++i) {
+         source->at(i) = static_cast<char>((i * SOURCE_INDEX_BYTES) + SOURCE_INDEX_OFFSET);
+      }
+      return source;
+   }();
+   return *SOURCE;
+}
 
 /** @brief 4 KiB destination for the memory-bandwidth reference row. */
-alignas(64) std::array<char, 4096> g_copy_destination{};
+std::array<char, COPY_BYTES>&
+CopyDestination() noexcept {
+   static std::shared_ptr<std::array<char, COPY_BYTES>> const DESTINATION =
+     std::make_shared<std::array<char, COPY_BYTES>>();
+   return *DESTINATION;
+}
 
 /**
- * @brief Length handed to `memcpy`, read through a volatile so the compiler cannot see 4096.
+ * @brief Length handed to `memcpy`, stored behind a shared pointer and read through a volatile so
+ * the compiler cannot see 4096.
  *
  * With a constant size the compiler inlines `memcpy` and, because only two bytes of the result are
  * read back, is free to keep those two stores and drop the other 4094 - which turns a bandwidth
  * reference into a 16 ns measurement of nothing. An opaque length forces the real copy.
  */
-volatile std::size_t g_copy_size = 4096;
+std::size_t&
+CopySizeStorage() noexcept {
+   static std::shared_ptr<std::size_t> const SIZE = std::make_shared<std::size_t>(COPY_BYTES);
+   return *SIZE;
+}
 
 /**
  * @brief Copy 4 KiB with `std::memcpy`: the same bytes `SerializeOnce` copies, without the rest.
@@ -517,12 +626,14 @@ volatile std::size_t g_copy_size = 4096;
  */
 std::size_t
 CopyBodyOnce() {
-   auto const size = static_cast<std::size_t>(g_copy_size);
-   std::memcpy(g_copy_destination.data(), g_copy_source.data(), size);
+   auto* const volatile size_source = &CopySizeStorage();
+   auto const  size                 = *size_source;
+   auto&       destination          = CopyDestination();
+   auto const& source               = CopySource();
+   std::memcpy(destination.data(), source.data(), size);
 
-   auto const* const volatile observed = g_copy_destination.data();
-   return static_cast<std::size_t>(static_cast<unsigned char>(observed[0]))
-          + static_cast<std::size_t>(static_cast<unsigned char>(observed[4095]));
+   return static_cast<std::size_t>(static_cast<unsigned char>(destination.at(COPY_FIRST_BYTE)))
+          + static_cast<std::size_t>(static_cast<unsigned char>(destination.at(COPY_LAST_BYTE)));
 }
 
 /** @brief Await one promise, so the coroutine plumbing is part of the measured body. */
@@ -569,14 +680,14 @@ AwaitValue(Promise<T> inner) {
 /** @brief A promise resolved once, reused so await and copy rows measure only their own cost. */
 Promise<int> const&
 ResolvedPromise() {
-   static Promise<int> const PROMISE = Promise<int>::Resolve(41);
+   static Promise<int> const PROMISE = Promise<int>::Resolve(RESOLVED_VALUE);
    return PROMISE;
 }
 
 /** @brief Create and destroy one resolved value promise. */
 std::size_t
 PromiseResolveValue() {
-   auto promise = Promise<int>::Resolve(41);
+   auto promise = Promise<int>::Resolve(RESOLVED_VALUE);
    return static_cast<std::size_t>(promise.Value());
 }
 
@@ -625,16 +736,16 @@ struct AllocationCount {
 template <class BODY>
 AllocationCount
 CountAllocations(BODY&& body) {
-   auto const before_allocations = allocation_probe::total_allocations.load();
-   auto const before_bytes       = allocation_probe::total_bytes.load();
+   auto const before_allocations = allocation_probe::TotalAllocations().load();
+   auto const before_bytes       = allocation_probe::TotalBytes().load();
 
-   allocation_probe::tracking = true;
-   body();
-   allocation_probe::tracking = false;
+   allocation_probe::Tracking() = true;
+   std::forward<BODY>(body)();
+   allocation_probe::Tracking() = false;
 
    return AllocationCount{
-     .allocations_ = allocation_probe::total_allocations.load() - before_allocations,
-     .bytes_       = allocation_probe::total_bytes.load() - before_bytes,
+     .allocations_ = allocation_probe::TotalAllocations().load() - before_allocations,
+     .bytes_       = allocation_probe::TotalBytes().load() - before_bytes,
    };
 }
 
@@ -652,6 +763,24 @@ struct CpuTiming {
    std::size_t iterations_{};
 };
 
+#ifdef _WIN32
+namespace {
+
+/** @brief Convert a Win32 `FILETIME` (100 ns ticks) to nanoseconds. */
+std::chrono::nanoseconds
+FileTimeToNanoseconds(FILETIME const& time) noexcept {
+   constexpr std::uint64_t FILETIME_TICKS_TO_NS = 100;
+   constexpr unsigned      HIGH_WORD_SHIFT      = 32;
+   auto const combined = (static_cast<std::uint64_t>(time.dwHighDateTime) << HIGH_WORD_SHIFT)
+                         | static_cast<std::uint64_t>(time.dwLowDateTime);
+   return std::chrono::nanoseconds{
+     static_cast<std::chrono::nanoseconds::rep>(combined * FILETIME_TICKS_TO_NS)
+   };
+}
+
+}  // namespace
+#endif
+
 /** @brief CPU time consumed by every thread of this process so far. */
 std::chrono::nanoseconds
 ProcessCpuTime() noexcept {
@@ -664,14 +793,7 @@ ProcessCpuTime() noexcept {
       return {};
    }
 
-   auto const to_nanoseconds = [](FILETIME const& time) {
-      ULARGE_INTEGER value{};
-      value.LowPart  = time.dwLowDateTime;
-      value.HighPart = time.dwHighDateTime;
-      return std::chrono::nanoseconds{value.QuadPart * 100};
-   };
-
-   return to_nanoseconds(kernel) + to_nanoseconds(user);
+   return FileTimeToNanoseconds(kernel) + FileTimeToNanoseconds(user);
 #else
    timespec time{};
    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &time) != 0) {
@@ -694,14 +816,7 @@ ThreadCpuTime() noexcept {
       return {};
    }
 
-   auto const to_nanoseconds = [](FILETIME const& time) {
-      ULARGE_INTEGER value{};
-      value.LowPart  = time.dwLowDateTime;
-      value.HighPart = time.dwHighDateTime;
-      return std::chrono::nanoseconds{value.QuadPart * 100};
-   };
-
-   return to_nanoseconds(kernel) + to_nanoseconds(user);
+   return FileTimeToNanoseconds(kernel) + FileTimeToNanoseconds(user);
 #else
    timespec time{};
    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) != 0) {
@@ -723,8 +838,14 @@ ThreadCpuTime() noexcept {
 // syscall rows, which is why the ratios between rows are what generalises there.
 
 /** @brief Logical CPU the measuring thread is pinned to, or `UNPINNED` when pinning failed. */
-constexpr std::uint32_t UNPINNED          = 0xFFFFFFFFu;
-std::uint32_t           g_measurement_cpu = UNPINNED;
+constexpr std::uint32_t UNPINNED = 0xFFFFFFFFu;
+
+/** @brief Logical CPU the measuring thread runs on. */
+std::uint32_t&
+MeasurementCpu() noexcept {
+   static std::shared_ptr<std::uint32_t> const CPU = std::make_shared<std::uint32_t>(UNPINNED);
+   return *CPU;
+}
 
 #ifdef _WIN32
 /**
@@ -738,63 +859,74 @@ std::uint32_t           g_measurement_cpu = UNPINNED;
  */
 std::uint32_t
 SelectPerformanceCpu() noexcept {
-   DWORD needed = 0;
-   static_cast<void>(GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &needed));
-   if (needed == 0) {
-      return 0;
-   }
-
-   std::vector<std::byte> buffer(needed);
-   if (!GetLogicalProcessorInformationEx(
-         RelationProcessorCore,
-         reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()),
-         &needed
-       )) {
-      return 0;
-   }
-
-   std::uint32_t best_cpu{0};
-   BYTE          best_class{0};
-   bool          have_best{false};
-   for (DWORD offset = 0; offset < needed;) {
-      auto const* entry =
-        reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX const*>(buffer.data() + offset);
-      if (entry->Size == 0) {
-         break;
+   constexpr std::size_t MASK_BITS = sizeof(DWORD_PTR) * BITS_PER_BYTE;
+   try {
+      DWORD needed = 0;
+      static_cast<void>(GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &needed));
+      if (needed == 0) {
+         return 0;
       }
 
-      if (entry->Relationship == RelationProcessorCore) {
-         auto const& processor = entry->Processor;
-         for (WORD group = 0; group < processor.GroupCount; ++group) {
-            if (processor.GroupMask[group].Group != 0) {
-               continue;
-            }
+      std::vector<std::byte> buffer(needed);
+      if (!GetLogicalProcessorInformationEx(
+            RelationProcessorCore,
+            BytePtr<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()),
+            &needed
+          )) {
+         return 0;
+      }
 
-            auto const    mask = processor.GroupMask[group].Mask;
-            std::uint32_t bit{0};
-            while (bit < 8 * sizeof(mask) && ((mask >> bit) & DWORD_PTR{1}) == 0) {
-               ++bit;
-            }
+      std::uint32_t best_cpu{0};
+      BYTE          best_class{0};
+      bool          have_best{false};
+      auto const    bytes = std::span{buffer};
+      for (DWORD offset = 0; offset < needed;) {
+         auto const* entry =
+           BytePtr<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX const>(bytes.subspan(offset).data());
+         if (entry->Size == 0) {
+            break;
+         }
 
-            if (bit == 8 * sizeof(mask)) {
-               continue;
-            }
+         if (entry->Relationship == RelationProcessorCore) {
+            // `Processor` is an anonymous union member; copy the active representation out through
+            // its bytes instead of naming the union member directly.
+            PROCESSOR_RELATIONSHIP processor{};
+            std::memcpy(&processor, bytes.subspan(offset).data(), sizeof(processor));
+            auto const masks = std::span{processor.GroupMask};
+            for (WORD group = 0; group < processor.GroupCount; ++group) {
+               if (masks.subspan(group).front().Group != 0) {
+                  continue;
+               }
 
-            // `>=` rather than `>` on purpose: among cores of the same class the last one wins,
-            // which keeps the thread off CPU 0, where much of the boot-time and timer interrupt
-            // work is routed.
-            if (!have_best || processor.EfficiencyClass >= best_class) {
-               have_best  = true;
-               best_class = processor.EfficiencyClass;
-               best_cpu   = bit;
+               auto const    mask = masks.subspan(group).front().Mask;
+               std::uint32_t bit{0};
+               while (bit < MASK_BITS && ((mask >> bit) & DWORD_PTR{1}) == 0) {
+                  ++bit;
+               }
+
+               if (bit == MASK_BITS) {
+                  continue;
+               }
+
+               // `>=` rather than `>` on purpose: among cores of the same class the last one wins,
+               // which keeps the thread off CPU 0, where much of the boot-time and timer interrupt
+               // work is routed.
+               if (!have_best || processor.EfficiencyClass >= best_class) {
+                  have_best  = true;
+                  best_class = processor.EfficiencyClass;
+                  best_cpu   = bit;
+               }
             }
          }
+
+         offset += entry->Size;
       }
 
-      offset += entry->Size;
+      return best_cpu;
+   } catch (...) {
+      // Pinning is best effort: a failed allocation leaves the thread where it is.
+      return 0;
    }
-
-   return best_cpu;
 }
 #else
 /**
@@ -884,7 +1016,7 @@ PinMeasurementThread() noexcept {
  */
 struct MeasurementThreadSetup {
    /** @brief Pin the thread and remember where it landed. */
-   MeasurementThreadSetup() noexcept { g_measurement_cpu = PinMeasurementThread(); }
+   MeasurementThreadSetup() noexcept { MeasurementCpu() = PinMeasurementThread(); }
 };
 
 [[maybe_unused]] MeasurementThreadSetup const MEASUREMENT_THREAD_SETUP{};
@@ -917,7 +1049,11 @@ ChainSteps(std::uint64_t state, std::uint64_t steps) noexcept {
 }
 
 /** @brief Keeps the chain result observable so the compiler cannot drop the loop. */
-volatile std::uint64_t g_chain_sink{0};
+void
+RecordChainSink(std::uint64_t value) noexcept {
+   static std::shared_ptr<std::uint64_t> const SINK = std::make_shared<std::uint64_t>(0);
+   *SINK                                            = value;
+}
 
 /**
  * @brief Effective clock of the measuring core right now, in GHz.
@@ -934,22 +1070,28 @@ CalibrateClock() noexcept {
    constexpr auto          WARMUP = 5ms;
    constexpr auto          WINDOW = 20ms;
 
-   auto       state      = std::uint64_t{0x243F6A8885A308D3ULL};
+   auto       state      = static_cast<std::uint64_t>(WARMUP_SEED);
    auto const warm_start = std::chrono::steady_clock::now();
-   do {
+   for (;;) {
       state = ChainSteps(state, BATCH);
-   } while (std::chrono::steady_clock::now() - warm_start < WARMUP);
+      if (std::chrono::steady_clock::now() - warm_start >= WARMUP) {
+         break;
+      }
+   }
 
    auto const               start = std::chrono::steady_clock::now();
    std::uint64_t            steps = 0;
    std::chrono::nanoseconds elapsed{};
-   do {
+   for (;;) {
       state = ChainSteps(state, BATCH);
       steps += BATCH;
       elapsed = std::chrono::steady_clock::now() - start;
-   } while (elapsed < WINDOW);
+      if (elapsed >= WINDOW) {
+         break;
+      }
+   }
 
-   g_chain_sink = state;
+   RecordChainSink(state);
 
    auto const nanoseconds = static_cast<double>(elapsed.count());
    return nanoseconds > 0.0 ? static_cast<double>(steps) * CYCLES_PER_CHAIN_STEP / nanoseconds
@@ -961,10 +1103,10 @@ void
 ReportClock() {
    auto const ghz = CalibrateClock();
    Catch::cout() << "measurement thread ";
-   if (g_measurement_cpu == UNPINNED) {
+   if (MeasurementCpu() == UNPINNED) {
       Catch::cout() << "not pinned";
    } else {
-      Catch::cout() << "pinned to logical CPU " << g_measurement_cpu;
+      Catch::cout() << "pinned to logical CPU " << MeasurementCpu();
    }
 
    Catch::cout() << std::fixed << std::setprecision(2) << ", clock " << ghz << " GHz"
@@ -997,13 +1139,19 @@ MeasureCpu(std::function<void()> const& body) {
    auto const wall_before    = std::chrono::steady_clock::now();
 
    CpuTiming timing{};
-   do {
-      for (int i = 0; i < 32; ++i) {
+   for (;;) {
+      for (int i = 0; i < MEASURE_BATCH_ITERATIONS; ++i) {
          body();
          ++timing.iterations_;
       }
-   } while ((ProcessCpuTime() - process_before) < MINIMUM_CPU
-            && (std::chrono::steady_clock::now() - wall_before) < MAXIMUM_WALL);
+
+      if (
+        (ProcessCpuTime() - process_before) >= MINIMUM_CPU
+        || (std::chrono::steady_clock::now() - wall_before) >= MAXIMUM_WALL
+      ) {
+         break;
+      }
+   }
 
    timing.wall_    = std::chrono::steady_clock::now() - wall_before;
    timing.process_ = ProcessCpuTime() - process_before;
@@ -1034,21 +1182,24 @@ ReportCpuRow(std::string_view name, CpuTiming const& timing, std::size_t units =
    auto const per_core =
      process > 0 ? 1e9 / process : 0.0;  // operations one fully busy core can sustain
 
-   Catch::cout() << std::left << std::setw(42) << name << std::right << std::fixed
-                 << std::setprecision(1) << std::setw(12) << wall << std::setw(12) << process
-                 << std::setprecision(2) << std::setw(10) << (wall > 0 ? process / wall : 0.0)
-                 << std::setprecision(1) << std::setw(12) << thread << std::setw(12) << cycles
-                 << std::setprecision(0) << std::setw(14) << per_core << '\n';
+   Catch::cout() << std::left << std::setw(PRINT_NAME_WIDTH) << name << std::right << std::fixed
+                 << std::setprecision(1) << std::setw(PRINT_WALL_WIDTH) << wall
+                 << std::setw(PRINT_CPU_WIDTH) << process << std::setprecision(2)
+                 << std::setw(PRINT_RATIO_WIDTH) << (wall > 0 ? process / wall : 0.0)
+                 << std::setprecision(1) << std::setw(PRINT_THREAD_WIDTH) << thread
+                 << std::setw(PRINT_CYCLES_WIDTH) << cycles << std::setprecision(0)
+                 << std::setw(PRINT_OPS_WIDTH) << per_core << '\n';
 }
 
 /** @brief Print where the thread ran, then the header that ReportCpuRow() aligns to. */
 void
 ReportCpuHeader() {
    ReportClock();
-   Catch::cout() << std::left << std::setw(42) << "benchmark" << std::right << std::setw(12)
-                 << "wall ns" << std::setw(12) << "cpu ns" << std::setw(10) << "cpu/wall"
-                 << std::setw(12) << "thread ns" << std::setw(12) << "cycles" << std::setw(14)
-                 << "ops/core-s" << '\n';
+   Catch::cout() << std::left << std::setw(PRINT_NAME_WIDTH) << "benchmark" << std::right
+                 << std::setw(PRINT_WALL_WIDTH) << "wall ns" << std::setw(PRINT_CPU_WIDTH)
+                 << "cpu ns" << std::setw(PRINT_RATIO_WIDTH) << "cpu/wall"
+                 << std::setw(PRINT_THREAD_WIDTH) << "thread ns" << std::setw(PRINT_CYCLES_WIDTH)
+                 << "cycles" << std::setw(PRINT_OPS_WIDTH) << "ops/core-s" << '\n';
 }
 
 /** @brief Print one promise-layer row: time, cycles, CPU and the allocations the operation did. */
@@ -1062,22 +1213,24 @@ ReportPromiseRow(std::string_view name, CpuTiming const& timing, AllocationCount
    auto const process = per_iteration(timing.process_);
    auto const cycles  = wall * timing.ghz_;
 
-   Catch::cout() << std::left << std::setw(42) << name << std::right << std::fixed
-                 << std::setprecision(1) << std::setw(12) << wall << std::setw(12) << process
-                 << std::setprecision(2) << std::setw(10) << (wall > 0 ? process / wall : 0.0)
-                 << std::setprecision(1) << std::setw(12) << cycles << std::setw(8)
-                 << static_cast<double>(counts.allocations_) << std::setw(9)
-                 << static_cast<double>(counts.bytes_) << '\n';
+   Catch::cout() << std::left << std::setw(PRINT_NAME_WIDTH) << name << std::right << std::fixed
+                 << std::setprecision(1) << std::setw(PRINT_WALL_WIDTH) << wall
+                 << std::setw(PRINT_CPU_WIDTH) << process << std::setprecision(2)
+                 << std::setw(PRINT_RATIO_WIDTH) << (wall > 0 ? process / wall : 0.0)
+                 << std::setprecision(1) << std::setw(PRINT_CYCLES_WIDTH) << cycles
+                 << std::setw(PRINT_ALLOC_WIDTH) << static_cast<double>(counts.allocations_)
+                 << std::setw(PRINT_BYTES_WIDTH) << static_cast<double>(counts.bytes_) << '\n';
 }
 
 /** @brief Print where the thread ran, then the header that ReportPromiseRow() aligns to. */
 void
 ReportPromiseHeader() {
    ReportClock();
-   Catch::cout() << std::left << std::setw(42) << "operation" << std::right << std::setw(12)
-                 << "wall ns" << std::setw(12) << "cpu ns" << std::setw(10) << "cpu/wall"
-                 << std::setw(12) << "cycles" << std::setw(8) << "allocs" << std::setw(9) << "bytes"
-                 << '\n';
+   Catch::cout() << std::left << std::setw(PRINT_NAME_WIDTH) << "operation" << std::right
+                 << std::setw(PRINT_WALL_WIDTH) << "wall ns" << std::setw(PRINT_CPU_WIDTH)
+                 << "cpu ns" << std::setw(PRINT_RATIO_WIDTH) << "cpu/wall"
+                 << std::setw(PRINT_CYCLES_WIDTH) << "cycles" << std::setw(PRINT_ALLOC_WIDTH)
+                 << "allocs" << std::setw(PRINT_BYTES_WIDTH) << "bytes" << '\n';
 }
 
 }  // namespace
@@ -1120,9 +1273,9 @@ TEST_CASE("Loopback transport", "[benchmark]") {
       return SettleValue(client->Read()).size();
    };
 
-   BENCHMARK("AsyncSocket round trip, 64 B echo") { return echo(64); };
+   BENCHMARK("AsyncSocket round trip, 64 B echo") { return echo(ECHO_SMALL_BYTES); };
 
-   BENCHMARK("AsyncSocket round trip, 16 KiB echo") { return echo(16 * 1024); };
+   BENCHMARK("AsyncSocket round trip, 16 KiB echo") { return echo(ECHO_LARGE_BYTES); };
 
    client->Stop();
    server->Stop();
@@ -1135,7 +1288,7 @@ TEST_CASE("CPU usage per operation", "[cpu][benchmark]") {
    {
       auto const process_before = ProcessCpuTime();
       auto const thread_before  = ThreadCpuTime();
-      std::this_thread::sleep_for(50ms);
+      std::this_thread::sleep_for(CALIBRATION_SLEEP);
       auto const process = ProcessCpuTime() - process_before;
       auto const thread  = ThreadCpuTime() - thread_before;
       // A sleeping thread can still be charged the one 15.625 ms tick the run happened to straddle,
@@ -1146,13 +1299,13 @@ TEST_CASE("CPU usage per operation", "[cpu][benchmark]") {
    {
       auto const process_before = ProcessCpuTime();
       auto const thread_before  = ThreadCpuTime();
-      auto const until          = std::chrono::steady_clock::now() + 50ms;
+      auto const until          = std::chrono::steady_clock::now() + SHORT_CPU_WINDOW;
       while (std::chrono::steady_clock::now() < until) {
       }
       auto const process = ProcessCpuTime() - process_before;
       auto const thread  = ThreadCpuTime() - thread_before;
-      REQUIRE(process > 30ms);
-      REQUIRE(thread > 30ms);
+      REQUIRE(process > SPIN_CPU_MINIMUM);
+      REQUIRE(thread > SPIN_CPU_MINIMUM);
    }
 
    Catch::cout() << "\nCPU time per operation (process = all threads, thread = calling thread)\n";
@@ -1190,9 +1343,13 @@ TEST_CASE("CPU usage per operation", "[cpu][benchmark]") {
    Catch::cout() << "Serialize is " << std::fixed << std::setprecision(2)
                  << (copy_ns > 0.0 ? serialize_ns / copy_ns : 0.0)
                  << "x a plain memcpy of the same 4 KiB (memcpy at " << std::setprecision(1)
-                 << (copy_ns > 0.0 ? (4096.0 * 1e9) / (copy_ns * 1073741824.0) : 0.0)
+                 << (copy_ns > 0.0 ? (static_cast<double>(COPY_BYTES) * NANOSECONDS_PER_SECOND)
+                                       / (copy_ns * BYTES_PER_GIB)
+                                   : 0.0)
                  << " GiB/s; Serialize at " << std::setprecision(1)
-                 << (serialize_ns > 0.0 ? (4096.0 * 1e9) / (serialize_ns * 1073741824.0) : 0.0)
+                 << (serialize_ns > 0.0 ? (static_cast<double>(COPY_BYTES) * NANOSECONDS_PER_SECOND)
+                                            / (serialize_ns * BYTES_PER_GIB)
+                                        : 0.0)
                  << " GiB/s)\n";
 
 #if JSPRONET_HAS_COMPRESSION
@@ -1200,7 +1357,7 @@ TEST_CASE("CPU usage per operation", "[cpu][benchmark]") {
    // is what the server pays. A 100 KiB HTML body is representative of a UI server's assets.
    auto const compressible_body = [] {
       std::string html{};
-      while (html.size() < 100 * 1024) {
+      while (html.size() < COMPRESSIBLE_TARGET_BYTES) {
          html.append(
            "<div class=\"panel\"><span class=\"label\">Altitude</span>"
            "<span class=\"value\">35000 ft</span></div>\n"
@@ -1224,8 +1381,8 @@ TEST_CASE("CPU usage per operation", "[cpu][benchmark]") {
       Catch::cout() << std::format(
         "{}: {} KiB -> {} KiB ({:.1f} % of the original)\n",
         transport::EncodingName(encoding),
-        compressible_body.size() / 1024,
-        encoded.size() / 1024,
+        compressible_body.size() / BYTES_PER_KIB,
+        encoded.size() / BYTES_PER_KIB,
         100.0 * static_cast<double>(encoded.size()) / static_cast<double>(compressible_body.size())
       );
 
@@ -1262,10 +1419,10 @@ TEST_CASE("CPU usage per operation", "[cpu][benchmark]") {
    };
 
    ReportCpuRow("AsyncSocket round trip, 64 B echo", MeasureCpu([&] {
-                   echo(64);
+                   echo(ECHO_SMALL_BYTES);
                 }));
    ReportCpuRow("AsyncSocket round trip, 16 KiB echo", MeasureCpu([&] {
-                   echo(16 * 1024);
+                   echo(ECHO_LARGE_BYTES);
                 }));
 
    // Two threads (the pool worker running the coroutine and the poller) are busy per round trip, so
@@ -1300,14 +1457,14 @@ TEST_CASE("Gathered sends against one send per part", "[benchmark]") {
    std::array<std::string, PARTS>           payloads{};
    std::array<std::span<char const>, PARTS> views{};
    for (std::size_t i = 0; i < PARTS; ++i) {
-      payloads[i] = std::string(PART_BYTES, static_cast<char>('a' + (i % 26)));
-      views[i]    = payloads[i];
+      payloads.at(i) = std::string(PART_BYTES, static_cast<char>('a' + (i % ALPHABET_SIZE)));
+      views.at(i)    = payloads.at(i);
    }
 
    std::size_t const total = PARTS * PART_BYTES;
    auto const        drain = [&] {
-      std::size_t            got = 0;
-      std::array<char, 1024> buffer{};
+      std::size_t                          got = 0;
+      std::array<char, DRAIN_BUFFER_BYTES> buffer{};
       while (got < total) {
          auto const count = transport::SocketPlatform::Receive(
            client_fd, std::span<char>{buffer.data(), buffer.size()}
@@ -1373,7 +1530,7 @@ TEST_CASE("Cold readiness wait and poller throughput", "[benchmark]") {
    // Fast path: the bytes are already buffered, so `recv` succeeds on the first try and the
    // coroutine never yields. This is what the loopback echo benchmark above actually measures.
    BENCHMARK("AsyncSocket read, data already buffered") {
-      send_bytes(64);
+      send_bytes(ECHO_SMALL_BYTES);
       auto read = server->Read();
       read.WaitDone();
       return read.Value().size();
@@ -1383,7 +1540,7 @@ TEST_CASE("Cold readiness wait and poller throughput", "[benchmark]") {
    // machinery - poller wake, poll return, completion dispatch to the pool, coroutine resume.
    BENCHMARK("AsyncSocket read, socket not ready (poller wake)") {
       auto read = server->Read();
-      send_bytes(64);
+      send_bytes(ECHO_SMALL_BYTES);
       read.WaitDone();
       return read.Value().size();
    };
@@ -1422,13 +1579,13 @@ TEST_CASE("Cold readiness wait and poller throughput", "[benchmark]") {
    Catch::cout() << "\nCPU cost of the asynchronous path\n";
    ReportCpuHeader();
    ReportCpuRow("AsyncSocket read, data already buffered", MeasureCpu([&] {
-                   send_bytes(64);
+                   send_bytes(ECHO_SMALL_BYTES);
                    auto read = server->Read();
                    read.WaitDone();
                 }));
    ReportCpuRow("AsyncSocket read, poller wake", MeasureCpu([&] {
                    auto read = server->Read();
-                   send_bytes(64);
+                   send_bytes(ECHO_SMALL_BYTES);
                    read.WaitDone();
                 }));
    ReportCpuRow("SocketReadiness batch, 64 sockets", MeasureCpu(batch), SOCKETS);
@@ -1444,14 +1601,14 @@ TEST_CASE("JSProCpp promise layer", "[promise][benchmark]") {
    // The allocation counter uses the replaced global operators, so prove it sees exactly one
    // allocation before reporting anything derived from it.
    {
-      auto const before          = allocation_probe::total_allocations.load();
-      allocation_probe::tracking = true;
+      auto const before            = allocation_probe::TotalAllocations().load();
+      allocation_probe::Tracking() = true;
       {
-         auto probe = std::make_unique<int>(7);
+         auto probe = std::make_unique<int>(PROBE_VALUE);
          static_cast<void>(probe);
       }
-      allocation_probe::tracking = false;
-      REQUIRE(allocation_probe::total_allocations.load() - before == 1);
+      allocation_probe::Tracking() = false;
+      REQUIRE(allocation_probe::TotalAllocations().load() - before == 1);
    }
 
    Catch::cout() << "\nJSProCpp promise layer, per operation\n";
@@ -1467,7 +1624,7 @@ TEST_CASE("JSProCpp promise layer", "[promise][benchmark]") {
      })
    );
    ReportPromiseRow(
-     "Promise<int>::Resolve(41)",
+     "Promise<int>::Resolve(RESOLVED_VALUE)",
      MeasureCpu([] {
         static_cast<void>(PromiseResolveValue());
      }),

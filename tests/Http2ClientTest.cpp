@@ -43,7 +43,10 @@ SOFTWARE.
 
 #   include <catch2/catch_test_macros.hpp>
 
+#   include <array>
+#   include <bit>
 #   include <chrono>
+#   include <cstddef>
 #   include <cstdint>
 #   include <functional>
 #   include <memory>
@@ -68,10 +71,74 @@ namespace {
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 
+constexpr std::chrono::milliseconds WAIT_BUDGET{5'000};
+constexpr std::chrono::milliseconds CONNECT_TIMEOUT{2'000};
+constexpr std::chrono::milliseconds HEADER_WAIT_BUDGET{2'000};
+constexpr std::chrono::milliseconds DRAIN_WAIT_BUDGET{500};
+constexpr std::chrono::milliseconds CLOSE_SLEEP_SHORT{20};
+constexpr std::chrono::milliseconds CLOSE_SLEEP_LONG{50};
+constexpr std::size_t               LARGE_RESPONSE_BYTES            = 8192;
+constexpr std::size_t               SMALL_BODY_LIMIT                = 1024;
+constexpr std::size_t               RAW_CHUNK_BYTES                 = 4096;
+constexpr std::size_t               CLIENT_PREFACE_PLUS_FRAME_BYTES = 45;
+constexpr int                       RAW_SEND_ATTEMPTS               = 5000;
+constexpr int                       RAW_ACCEPT_ATTEMPTS             = 5000;
+
+constexpr std::size_t   H2_FRAME_HEADER_BYTES    = 9;
+constexpr std::size_t   H2_FRAME_LENGTH_BYTES    = 3;
+constexpr std::size_t   H2_FRAME_STREAM_ID_BYTES = 4;
+constexpr std::uint8_t  H2_FLAG_END_STREAM       = 0x4;
+constexpr std::uint8_t  H2_FLAG_END_HEADERS      = 0x1;
+constexpr std::uint8_t  H2_DATA_FLAG_END_STREAM  = 0x1;
+constexpr std::uint8_t  H2_HEADERS_END_RESPONSE  = 0x5;
+constexpr std::uint8_t  H2_RST_STREAM_TYPE       = 0x3;
+constexpr std::uint8_t  H2_GOAWAY_TYPE           = 0x7;
+constexpr std::uint8_t  H2_TYPE_SETTINGS         = 0x4;
+constexpr std::uint8_t  H2_TYPE_HEADERS          = 0x1;
+constexpr std::uint8_t  H2_TYPE_DATA             = 0x0;
+constexpr std::uint32_t H2_RST_STREAM_CANCEL     = 8;
+
+// Static table indexes used by the raw response headers: `:status: 200` and `:status: 404`.
+constexpr std::string_view H2_STATUS_200{"\x88", 1};
+constexpr std::uint8_t     H2_STATUS_100_HUFFMAN_LENGTH = 5;
+constexpr std::size_t      H2_STATUS_100_BYTES          = 5;
+constexpr std::size_t      H2_GOAWAY_PAYLOAD_BYTES      = 8;
+constexpr std::uint8_t     H2_GOAWAY_LAST_STREAM        = 1;
+constexpr std::size_t      H2_RST_PAYLOAD_BYTES         = 4;
+constexpr std::uint8_t     H2_STATUS_100_LENGTH         = 5;
+constexpr std::uint8_t     H2_HEADER_FIELD_LENGTH_100   = 100;
+constexpr std::size_t      H2_HEADER_VALUE_REPEAT       = 100;
+constexpr std::size_t      H2_SMALL_HEADER_LIMIT        = 32;
+constexpr std::uint32_t    H2_STREAM_ID_MASK            = 0x7fffffffU;
+constexpr std::uint32_t    BYTE_MASK                    = 0xffU;
+constexpr unsigned         BITS_PER_BYTE                = 8;
+constexpr std::size_t      H2_SETTINGS_FRAME_BYTES      = 9;
+constexpr std::array<char, H2_SETTINGS_FRAME_BYTES>
+  SETTINGS{'\0', '\0', '\0', '\x04', '\0', '\0', '\0', '\0', '\0'};
+
+/** @brief Write a big-endian unsigned value of @p BYTES bytes. */
+template <std::size_t BYTES>
+std::string
+BigEndian(std::uint32_t value) {
+   std::string out{};
+   for (std::size_t i = 0; i < BYTES; ++i) {
+      auto const shift = static_cast<unsigned>(BITS_PER_BYTE * (BYTES - 1 - i));
+      out.push_back(static_cast<char>((value >> shift) & BYTE_MASK));
+   }
+   return out;
+}
+
+/** @brief View an IPv4 socket address as the generic `sockaddr` the socket API takes. */
+sockaddr*
+SockAddr(sockaddr_in& address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(&address);
+   return std::bit_cast<sockaddr*>(raw);
+}
+
 template <typename T>
 T
 ValueOf(Promise<T>& promise) {
-   auto const deadline = Clock::now() + 5000ms;
+   auto const deadline = Clock::now() + WAIT_BUDGET;
    while (!promise.Done() && Clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
    }
@@ -85,7 +152,7 @@ ValueOf(Promise<T>& promise) {
 template <typename T>
 transport::TransportError
 ErrorOf(Promise<T>& promise) {
-   auto const deadline = Clock::now() + 5000ms;
+   auto const deadline = Clock::now() + WAIT_BUDGET;
    while (!promise.Done() && Clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
    }
@@ -99,11 +166,30 @@ ErrorOf(Promise<T>& promise) {
 }
 
 struct ServerGuard {
-   transport::Server&   server_;
-   Promise<void> const& running_;
+   transport::Server*   server_;
+   Promise<void> const* running_;
+
+   ServerGuard(transport::Server& server, Promise<void> const& running) noexcept
+      : server_{&server}
+      , running_{&running} {}
+
+   ServerGuard(ServerGuard const&)            = delete;
+   ServerGuard& operator=(ServerGuard const&) = delete;
+   ServerGuard(ServerGuard&&)                 = delete;
+   ServerGuard& operator=(ServerGuard&&)      = delete;
+
    ~ServerGuard() {
-      server_.Stop();
-      running_.WaitDone();
+      try {
+         if (server_ != nullptr) {
+            server_->Stop();
+         }
+         if (running_ != nullptr) {
+            running_->WaitDone();
+         }
+      } catch (...) {
+         // The guard runs during stack unwinding; a shutdown failure must not terminate the test.
+         static_cast<void>(0);
+      }
    }
 };
 
@@ -128,7 +214,7 @@ public:
       );
    }
 
-   bool Secured() const noexcept override { return true; }
+   [[nodiscard]] bool Secured() const noexcept override { return true; }
 
    std::string ServerName() const {
       std::scoped_lock lock{mutex_};
@@ -256,7 +342,9 @@ TEST_CASE("HttpClient rejects an HTTP/2 response past the body limit", "[http2]"
 
    auto server = transport::Server::Create(config);
    server->OnRequest([](transport::Server::Request const&) {
-      return transport::HttpResponse::Text(transport::Status::OK, std::string(8192, 'x'));
+      return transport::HttpResponse::Text(
+        transport::Status::OK, std::string(LARGE_RESPONSE_BYTES, 'x')
+      );
    });
 
    auto const  running = server->Run();
@@ -265,7 +353,7 @@ TEST_CASE("HttpClient rejects an HTTP/2 response past the body limit", "[http2]"
    Pool<true, 2>              pool{"http2 client limit test"};
    transport::SocketReadiness readiness{pool};
    auto                       client_config = H2Config();
-   client_config.limits_.body_bytes_        = 1024;
+   client_config.limits_.body_bytes_        = SMALL_BODY_LIMIT;
    client_config.enable_compression_        = false;
    transport::HttpClient client{readiness, client_config};
 
@@ -280,28 +368,23 @@ namespace {
 
 std::string
 H2Frame(std::uint8_t type, std::uint8_t flags, std::uint32_t stream, std::string payload) {
-   std::string result;
-   result.reserve(9 + payload.size());
+   std::string result{};
+   result.reserve(H2_FRAME_HEADER_BYTES + payload.size());
    auto const length = static_cast<std::uint32_t>(payload.size());
-   result.push_back(static_cast<char>((length >> 16) & 0xff));
-   result.push_back(static_cast<char>((length >> 8) & 0xff));
-   result.push_back(static_cast<char>(length & 0xff));
+   result += BigEndian<H2_FRAME_LENGTH_BYTES>(length);
    result.push_back(static_cast<char>(type));
    result.push_back(static_cast<char>(flags));
-   for (int shift = 24; shift >= 0; shift -= 8) {
-      result.push_back(static_cast<char>((stream >> shift) & 0xff));
-   }
+   result += BigEndian<H2_FRAME_STREAM_ID_BYTES>(stream & H2_STREAM_ID_MASK);
    result.append(payload);
    return result;
 }
 
 void
 RawSendAll(transport::NativeSocket socket, std::string const& data) {
-   std::size_t sent = 0;
-   for (int attempt = 0; attempt < 5000 && sent < data.size(); ++attempt) {
-      auto const count = transport::SocketPlatform::Send(
-        socket, std::span<char const>{data.data() + sent, data.size() - sent}
-      );
+   std::size_t sent  = 0;
+   auto const  bytes = std::span{data};
+   for (int attempt = 0; attempt < RAW_SEND_ATTEMPTS && sent < bytes.size(); ++attempt) {
+      auto const count = transport::SocketPlatform::Send(socket, bytes.subspan(sent));
       if (count > 0) {
          sent += static_cast<std::size_t>(count);
       } else {
@@ -312,19 +395,19 @@ RawSendAll(transport::NativeSocket socket, std::string const& data) {
 
 void
 WaitForClientHeaders(transport::NativeSocket socket) {
-   std::string buffer;
-   char        chunk[4096];
-   auto const  deadline = Clock::now() + 2s;
+   std::string                       buffer{};
+   std::array<char, RAW_CHUNK_BYTES> chunk{};
+   auto const                        deadline = Clock::now() + HEADER_WAIT_BUDGET;
    while (Clock::now() < deadline) {
-      auto const count = recv(socket, chunk, sizeof(chunk), 0);
+      auto const count = recv(socket, chunk.data(), static_cast<int>(chunk.size()), 0);
       if (count > 0) {
-         buffer.append(chunk, static_cast<std::size_t>(count));
-         if (buffer.size() >= 45) {
+         buffer.append(chunk.data(), static_cast<std::size_t>(count));
+         if (buffer.size() >= CLIENT_PREFACE_PLUS_FRAME_BYTES) {
             return;
          }
-      } else if (count == 0) {
-         return;
-      } else if (!transport::SocketPlatform::WouldBlock(transport::SocketPlatform::LastError())) {
+      } else if (
+        count == 0 || !transport::SocketPlatform::WouldBlock(transport::SocketPlatform::LastError())
+      ) {
          return;
       } else {
          std::this_thread::sleep_for(1ms);
@@ -334,10 +417,10 @@ WaitForClientHeaders(transport::NativeSocket socket) {
 
 void
 WaitForSocketDrain(transport::NativeSocket socket) {
-   char       chunk[4096];
-   auto const deadline = Clock::now() + 500ms;
+   std::array<char, RAW_CHUNK_BYTES> chunk{};
+   auto const                        deadline = Clock::now() + DRAIN_WAIT_BUDGET;
    while (Clock::now() < deadline) {
-      auto const count = recv(socket, chunk, sizeof(chunk), 0);
+      auto const count = recv(socket, chunk.data(), static_cast<int>(chunk.size()), 0);
       if (count > 0) {
          continue;
       }
@@ -352,19 +435,19 @@ WaitForSocketDrain(transport::NativeSocket socket) {
 
 class RawH2Server {
 public:
-   explicit RawH2Server(std::function<void(transport::NativeSocket)> handler) {
-      listener_ = transport::SocketPlatform::Listen(0);
+   explicit RawH2Server(std::function<void(transport::NativeSocket)> handler)
+      : listener_{transport::SocketPlatform::Listen(0)} {
       sockaddr_in address{};
 #   ifdef _WIN32
       int length = sizeof(address);
 #   else
       socklen_t length = sizeof(address);
 #   endif
-      REQUIRE(getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+      REQUIRE(getsockname(listener_, SockAddr(address), &length) == 0);
       port_   = ntohs(address.sin_port);
       thread_ = std::thread{[this, handler = std::move(handler)] {
          transport::NativeSocket client = transport::SocketPlatform::INVALID;
-         for (int attempt = 0; attempt < 5000; ++attempt) {
+         for (int attempt = 0; attempt < RAW_ACCEPT_ATTEMPTS; ++attempt) {
             if (transport::SocketPlatform::Valid(client)) {
                break;
             }
@@ -382,13 +465,18 @@ public:
       }};
    }
 
+   RawH2Server(RawH2Server const&)            = delete;
+   RawH2Server& operator=(RawH2Server const&) = delete;
+   RawH2Server(RawH2Server&&)                 = delete;
+   RawH2Server& operator=(RawH2Server&&)      = delete;
+
    ~RawH2Server() {
       if (thread_.joinable()) {
          thread_.join();
       }
    }
 
-   std::uint16_t Port() const noexcept { return port_; }
+   [[nodiscard]] std::uint16_t Port() const noexcept { return port_; }
 
 private:
    transport::NativeSocket listener_{transport::SocketPlatform::INVALID};
@@ -398,7 +486,8 @@ private:
 
 transport::NativeSocket
 ConnectRaw(transport::SocketReadiness& readiness, std::uint16_t port) {
-   auto connecting = transport::TcpConnector::Connect(readiness, "127.0.0.1", port, 2000ms);
+   auto connecting =
+     transport::TcpConnector::Connect(readiness, "127.0.0.1", port, CONNECT_TIMEOUT);
    return ValueOf(connecting);
 }
 
@@ -422,23 +511,21 @@ TEST_CASE("Http2ClientConnection handles status changes, stream errors and shutd
    Pool<true, 2>              pool{"http2 client raw test"};
    transport::SocketReadiness readiness{pool};
 
-   std::string const SETTINGS{"\x00\x00\x00\x04\x00\x00\x00\x00\x00", 9};
-
    SECTION("interim 100 response then final response") {
       RawH2Server server{[&](transport::NativeSocket socket) {
          WaitForClientHeaders(socket);
-         std::string out{SETTINGS};
+         std::string out{SETTINGS.data(), SETTINGS.size()};
          out += H2Frame(
-           1,
-           0x4,
+           H2_TYPE_HEADERS,
+           H2_FLAG_END_HEADERS,
            1,
            std::string{
              "\x08\x03"
              "100",
-             5
+             H2_STATUS_100_BYTES
            }
          );
-         out += H2Frame(1, 0x5, 1, std::string{"\x88", 1});
+         out += H2Frame(H2_TYPE_HEADERS, H2_HEADERS_END_RESPONSE, 1, std::string{H2_STATUS_200});
          RawSendAll(socket, out);
          WaitForSocketDrain(socket);
       }};
@@ -455,15 +542,15 @@ TEST_CASE("Http2ClientConnection handles status changes, stream errors and shutd
    SECTION("invalid status value rejects the stream") {
       RawH2Server server{[&](transport::NativeSocket socket) {
          WaitForClientHeaders(socket);
-         std::string out{SETTINGS};
+         std::string out{SETTINGS.data(), SETTINGS.size()};
          out += H2Frame(
-           1,
-           0x5,
+           H2_TYPE_HEADERS,
+           H2_HEADERS_END_RESPONSE,
            1,
            std::string{
              "\x08\x03"
              "abc",
-             5
+             H2_STATUS_100_BYTES
            }
          );
          RawSendAll(socket, out);
@@ -481,18 +568,19 @@ TEST_CASE("Http2ClientConnection handles status changes, stream errors and shutd
    SECTION("GOAWAY and RST_STREAM reject the stream") {
       RawH2Server server{[&](transport::NativeSocket socket) {
          WaitForClientHeaders(socket);
-         std::string out{SETTINGS};
+         std::string out{SETTINGS.data(), SETTINGS.size()};
          out += H2Frame(
-           7,
+           H2_GOAWAY_TYPE,
            0,
            0,
            std::string{
              "\x00\x00\x00\x01"
              "\x00\x00\x00\x00",
-             8
+             H2_GOAWAY_PAYLOAD_BYTES
            }
          );
-         out += H2Frame(3, 0, 1, std::string{"\x00\x00\x00\x08", 4});
+         out +=
+           H2Frame(H2_RST_STREAM_TYPE, 0, 1, std::string{"\x00\x00\x00\x08", H2_RST_PAYLOAD_BYTES});
          RawSendAll(socket, out);
          WaitForSocketDrain(socket);
       }};
@@ -509,7 +597,7 @@ TEST_CASE("Http2ClientConnection handles status changes, stream errors and shutd
    SECTION("abrupt connection close rejects pending requests") {
       RawH2Server server{[&](transport::NativeSocket socket) {
          WaitForClientHeaders(socket);
-         std::this_thread::sleep_for(20ms);
+         std::this_thread::sleep_for(CLOSE_SLEEP_SHORT);
       }};
       auto        connection =
         transport::Http2ClientConnection::Create(OpenH2Socket(readiness, server.Port()));
@@ -522,7 +610,7 @@ TEST_CASE("Http2ClientConnection handles status changes, stream errors and shutd
    SECTION("request on a closed connection is refused") {
       RawH2Server server{[&](transport::NativeSocket socket) {
          WaitForClientHeaders(socket);
-         std::this_thread::sleep_for(50ms);
+         std::this_thread::sleep_for(CLOSE_SLEEP_LONG);
       }};
       auto        connection =
         transport::Http2ClientConnection::Create(OpenH2Socket(readiness, server.Port()));
@@ -536,19 +624,19 @@ TEST_CASE("Http2ClientConnection handles status changes, stream errors and shutd
    SECTION("response headers past the limit reject the stream") {
       RawH2Server       server{[&](transport::NativeSocket socket) {
          WaitForClientHeaders(socket);
-         std::string payload{"\x88", 1};
+         std::string payload{H2_STATUS_200};
          payload.push_back('\x00');
-         payload.push_back(5);
+         payload.push_back(H2_STATUS_100_LENGTH);
          payload.append("x-big");
-         payload.push_back(100);
-         payload.append(100, 'a');
-         std::string out{SETTINGS};
-         out += H2Frame(1, 0x5, 1, std::move(payload));
+         payload.push_back(H2_HEADER_FIELD_LENGTH_100);
+         payload.append(H2_HEADER_VALUE_REPEAT, 'a');
+         std::string out{SETTINGS.data(), SETTINGS.size()};
+         out += H2Frame(H2_TYPE_HEADERS, H2_HEADERS_END_RESPONSE, 1, std::move(payload));
          RawSendAll(socket, out);
          WaitForSocketDrain(socket);
       }};
       transport::Limits limits{};
-      limits.header_bytes_ = 32;
+      limits.header_bytes_ = H2_SMALL_HEADER_LIMIT;
       auto connection      = transport::Http2ClientConnection::Create(
         OpenH2Socket(readiness, server.Port()), limits, transport::Timeouts::Default()
       );
@@ -565,8 +653,8 @@ TEST_CASE("Http2ClientConnection handles status changes, stream errors and shutd
    SECTION("unknown method tokens, empty methods and invalid headers") {
       RawH2Server server{[&](transport::NativeSocket socket) {
          WaitForClientHeaders(socket);
-         std::string out{SETTINGS};
-         out += H2Frame(1, 0x5, 1, std::string{"\x88", 1});
+         std::string out{SETTINGS.data(), SETTINGS.size()};
+         out += H2Frame(H2_TYPE_HEADERS, H2_HEADERS_END_RESPONSE, 1, std::string{H2_STATUS_200});
          RawSendAll(socket, out);
          WaitForSocketDrain(socket);
       }};
@@ -592,12 +680,11 @@ TEST_CASE("Http2ClientConnection handles status changes, stream errors and shutd
 TEST_CASE("Http2ClientConnection treats an empty raw method as GET", "[http2]") {
    Pool<true, 2>              pool{"http2 client empty method test"};
    transport::SocketReadiness readiness{pool};
-   std::string const          SETTINGS{"\x00\x00\x00\x04\x00\x00\x00\x00\x00", 9};
 
    RawH2Server server{[&](transport::NativeSocket socket) {
       WaitForClientHeaders(socket);
-      std::string out{SETTINGS};
-      out += H2Frame(1, 0x5, 1, std::string{"\x88", 1});
+      std::string out{SETTINGS.data(), SETTINGS.size()};
+      out += H2Frame(H2_TYPE_HEADERS, H2_HEADERS_END_RESPONSE, 1, std::string{H2_STATUS_200});
       RawSendAll(socket, out);
       WaitForSocketDrain(socket);
    }};

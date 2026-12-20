@@ -39,29 +39,34 @@ public:
     * @param active Flag for the requested operation.
     */
    Operation(AsyncSocket& socket, bool& active)
-      : socket_(socket)
-      , active_(active) {
-      std::scoped_lock lock{socket_.mutex_};
+      : socket_(&socket)
+      , active_(&active) {
+      std::scoped_lock lock{socket_->mutex_};
 
-      if (socket_.stopped_) {
+      if (socket_->stopped_) {
          throw std::runtime_error("Socket is stopped");
       }
 
-      if (active_) {
+      if (*active_) {
          throw std::logic_error("A socket operation is already in progress");
       }
 
-      active_ = true;
+      *active_ = true;
    }
    /** @brief Release the reserved operation slot. */
    ~Operation() {
-      std::scoped_lock lock{socket_.mutex_};
-      active_ = false;
+      std::scoped_lock lock{socket_->mutex_};
+      *active_ = false;
    }
 
+   Operation(Operation const&)            = delete;
+   Operation& operator=(Operation const&) = delete;
+   Operation(Operation&&)                 = delete;
+   Operation& operator=(Operation&&)      = delete;
+
 private:
-   AsyncSocket& socket_;
-   bool&        active_;
+   AsyncSocket* socket_;
+   bool*        active_;
 };
 
 std::shared_ptr<AsyncSocket>

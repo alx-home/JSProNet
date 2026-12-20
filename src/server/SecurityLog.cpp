@@ -62,8 +62,11 @@ RotatingLogSink::RotatingLogSink(std::string path, std::size_t max_bytes, std::s
    file_.open(path_, std::ios::app | std::ios::binary);
    healthy_ = file_.is_open();
    if (healthy_) {
-      auto const existing = std::filesystem::file_size(path_, error);
-      size_               = error ? 0 : static_cast<std::size_t>(existing);
+      // The stream is already open in append mode, so seeking to the end reports the existing
+      // size without a second file-system query.
+      file_.seekp(0, std::ios::end);
+      auto const existing = file_.tellp();
+      size_               = existing > 0 ? static_cast<std::size_t>(existing) : 0;
    }
 }
 
