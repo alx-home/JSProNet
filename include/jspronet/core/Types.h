@@ -25,11 +25,21 @@ SOFTWARE.
 #pragma once
 
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 
 namespace transport {
+
+/** @brief Numeric layout of HTTP status codes: classes are groups of one hundred. */
+constexpr std::uint16_t STATUS_CODE_MIN      = 100;
+constexpr std::uint16_t STATUS_CODE_MAX      = 599;
+constexpr unsigned      STATUS_CLASS_DIVISOR = 100;
+/** @brief Digit count of an HTTP status code on the wire. */
+constexpr std::size_t STATUS_CODE_DIGITS = 3;
 
 /**
  * @brief HTTP status code.
@@ -262,7 +272,7 @@ ReasonPhrase(Status status) noexcept {
  */
 [[nodiscard]] constexpr unsigned
 StatusClass(Status status) noexcept {
-   return ToCode(status) / 100;
+   return ToCode(status) / STATUS_CLASS_DIVISOR;
 }
 
 /**
@@ -290,134 +300,134 @@ IsBodyless(Status status) noexcept {
  */
 [[nodiscard]] constexpr std::optional<Status>
 FromCode(std::uint16_t code) noexcept {
-   if (code < 100 || code > 599) {
+   if (code < STATUS_CODE_MIN || code > STATUS_CODE_MAX) {
       return std::nullopt;
    }
 
    switch (code) {
-      case 100:
+      case ToCode(Status::CONTINUE):
          return Status::CONTINUE;
-      case 101:
+      case ToCode(Status::SWITCHING_PROTOCOLS):
          return Status::SWITCHING_PROTOCOLS;
-      case 102:
+      case ToCode(Status::PROCESSING):
          return Status::PROCESSING;
-      case 103:
+      case ToCode(Status::EARLY_HINTS):
          return Status::EARLY_HINTS;
-      case 200:
+      case ToCode(Status::OK):
          return Status::OK;
-      case 201:
+      case ToCode(Status::CREATED):
          return Status::CREATED;
-      case 202:
+      case ToCode(Status::ACCEPTED):
          return Status::ACCEPTED;
-      case 203:
+      case ToCode(Status::NON_AUTHORITATIVE_INFORMATION):
          return Status::NON_AUTHORITATIVE_INFORMATION;
-      case 204:
+      case ToCode(Status::NO_CONTENT):
          return Status::NO_CONTENT;
-      case 205:
+      case ToCode(Status::RESET_CONTENT):
          return Status::RESET_CONTENT;
-      case 206:
+      case ToCode(Status::PARTIAL_CONTENT):
          return Status::PARTIAL_CONTENT;
-      case 207:
+      case ToCode(Status::MULTI_STATUS):
          return Status::MULTI_STATUS;
-      case 208:
+      case ToCode(Status::ALREADY_REPORTED):
          return Status::ALREADY_REPORTED;
-      case 226:
+      case ToCode(Status::IM_USED):
          return Status::IM_USED;
-      case 300:
+      case ToCode(Status::MULTIPLE_CHOICES):
          return Status::MULTIPLE_CHOICES;
-      case 301:
+      case ToCode(Status::MOVED_PERMANENTLY):
          return Status::MOVED_PERMANENTLY;
-      case 302:
+      case ToCode(Status::FOUND):
          return Status::FOUND;
-      case 303:
+      case ToCode(Status::SEE_OTHER):
          return Status::SEE_OTHER;
-      case 304:
+      case ToCode(Status::NOT_MODIFIED):
          return Status::NOT_MODIFIED;
-      case 305:
+      case ToCode(Status::USE_PROXY):
          return Status::USE_PROXY;
-      case 307:
+      case ToCode(Status::TEMPORARY_REDIRECT):
          return Status::TEMPORARY_REDIRECT;
-      case 308:
+      case ToCode(Status::PERMANENT_REDIRECT):
          return Status::PERMANENT_REDIRECT;
-      case 400:
+      case ToCode(Status::BAD_REQUEST):
          return Status::BAD_REQUEST;
-      case 401:
+      case ToCode(Status::UNAUTHORIZED):
          return Status::UNAUTHORIZED;
-      case 402:
+      case ToCode(Status::PAYMENT_REQUIRED):
          return Status::PAYMENT_REQUIRED;
-      case 403:
+      case ToCode(Status::FORBIDDEN):
          return Status::FORBIDDEN;
-      case 404:
+      case ToCode(Status::NOT_FOUND):
          return Status::NOT_FOUND;
-      case 405:
+      case ToCode(Status::METHOD_NOT_ALLOWED):
          return Status::METHOD_NOT_ALLOWED;
-      case 406:
+      case ToCode(Status::NOT_ACCEPTABLE):
          return Status::NOT_ACCEPTABLE;
-      case 407:
+      case ToCode(Status::PROXY_AUTHENTICATION_REQUIRED):
          return Status::PROXY_AUTHENTICATION_REQUIRED;
-      case 408:
+      case ToCode(Status::REQUEST_TIMEOUT):
          return Status::REQUEST_TIMEOUT;
-      case 409:
+      case ToCode(Status::CONFLICT):
          return Status::CONFLICT;
-      case 410:
+      case ToCode(Status::GONE):
          return Status::GONE;
-      case 411:
+      case ToCode(Status::LENGTH_REQUIRED):
          return Status::LENGTH_REQUIRED;
-      case 412:
+      case ToCode(Status::PRECONDITION_FAILED):
          return Status::PRECONDITION_FAILED;
-      case 413:
+      case ToCode(Status::CONTENT_TOO_LARGE):
          return Status::CONTENT_TOO_LARGE;
-      case 414:
+      case ToCode(Status::URI_TOO_LONG):
          return Status::URI_TOO_LONG;
-      case 415:
+      case ToCode(Status::UNSUPPORTED_MEDIA_TYPE):
          return Status::UNSUPPORTED_MEDIA_TYPE;
-      case 416:
+      case ToCode(Status::RANGE_NOT_SATISFIABLE):
          return Status::RANGE_NOT_SATISFIABLE;
-      case 417:
+      case ToCode(Status::EXPECTATION_FAILED):
          return Status::EXPECTATION_FAILED;
-      case 418:
+      case ToCode(Status::IM_A_TEAPOT):
          return Status::IM_A_TEAPOT;
-      case 421:
+      case ToCode(Status::MISDIRECTED_REQUEST):
          return Status::MISDIRECTED_REQUEST;
-      case 422:
+      case ToCode(Status::UNPROCESSABLE_CONTENT):
          return Status::UNPROCESSABLE_CONTENT;
-      case 423:
+      case ToCode(Status::LOCKED):
          return Status::LOCKED;
-      case 424:
+      case ToCode(Status::FAILED_DEPENDENCY):
          return Status::FAILED_DEPENDENCY;
-      case 425:
+      case ToCode(Status::TOO_EARLY):
          return Status::TOO_EARLY;
-      case 426:
+      case ToCode(Status::UPGRADE_REQUIRED):
          return Status::UPGRADE_REQUIRED;
-      case 428:
+      case ToCode(Status::PRECONDITION_REQUIRED):
          return Status::PRECONDITION_REQUIRED;
-      case 429:
+      case ToCode(Status::TOO_MANY_REQUESTS):
          return Status::TOO_MANY_REQUESTS;
-      case 431:
+      case ToCode(Status::REQUEST_HEADER_FIELDS_TOO_LARGE):
          return Status::REQUEST_HEADER_FIELDS_TOO_LARGE;
-      case 451:
+      case ToCode(Status::UNAVAILABLE_FOR_LEGAL_REASONS):
          return Status::UNAVAILABLE_FOR_LEGAL_REASONS;
-      case 500:
+      case ToCode(Status::INTERNAL_SERVER_ERROR):
          return Status::INTERNAL_SERVER_ERROR;
-      case 501:
+      case ToCode(Status::NOT_IMPLEMENTED):
          return Status::NOT_IMPLEMENTED;
-      case 502:
+      case ToCode(Status::BAD_GATEWAY):
          return Status::BAD_GATEWAY;
-      case 503:
+      case ToCode(Status::SERVICE_UNAVAILABLE):
          return Status::SERVICE_UNAVAILABLE;
-      case 504:
+      case ToCode(Status::GATEWAY_TIMEOUT):
          return Status::GATEWAY_TIMEOUT;
-      case 505:
+      case ToCode(Status::HTTP_VERSION_NOT_SUPPORTED):
          return Status::HTTP_VERSION_NOT_SUPPORTED;
-      case 506:
+      case ToCode(Status::VARIANT_ALSO_NEGOTIATES):
          return Status::VARIANT_ALSO_NEGOTIATES;
-      case 507:
+      case ToCode(Status::INSUFFICIENT_STORAGE):
          return Status::INSUFFICIENT_STORAGE;
-      case 508:
+      case ToCode(Status::LOOP_DETECTED):
          return Status::LOOP_DETECTED;
-      case 510:
+      case ToCode(Status::NOT_EXTENDED):
          return Status::NOT_EXTENDED;
-      case 511:
+      case ToCode(Status::NETWORK_AUTHENTICATION_REQUIRED):
          return Status::NETWORK_AUTHENTICATION_REQUIRED;
       default:
          return std::nullopt;
@@ -433,14 +443,15 @@ FromCode(std::uint16_t code) noexcept {
  */
 [[nodiscard]] constexpr std::optional<std::uint16_t>
 ParseStatusCode(std::string_view text) noexcept {
-   if (text.size() < 3) {
+   if (text.size() < STATUS_CODE_DIGITS) {
       return std::nullopt;
    }
 
-   std::uint16_t code          = 0;
-   auto const    end           = text.data() + 3;
-   auto const [pointer, error] = std::from_chars(text.data(), end, code);
-   if (error != std::errc{} || pointer != end) {
+   std::uint16_t code   = 0;
+   auto const    digits = std::span{text}.first(STATUS_CODE_DIGITS);
+   auto const [pointer, error] =
+     std::from_chars(digits.data(), std::to_address(digits.end()), code);
+   if (error != std::errc{} || pointer != std::to_address(digits.end())) {
       return std::nullopt;
    }
 
@@ -767,7 +778,7 @@ EqualsAsciiNoCase(std::string_view left, std::string_view right) noexcept {
          return (value >= 'A' && value <= 'Z') ? static_cast<char>(value - 'A' + 'a') : value;
       };
 
-      if (lower(left[i]) != lower(right[i])) {
+      if (lower(left.at(i)) != lower(right.at(i))) {
          return false;
       }
    }

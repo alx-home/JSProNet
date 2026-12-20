@@ -27,6 +27,8 @@ SOFTWARE.
 #include <jspronet/websocket/WebSocketHandshake.h>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
+#include <array>
+#include <cstdint>
 #include <string>
 
 #if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
@@ -55,8 +57,8 @@ TEST_CASE(
    auto invalid = parser.Request();
    invalid.headers_.emplace_back("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
    REQUIRE_THROWS_AS(transport::WebSocketHandshake::Accept(invalid), std::runtime_error);
-   invalid                    = parser.Request();
-   invalid.headers_[3].second = "dGhlIHNhbXBsZSBub25jZR==";
+   invalid                       = parser.Request();
+   invalid.headers_.at(3).second = "dGhlIHNhbXBsZSBub25jZR==";
    REQUIRE_THROWS_AS(transport::WebSocketHandshake::Accept(invalid), std::runtime_error);
    invalid         = parser.Request();
    invalid.method_ = transport::Method::POST;
@@ -70,7 +72,7 @@ TEST_CASE("WebSocket framing handles fragmented input and control frames", "[tra
    REQUIRE(first.empty());
    auto const second = protocol.Feed(std::span<char const>{hello}.subspan(4));
    REQUIRE(second.size() == 1);
-   REQUIRE(second[0] == "hello");
+   REQUIRE(second.at(0) == "hello");
 
    auto const ping = "\x89\x81\x01\x02\x03\x04\x71"s;
    REQUIRE(protocol.Feed(std::span<char const>{ping}).empty());
@@ -120,29 +122,29 @@ TEST_CASE("WebSocket handshake rejects incomplete and invalid upgrades", "[trans
    SECTION("matching tokens in repeated headers") {
       request.headers_.emplace_back("Connection", "close");
       request.headers_.emplace_back("Upgrade", "h2c");
-      request.headers_[0].second = "\tserver.example.com ";
+      request.headers_.at(0).second = "\tserver.example.com ";
       REQUIRE(transport::WebSocketHandshake::Accept(request).starts_with("HTTP/1.1 101 "));
    }
    SECTION("case-insensitive header names must match fully") {
       request.headers_.emplace_back("hOst-extra", "ignored");
-      request.headers_[1].second = ", UPgrade, keep-alive";
-      request.headers_[2].second = " WebSocket\t";
+      request.headers_.at(1).second = ", UPgrade, keep-alive";
+      request.headers_.at(2).second = " WebSocket\t";
       REQUIRE(transport::WebSocketHandshake::Accept(request).starts_with("HTTP/1.1 101 "));
    }
    SECTION("connection header lacks upgrade token") {
-      request.headers_[1].second = "keep-alive, close";
+      request.headers_.at(1).second = "keep-alive, close";
       REQUIRE_THROWS_WITH(
         transport::WebSocketHandshake::Accept(request), "Incomplete WebSocket upgrade"
       );
    }
    SECTION("upgrade header lacks websocket token") {
-      request.headers_[2].second = "h2c";
+      request.headers_.at(2).second = "h2c";
       REQUIRE_THROWS_WITH(
         transport::WebSocketHandshake::Accept(request), "Incomplete WebSocket upgrade"
       );
    }
    SECTION("empty host") {
-      request.headers_[0].second = " \t";
+      request.headers_.at(0).second = " \t";
       REQUIRE_THROWS_WITH(
         transport::WebSocketHandshake::Accept(request), "Invalid WebSocket Host header"
       );
@@ -154,7 +156,7 @@ TEST_CASE("WebSocket handshake rejects incomplete and invalid upgrades", "[trans
       );
    }
    SECTION("unsupported version") {
-      request.headers_[4].second = "12";
+      request.headers_.at(4).second = "12";
       REQUIRE_THROWS_WITH(
         transport::WebSocketHandshake::Accept(request), "Invalid WebSocket version"
       );
@@ -166,11 +168,11 @@ TEST_CASE("WebSocket handshake rejects incomplete and invalid upgrades", "[trans
       );
    }
    SECTION("invalid base64 key") {
-      request.headers_[3].second = "!GhlIHNhbXBsZSBub25jZQ==";
+      request.headers_.at(3).second = "!GhlIHNhbXBsZSBub25jZQ==";
       REQUIRE_THROWS_WITH(transport::WebSocketHandshake::Accept(request), "Invalid WebSocket key");
    }
    SECTION("invalid key length") {
-      request.headers_[3].second = "short";
+      request.headers_.at(3).second = "short";
       REQUIRE_THROWS_WITH(transport::WebSocketHandshake::Accept(request), "Invalid WebSocket key");
    }
    SECTION("missing key") {
@@ -192,7 +194,7 @@ TEST_CASE("WebSocket handshake rejects incomplete and invalid upgrades", "[trans
       );
    }
    SECTION("invalid base64 padding") {
-      request.headers_[3].second = "dGhlIHNhbXBsZSBub25jZQ=A";
+      request.headers_.at(3).second = "dGhlIHNhbXBsZSBub25jZQ=A";
       REQUIRE_THROWS_WITH(transport::WebSocketHandshake::Accept(request), "Invalid WebSocket key");
    }
 }
@@ -246,7 +248,7 @@ TEST_CASE(
                                             "\x80\x83\x01\x02\x03\x04\x6d\x6e\x6c"s;
    auto const                   messages  = protocol.Feed(std::span<char const>{fragments});
    REQUIRE(messages.size() == 1);
-   REQUIRE(messages[0] == "hello");
+   REQUIRE(messages.at(0) == "hello");
 
    transport::WebSocketProtocol invalid;
    auto const                   malformed = "\x81\x81\x01\x02\x03\x04\xfe"s;
@@ -276,13 +278,13 @@ TEST_CASE("WebSocket framing reports the frame type of every message", "[transpo
 
    auto const messages = protocol.Feed(std::span<char const>{frames});
    REQUIRE(messages.size() == 2);
-   REQUIRE(messages[0] == "hi");
-   REQUIRE(messages[1] == "\x00\xff"s);
+   REQUIRE(messages.at(0) == "hi");
+   REQUIRE(messages.at(1) == "\x00\xff"s);
 
    auto const& types = protocol.MessageTypes();
    REQUIRE(types.size() == 2);
-   REQUIRE_FALSE(types[0]);
-   REQUIRE(types[1]);
+   REQUIRE_FALSE(types.at(0));
+   REQUIRE(types.at(1));
 
    // The flags describe the last call only, like `TakeOutput` describes the last `Feed`.
    REQUIRE(protocol.Feed(std::span<char const>{}).empty());
@@ -292,9 +294,11 @@ TEST_CASE("WebSocket framing reports the frame type of every message", "[transpo
 TEST_CASE("A binary message is queued as a binary frame", "[transport]") {
    // The outgoing side has to match: `QueueBinary` must produce opcode 0x2, and must not reject
    // bytes that are not valid UTF-8 - that is the whole point of the binary frame type.
-   for (auto const opcode : {std::uint8_t{0x81}, std::uint8_t{0x82}}) {
+   constexpr std::uint8_t TEXT_FRAME_OPCODE   = 0x81;
+   constexpr std::uint8_t BINARY_FRAME_OPCODE = 0x82;
+   for (auto const opcode : {TEXT_FRAME_OPCODE, BINARY_FRAME_OPCODE}) {
       transport::WebSocketProtocol protocol;
-      if (opcode == 0x81) {
+      if (opcode == TEXT_FRAME_OPCODE) {
          protocol.QueueText("x");
       } else {
          protocol.QueueBinary(std::string_view{"\x00\xff\xfe", 3});
@@ -302,7 +306,7 @@ TEST_CASE("A binary message is queued as a binary frame", "[transport]") {
 
       auto const frame = protocol.TakeOutput();
       REQUIRE_FALSE(frame.empty());
-      REQUIRE(static_cast<std::uint8_t>(frame[0]) == opcode);
+      REQUIRE(static_cast<std::uint8_t>(frame.at(0)) == opcode);
    }
 }
 TEST_CASE("WebSocket framing accepts binary data and reports peer closure", "[transport]") {
@@ -310,7 +314,7 @@ TEST_CASE("WebSocket framing accepts binary data and reports peer closure", "[tr
    auto const                   binary   = "\x82\x83\x01\x02\x03\x04\x01\xfd\x62"s;
    auto const                   messages = protocol.Feed(std::span<char const>{binary});
    REQUIRE(messages.size() == 1);
-   REQUIRE(messages[0] == "\x00\xff\x61"s);
+   REQUIRE(messages.at(0) == "\x00\xff\x61"s);
    REQUIRE(protocol.TakeOutput().empty());
 
    auto const pong = "\x8a\x80\x01\x02\x03\x04"s;
@@ -378,8 +382,9 @@ TEST_CASE("WebSocket handshake negotiates permessage-deflate", "[transport][defl
      listed.response_.find("Sec-WebSocket-Extensions: permessage-deflate") != std::string::npos
    );
 
+   constexpr int                  SWITCHING_PROTOCOLS = 101;
    transport::HttpResponseMessage response{};
-   response.status_code_ = 101;
+   response.status_code_ = SWITCHING_PROTOCOLS;
    response.headers_     = {
      {"Sec-WebSocket-Extensions",
       "permessage-deflate; client_no_context_takeover; server_no_context_takeover"}
@@ -414,27 +419,28 @@ TEST_CASE("WebSocket framing compresses and decompresses messages", "[transport]
    server.EnableDeflate(config);
    client.EnableDeflate(config);
 
-   auto const payload = "hello permessage-deflate " + std::string(4096, 'a');
+   constexpr std::uint8_t RSV1_MASK = 0x40;
+   auto const             payload   = "hello permessage-deflate " + std::string(4096, 'a');
 
    // Client -> server: the client masks and sets RSV1.
    client.QueueText(payload);
    auto const client_frame = client.TakeOutput();
-   REQUIRE((static_cast<std::uint8_t>(client_frame[0]) & 0x40) != 0);
+   REQUIRE((static_cast<std::uint8_t>(client_frame.at(0)) & RSV1_MASK) != 0);
    REQUIRE(client_frame.size() < payload.size());
    auto const received_by_server = server.Feed(std::span<char const>{client_frame});
    REQUIRE(received_by_server.size() == 1);
-   REQUIRE(received_by_server[0] == payload);
+   REQUIRE(received_by_server.at(0) == payload);
 
    // Server -> client, binary frame.
    server.QueueBinary(payload);
    auto const server_frame = server.TakeOutput();
-   REQUIRE((static_cast<std::uint8_t>(server_frame[0]) & 0x40) != 0);
-   REQUIRE((static_cast<std::uint8_t>(server_frame[0]) & 0x0f) == 0x02);
+   REQUIRE((static_cast<std::uint8_t>(server_frame.at(0)) & RSV1_MASK) != 0);
+   REQUIRE((static_cast<std::uint8_t>(server_frame.at(0)) & 0x0f) == 0x02);
    auto const received_by_client = client.Feed(std::span<char const>{server_frame});
    REQUIRE(received_by_client.size() == 1);
-   REQUIRE(received_by_client[0] == payload);
+   REQUIRE(received_by_client.at(0) == payload);
    REQUIRE(client.MessageTypes().size() == 1);
-   REQUIRE(client.MessageTypes()[0]);
+   REQUIRE(client.MessageTypes().at(0));
 
    // Several consecutive messages keep working with no context takeover.
    for (int i = 0; i < 3; ++i) {
@@ -444,12 +450,162 @@ TEST_CASE("WebSocket framing compresses and decompresses messages", "[transport]
       auto const frame = server.TakeOutput();
       auto const out   = client.Feed(std::span<char const>{frame});
       REQUIRE(out.size() == 1);
-      REQUIRE(out[0] == text);
+      REQUIRE(out.at(0) == text);
    }
 
    // A payload that is not valid DEFLATE is rejected rather than passed through.
    // 0xc1: FIN + RSV1 + text, 0x02: one-byte payload (unmasked, from server to client role).
    auto const bad = "\xc1\x02\xff\xff"s;
    REQUIRE_THROWS_AS(client.Feed(std::span<char const>{bad}), std::runtime_error);
+   // The failed decompression is retained until the caller observes it on output as well.
+   REQUIRE_THROWS_AS(client.TakeOutput(), std::runtime_error);
+}
+
+TEST_CASE(
+  "WebSocket deflate handles empty, tiny and incompressible payloads",
+  "[transport][deflate]"
+) {
+   transport::WebSocketDeflate const config{
+     .enabled_                    = true,
+     .client_no_context_takeover_ = true,
+     .server_no_context_takeover_ = true,
+   };
+   transport::WebSocketProtocol server{transport::WebSocketProtocol::Role::SERVER};
+   transport::WebSocketProtocol client{transport::WebSocketProtocol::Role::CLIENT};
+   server.EnableDeflate(config);
+   client.EnableDeflate(config);
+
+   for (std::string const payload : {"", "a", "hello", "tail-check"}) {
+      client.QueueText(payload);
+      auto const frame = client.TakeOutput();
+      auto const out   = server.Feed(std::span<char const>{frame});
+      REQUIRE(out.size() == 1);
+      REQUIRE(out.at(0) == payload);
+
+      server.QueueBinary(payload);
+      auto const reply = server.TakeOutput();
+      auto const back  = client.Feed(std::span<char const>{reply});
+      REQUIRE(back.size() == 1);
+      REQUIRE(back.at(0) == payload);
+   }
+
+   constexpr std::size_t   INCOMPRESSIBLE_SIZE = 30000;
+   constexpr std::uint32_t LCG_SEED            = 0x12345678u;
+   constexpr std::uint32_t LCG_MULTIPLIER      = 1664525u;
+   constexpr std::uint32_t LCG_INCREMENT       = 1013904223u;
+   constexpr unsigned      LCG_TOP_SHIFT       = 24;
+
+   std::string incompressible{};
+   incompressible.reserve(INCOMPRESSIBLE_SIZE);
+   std::uint32_t state = LCG_SEED;
+
+   for (std::size_t i = 0; i < INCOMPRESSIBLE_SIZE; ++i) {
+      state = state * LCG_MULTIPLIER + LCG_INCREMENT;
+      incompressible.push_back(static_cast<char>(state >> LCG_TOP_SHIFT));
+   }
+
+   client.QueueBinary(incompressible);
+   auto const large_frame = client.TakeOutput();
+   auto const decoded     = server.Feed(std::span<char const>{large_frame});
+   REQUIRE(decoded.size() == 1);
+   REQUIRE(decoded.at(0) == incompressible);
+
+   constexpr std::size_t PATTERN_MULTIPLIER = 7;
+   constexpr std::size_t ALPHABET_SIZE      = 26;
+   for (std::size_t length : {2u, 3u, 7u, 15u, 16u, 31u, 32u, 63u, 64u, 127u, 128u, 255u, 256u}) {
+      std::string pattern(length, 'p');
+
+      for (std::size_t i = 0; i < length; ++i) {
+         pattern.at(i) = static_cast<char>('a' + (i * PATTERN_MULTIPLIER + length) % ALPHABET_SIZE);
+      }
+
+      client.QueueText(pattern);
+      auto const framed = client.TakeOutput();
+      auto const result = server.Feed(std::span<char const>{framed});
+      REQUIRE(result.size() == 1);
+      REQUIRE(result.at(0) == pattern);
+
+      server.QueueBinary(pattern);
+      auto const reply = server.TakeOutput();
+      auto const back  = client.Feed(std::span<char const>{reply});
+      REQUIRE(back.size() == 1);
+      REQUIRE(back.at(0) == pattern);
+   }
+}
+
+TEST_CASE("WebSocket deflate tolerates raw empty compressed frames", "[transport][deflate]") {
+   transport::WebSocketDeflate const config{
+     .enabled_                    = true,
+     .client_no_context_takeover_ = true,
+     .server_no_context_takeover_ = true,
+   };
+
+   auto const try_payload = [&config](std::string_view payload) {
+      constexpr std::uint8_t       FIN_RSV1_TEXT_FRAME = 0xc1;
+      transport::WebSocketProtocol client{transport::WebSocketProtocol::Role::CLIENT};
+      client.EnableDeflate(config);
+
+      std::string frame{};
+      frame.push_back(static_cast<char>(FIN_RSV1_TEXT_FRAME));
+      frame.push_back(static_cast<char>(payload.size()));
+      frame.append(payload);
+
+      try {
+         auto const out = client.Feed(std::span<char const>{frame});
+         static_cast<void>(out);
+      } catch (std::exception const&) {
+         // Malformed payloads may be rejected here; the test only checks that nothing crashes.
+         static_cast<void>(0);
+      }
+   };
+
+   constexpr int BYTE_VALUES = 256;
+   constexpr int BYTE_MAX    = 255;
+   try_payload(std::string_view{});
+
+   for (int value = 0; value < BYTE_VALUES; ++value) {
+      char const byte = static_cast<char>(value);
+
+      try_payload(std::string_view{&byte, 1});
+      std::array<char, 2> pair{byte, static_cast<char>(BYTE_MAX - value)};
+      try_payload(std::string_view{pair.data(), pair.size()});
+   }
+
+   try_payload(std::string_view{"\x00\x00\xff\xff", 4});
+}
+
+TEST_CASE("WebSocket handshake rejects malformed deflate responses", "[transport][deflate]") {
+   constexpr int                  SWITCHING_PROTOCOLS = 101;
+   transport::HttpResponseMessage response{};
+   response.status_code_ = SWITCHING_PROTOCOLS;
+
+   for (std::string const value : {
+          "permessage-deflate; ",
+          "permessage-deflate; server_no_context_takeover=1",
+          "permessage-deflate; server_no_context_takeover; server_no_context_takeover",
+          "permessage-deflate; client_no_context_takeover=1",
+          "permessage-deflate; client_no_context_takeover; client_no_context_takeover",
+          "permessage-deflate; server_max_window_bits",
+          "permessage-deflate; server_max_window_bits=15; server_max_window_bits=15",
+          "permessage-deflate; server_max_window_bits=7",
+          "permessage-deflate; client_max_window_bits",
+          "permessage-deflate; client_max_window_bits=15; client_max_window_bits=15",
+          "permessage-deflate; client_max_window_bits=16",
+        }) {
+      response.headers_ = {{"Sec-WebSocket-Extensions", value}};
+      REQUIRE_THROWS_AS(
+        transport::WebSocketHandshake::NegotiateClientExtensions(response),
+        transport::TransportError
+      );
+   }
+
+   response.headers_ = {
+     {"Sec-WebSocket-Extensions",
+      "permessage-deflate; server_max_window_bits=12; client_max_window_bits=11"}
+   };
+   auto const negotiated = transport::WebSocketHandshake::NegotiateClientExtensions(response);
+   REQUIRE(negotiated.enabled_);
+   REQUIRE(negotiated.server_max_window_bits_ == 12);
+   REQUIRE(negotiated.client_max_window_bits_ == 11);
 }
 #endif

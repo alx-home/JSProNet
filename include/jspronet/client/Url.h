@@ -30,6 +30,9 @@ SOFTWARE.
 
 namespace transport {
 
+constexpr std::uint16_t HTTP_DEFAULT_PORT  = 80;
+constexpr std::uint16_t HTTPS_DEFAULT_PORT = 443;
+
 /** @brief URL scheme understood by the client library. */
 enum class UrlScheme : std::uint8_t {
    /** @brief `http`, cleartext HTTP/1.1 or prior-knowledge h2c. */
@@ -65,13 +68,13 @@ DefaultPort(UrlScheme scheme) noexcept {
    switch (scheme) {
       case UrlScheme::HTTP:
       case UrlScheme::WS:
-         return 80;
+         return HTTP_DEFAULT_PORT;
       case UrlScheme::HTTPS:
       case UrlScheme::WSS:
-         return 443;
+         return HTTPS_DEFAULT_PORT;
    }
 
-   return 80;
+   return HTTP_DEFAULT_PORT;
 }
 
 /**
@@ -87,7 +90,7 @@ struct Url {
    /** @brief Host name or literal IP address, without brackets for IPv6. */
    std::string host_{};
    /** @brief Explicit or default port. */
-   std::uint16_t port_{80};
+   std::uint16_t port_{HTTP_DEFAULT_PORT};
    /** @brief Origin-form request target: path plus optional query, always starting with `/`. */
    std::string target_{"/"};
 

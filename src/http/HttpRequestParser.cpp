@@ -81,10 +81,12 @@ public:
    }
 
    /** @brief Return whether the request is complete. */
-   bool Complete() const { return complete_; }
+   [[nodiscard]] bool Complete() const noexcept { return complete_; }
 
    /** @brief Return whether the headers are parsed while the body is still pending. */
-   bool HeaderBlockComplete() const { return headers_complete_ && !complete_; }
+   [[nodiscard]] bool HeaderBlockComplete() const noexcept {
+      return headers_complete_ && !complete_;
+   }
 
    /**
     * @brief Return parsed request metadata, valid as soon as the headers are complete.
@@ -92,7 +94,7 @@ public:
     * Unlike `Request()`, this does not require the body: an `Expect: 100-continue` decision needs
     * the method, target and headers before the body exists.
     */
-   HttpRequest const& Headers() const {
+   [[nodiscard]] HttpRequest const& Headers() const noexcept(false) {
       if (!headers_complete_) {
          throw std::logic_error("HTTP request headers are incomplete");
       }
@@ -101,7 +103,7 @@ public:
    }
 
    /** @brief Return parsed request metadata after completion. */
-   HttpRequest const& Request() const {
+   [[nodiscard]] HttpRequest const& Request() const noexcept(false) {
       if (!complete_) {
          throw std::logic_error("HTTP request is incomplete");
       }
@@ -120,7 +122,7 @@ private:
     *
     * @return The input, truncated to the header budget while headers are still being read.
     */
-   std::span<char const> ClampChunk(std::span<char const> chunk) const {
+   [[nodiscard]] std::span<char const> ClampChunk(std::span<char const> chunk) const noexcept {
       if (headers_complete_) {
          return chunk;
       }
@@ -136,7 +138,8 @@ private:
     *
     * @return Consumed byte count.
     */
-   std::size_t ConsumedBytes(llhttp_errno result, std::span<char const> chunk) const {
+   [[nodiscard]] std::size_t
+   ConsumedBytes(llhttp_errno result, std::span<char const> chunk) const noexcept {
       if (result == HPE_OK) {
          return chunk.size();
       }
@@ -343,9 +346,9 @@ HttpRequestParser::Impl::AccountResult(llhttp_errno result, std::size_t used) {
       header_bytes_ += used;
    }
 
-   if (result == HPE_PAUSED_UPGRADE || result == HPE_PAUSED_H2_UPGRADE) {
-      complete_ = true;
-   } else if (result == HPE_PAUSED && !paused_for_headers_ && !paused_for_body_) {
+   bool const paused_upgrade  = result == HPE_PAUSED_UPGRADE || result == HPE_PAUSED_H2_UPGRADE;
+   bool const paused_terminal = result == HPE_PAUSED && !paused_for_headers_ && !paused_for_body_;
+   if (paused_upgrade || paused_terminal) {
       complete_ = true;
    }
 }
@@ -415,19 +418,18 @@ HttpRequestParser::Impl::HeadersComplete(llhttp_t* parser) noexcept {
 int
 HttpRequestParser::Impl::Body(llhttp_t* parser, char const* data, std::size_t length) noexcept {
    auto& self = *static_cast<Impl*>(parser->data);
-   if (length > self.limits_.body_bytes_ - self.body_bytes_) {
-      try {
+   try {
+      if (length > self.limits_.body_bytes_ - self.body_bytes_) {
          throw TransportError{ErrorCode::TOO_LARGE, "HTTP request body exceeds the size limit"};
-      } catch (...) {
-         self.callback_error_ = std::current_exception();
       }
 
+      self.body_bytes_ += length;
+      self.request_.body_.append(data, length);
+      return 0;
+   } catch (...) {
+      self.callback_error_ = std::current_exception();
       return -1;
    }
-
-   self.body_bytes_ += length;
-   self.request_.body_.append(data, length);
-   return 0;
 }
 
 HttpRequestParser::HttpRequestParser(Limits limits, bool stream_body)

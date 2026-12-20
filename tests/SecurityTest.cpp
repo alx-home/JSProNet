@@ -64,6 +64,11 @@ namespace {
 
 using namespace transport;
 
+constexpr std::uint16_t PROXY_PORT        = 8080;
+constexpr std::uint16_t TLS_PORT          = 8443;
+constexpr int           SOCKET_TIMEOUT_MS = 5000;
+constexpr std::size_t   IO_CHUNK_BYTES    = 4096;
+
 std::string const PROXY_SECRET = "0123456789abcdef-proxy-secret";
 
 SecurityOptions
@@ -72,7 +77,7 @@ ProxyOptions() {
      .exposure_      = Exposure::REVERSE_PROXY,
      .allowed_hosts_ = {"vfrnav.example.com"},
      .shared_secret_ = PROXY_SECRET,
-     .port_          = 8080,
+     .port_          = PROXY_PORT,
    };
 
    return options;
@@ -116,8 +121,8 @@ EqualsAsciiNoCase(std::string_view left, std::string_view right) {
 
    for (std::size_t i = 0; i < left.size(); ++i) {
       if (
-        std::tolower(static_cast<unsigned char>(left[i]))
-        != std::tolower(static_cast<unsigned char>(right[i]))
+        std::tolower(static_cast<unsigned char>(left.at(i)))
+        != std::tolower(static_cast<unsigned char>(right.at(i)))
       ) {
          return false;
       }
@@ -210,7 +215,15 @@ StatusCodeOf(std::string_view response) {
       return 0;
    }
 
-   return std::atoi(std::string{response.substr(space + 1, 3)}.c_str());
+   constexpr int DECIMAL_BASE = 10;
+   int           status       = 0;
+   for (char const digit : response.substr(space + 1, 3)) {
+      if (digit < '0' || digit > '9') {
+         return 0;
+      }
+      status = status * DECIMAL_BASE + (digit - '0');
+   }
+   return status;
 }
 
 std::string
@@ -225,7 +238,13 @@ SetSocketTimeout(NativeSocket socket, int milliseconds) {
 #ifdef _WIN32
    auto timeout = static_cast<DWORD>(milliseconds);
    setsockopt(
-     socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char const*>(&timeout), sizeof(timeout)
+     socket,
+     SOL_SOCKET,
+     SO_RCVTIMEO,
+     reinterpret_cast<char const*>(  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+       &timeout
+     ),
+     sizeof(timeout)
    );
 #else
    timeval timeout{};
@@ -238,17 +257,26 @@ SetSocketTimeout(NativeSocket socket, int milliseconds) {
 /** @brief Minimal blocking HTTP client for the loopback integration cases. */
 class RawConnection {
 public:
-   explicit RawConnection(std::uint16_t port) {
-      socket_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+   explicit RawConnection(std::uint16_t port)
+      : socket_(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)) {
       REQUIRE(SocketPlatform::Valid(socket_));
-      SetSocketTimeout(socket_, 5000);
+      SetSocketTimeout(socket_, SOCKET_TIMEOUT_MS);
 
       sockaddr_in address{};
       address.sin_family      = AF_INET;
       address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       address.sin_port        = htons(port);
 
-      REQUIRE(connect(socket_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(
+        connect(
+          socket_,
+          reinterpret_cast<sockaddr*>(  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+            &address
+          ),
+          sizeof(address)
+        )
+        == 0
+      );
    }
 
    ~RawConnection() {
@@ -259,6 +287,8 @@ public:
 
    RawConnection(RawConnection const&)            = delete;
    RawConnection& operator=(RawConnection const&) = delete;
+   RawConnection(RawConnection&&)                 = delete;
+   RawConnection& operator=(RawConnection&&)      = delete;
 
    /**
     * @brief Send bytes, returning false if the peer has already closed or reset the connection.
@@ -295,7 +325,7 @@ public:
             }
          }
 
-         std::array<char, 4096> chunk{};
+         std::array<char, IO_CHUNK_BYTES> chunk{};
          auto const count = recv(socket_, chunk.data(), static_cast<int>(chunk.size()), 0);
          REQUIRE(count > 0);
          buffer_.append(chunk.data(), static_cast<std::size_t>(count));
@@ -349,8 +379,8 @@ public:
 
 private:
    bool Fill() {
-      std::array<char, 4096> chunk{};
-      auto const             count = recv(socket_, chunk.data(), static_cast<int>(chunk.size()), 0);
+      std::array<char, IO_CHUNK_BYTES> chunk{};
+      auto const count = recv(socket_, chunk.data(), static_cast<int>(chunk.size()), 0);
       if (count <= 0) {
          return false;
       }
@@ -363,14 +393,66 @@ private:
    std::string  buffer_{};
 };
 
+/** @brief Stops a running test server when the guard goes out of scope. */
 struct ServerGuard {
-   Server&              server_;
-   Promise<void> const& running_;
-   ~ServerGuard() {
-      server_.Stop();
-      running_.WaitDone();
+   Server*              server_{};
+   Promise<void> const* running_{};
+
+   ServerGuard(Server& server, Promise<void> const& running) noexcept
+      : server_{&server}
+      , running_{&running} {}
+
+   ServerGuard(ServerGuard const&)            = delete;
+   ServerGuard& operator=(ServerGuard const&) = delete;
+   ServerGuard(ServerGuard&&)                 = delete;
+   ServerGuard& operator=(ServerGuard&&)      = delete;
+
+   ~ServerGuard() noexcept {
+      try {
+         server_->Stop();
+         running_->WaitDone();
+      } catch (...) {
+         static_cast<void>(0);  // A failing wait must not terminate the test process.
+      }
    }
 };
+
+/** @brief Write the canned upgrade acceptance response, then finish. */
+Promise<void>
+ReplyAccepted(std::shared_ptr<AsyncSocket> socket) {
+   co_await socket->Write(
+     std::string{"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nACCEPTED"}
+   );
+}
+
+/** @brief Accept one hardened WebSocket stream and echo messages within its output budget. */
+Promise<void>
+ServeLimitedWebSocket(std::shared_ptr<AsyncSocket> socket, Server::Request request) {
+   auto stream =
+     co_await WebSocketStream::Accept(socket, request.Raw(), request.ConfiguredLimits());
+
+   // Outgoing message above the listener limit is rejected, not queued.
+   constexpr std::size_t EXTRA_BYTE         = 1;
+   bool                  oversized_rejected = false;
+   try {
+      co_await stream->WriteText(
+        std::string(request.ConfiguredLimits().ws_message_bytes_ + EXTRA_BYTE, 'x')
+      );
+   } catch (std::exception const&) {
+      oversized_rejected = true;
+   }
+
+   co_await stream->WriteText(oversized_rejected ? "OUT-REJECTED" : "OUT-ACCEPTED");
+
+   try {
+      while (auto message = co_await stream->Read()) {
+         co_await stream->WriteText(*message);
+      }
+   } catch (std::exception const&) {
+      // An oversized inbound message tears the stream down; that is the intended outcome.
+      static_cast<void>(0);
+   }
+}
 
 }  // namespace
 
@@ -395,15 +477,21 @@ TEST_CASE("Security primitives encode, compare, format and redact", "[security]"
    }));
    REQUIRE(RandomTokenHex(0).empty());
 
+   constexpr std::uint8_t IPV4_FAMILY     = 4;
+   constexpr std::uint8_t IPV6_FAMILY     = 6;
+   constexpr std::uint8_t LOOPBACK_FIRST  = 127;
+   constexpr std::size_t  IPV4_LAST_OCTET = 3;
+   constexpr std::size_t  IPV6_LAST_OCTET = 15;
+
    PeerKey ipv4{};
-   ipv4.family_     = 4;
-   ipv4.address_[0] = 127;
-   ipv4.address_[3] = 1;
+   ipv4.family_                      = IPV4_FAMILY;
+   ipv4.address_.at(0)               = LOOPBACK_FIRST;
+   ipv4.address_.at(IPV4_LAST_OCTET) = 1;
    REQUIRE(FormatPeerAddress(ipv4) == "127.0.0.1");
 
    PeerKey ipv6{};
-   ipv6.family_      = 6;
-   ipv6.address_[15] = 1;
+   ipv6.family_                      = IPV6_FAMILY;
+   ipv6.address_.at(IPV6_LAST_OCTET) = 1;
    REQUIRE(FormatPeerAddress(ipv6) == "::1");
 
    REQUIRE(FormatPeerAddress(PeerKey{}).empty());
@@ -429,13 +517,13 @@ TEST_CASE("Exposure profiles and hardened presets are published", "[security]") 
    REQUIRE_FALSE(ParseExposure("public").has_value());
 
    auto const limits = HardenedLimits();
-   REQUIRE(limits.header_bytes_ == 8 * 1024);
-   REQUIRE(limits.body_bytes_ == 64 * 1024);
+   REQUIRE(limits.header_bytes_ == std::size_t{8} * 1024);
+   REQUIRE(limits.body_bytes_ == std::size_t{64} * 1024);
    REQUIRE(limits.body_bytes_ < Limits::Default().body_bytes_);
-   REQUIRE(limits.ws_message_bytes_ == 1024 * 1024);
+   REQUIRE(limits.ws_message_bytes_ == std::size_t{1024} * 1024);
    REQUIRE(limits.ws_message_bytes_ < Limits::Default().ws_message_bytes_);
-   REQUIRE(limits.ws_output_bytes_ == 1024 * 1024);
-   REQUIRE(limits.trailer_bytes_ == 4 * 1024);
+   REQUIRE(limits.ws_output_bytes_ == std::size_t{1024} * 1024);
+   REQUIRE(limits.trailer_bytes_ == std::size_t{4} * 1024);
 
    auto const timeouts = HardenedTimeouts();
    REQUIRE(timeouts.header_ == Duration{5'000});
@@ -452,8 +540,9 @@ TEST_CASE("Exposure profiles and hardened presets are published", "[security]") 
 }
 
 TEST_CASE("The Local profile binds loopback and derives its origins", "[security]") {
-   SecurityOptions options{};
-   options.port_ = 48578;
+   constexpr std::uint16_t LOCAL_PORT = 48578;
+   SecurityOptions         options{};
+   options.port_ = LOCAL_PORT;
 
    SecurityPolicy policy{options};
 
@@ -527,7 +616,7 @@ TEST_CASE("The Direct profile requires TLS and marks responses Secure", "[securi
    options.exposure_      = Exposure::DIRECT;
    options.allowed_hosts_ = {"vfrnav.example.com"};
    options.shared_secret_ = PROXY_SECRET;
-   options.port_          = 8443;
+   options.port_          = TLS_PORT;
    options.tls_           = std::make_shared<StubTlsEngine>();
 
    SecurityPolicy policy{options};
@@ -824,7 +913,7 @@ TEST_CASE("Client identity honours X-Forwarded-For only from trusted proxies", "
    direct.exposure_      = Exposure::DIRECT;
    direct.allowed_hosts_ = {"vfrnav.example.com"};
    direct.shared_secret_ = PROXY_SECRET;
-   direct.port_          = 8443;
+   direct.port_          = TLS_PORT;
    direct.tls_           = std::make_shared<StubTlsEngine>();
    SecurityPolicy direct_policy{direct};
    REQUIRE(
@@ -878,10 +967,11 @@ TEST_CASE("Response hardening adds headers, request ids and cookies", "[security
    );
    auto const cookie = HeaderValue(authenticated, "Set-Cookie");
    REQUIRE(cookie.has_value());
-   REQUIRE(cookie->starts_with("jspronet_session="));
-   REQUIRE(cookie->find("; HttpOnly") != std::string::npos);
-   REQUIRE(cookie->find("; SameSite=Strict") != std::string::npos);
-   REQUIRE(cookie->find("; Secure") == std::string::npos);
+   auto const& cookie_value = cookie.value_or(std::string{});
+   REQUIRE(cookie_value.starts_with("jspronet_session="));
+   REQUIRE(cookie_value.find("; HttpOnly") != std::string::npos);
+   REQUIRE(cookie_value.find("; SameSite=Strict") != std::string::npos);
+   REQUIRE(cookie_value.find("; Secure") == std::string::npos);
 
    // An anonymous refusal never mints a session.
    auto refused = HttpResponse::Text(Status::UNAUTHORIZED, "Unauthorized");
@@ -889,7 +979,7 @@ TEST_CASE("Response hardening adds headers, request ids and cookies", "[security
    REQUIRE_FALSE(HeaderValue(refused, "Set-Cookie").has_value());
 
    // Presenting the cookie avoids reissuing it.
-   auto const session_id = CookieIdFrom(*cookie);
+   auto const session_id = CookieIdFrom(cookie_value);
    REQUIRE(policy.ValidateSession(session_id));
    auto with_cookie = HttpResponse::Text(Status::OK, "ok");
    policy.Filter(
@@ -901,6 +991,7 @@ TEST_CASE("Response hardening adds headers, request ids and cookies", "[security
 }
 
 TEST_CASE("Access logging is structured and never leaks credentials", "[security]") {
+   constexpr std::size_t    LOGGED_BODY_BYTES = 123;
    SecurityPolicy           policy{ProxyOptions()};
    std::vector<std::string> lines{};
    policy.SetAccessLogSink([&lines](std::string_view line) {
@@ -916,7 +1007,7 @@ TEST_CASE("Access logging is structured and never leaks credentials", "[security
    policy.LogAccess(
      ExchangeResult{
        .status_     = Status::OK,
-       .bytes_      = 123,
+       .bytes_      = LOGGED_BODY_BYTES,
        .keep_alive_ = true,
        .peer_       = "127.0.0.1",
      },
@@ -925,16 +1016,17 @@ TEST_CASE("Access logging is structured and never leaks credentials", "[security
    );
 
    REQUIRE(lines.size() == 1);
-   REQUIRE(lines[0].find("\"event\":\"http_access\"") != std::string::npos);
-   REQUIRE(lines[0].find("\"method\":\"GET\"") != std::string::npos);
-   REQUIRE(lines[0].find("\"target\":\"/ws?token=[redacted]&x=1\"") != std::string::npos);
-   REQUIRE(lines[0].find("\"status\":200") != std::string::npos);
-   REQUIRE(lines[0].find("\"bytes\":123") != std::string::npos);
-   REQUIRE(lines[0].find("\"keep_alive\":true") != std::string::npos);
-   REQUIRE(lines[0].find("\"client\":\"127.0.0.1\"") != std::string::npos);
-   REQUIRE(lines[0].find("SUPER-SECRET-TOKEN") == std::string::npos);
-   REQUIRE(lines[0].find("Bearer") == std::string::npos);
-   REQUIRE(lines[0].find("abc") == std::string::npos);
+   auto const& entry = lines.at(0);
+   REQUIRE(entry.find("\"event\":\"http_access\"") != std::string::npos);
+   REQUIRE(entry.find("\"method\":\"GET\"") != std::string::npos);
+   REQUIRE(entry.find("\"target\":\"/ws?token=[redacted]&x=1\"") != std::string::npos);
+   REQUIRE(entry.find("\"status\":200") != std::string::npos);
+   REQUIRE(entry.find("\"bytes\":123") != std::string::npos);
+   REQUIRE(entry.find("\"keep_alive\":true") != std::string::npos);
+   REQUIRE(entry.find("\"client\":\"127.0.0.1\"") != std::string::npos);
+   REQUIRE(entry.find("SUPER-SECRET-TOKEN") == std::string::npos);
+   REQUIRE(entry.find("Bearer") == std::string::npos);
+   REQUIRE(entry.find("abc") == std::string::npos);
 
    SecurityOptions quiet_options{};
    quiet_options.log_access_ = false;
@@ -952,15 +1044,16 @@ TEST_CASE("The guard produces hardened refusal statuses and quotas", "[security]
    options.exposure_            = Exposure::REVERSE_PROXY;
    options.allowed_hosts_       = {"vfrnav.example.com"};
    options.shared_secret_       = PROXY_SECRET;
-   options.port_                = 8080;
+   options.port_                = PROXY_PORT;
    options.request_burst_       = 2;
    options.requests_per_second_ = 1;
    SecurityPolicy policy{options};
 
    auto const anonymous = policy.Guard(MakeRequest(Method::GET, "/"), "127.0.0.1", false);
    REQUIRE(anonymous.has_value());
-   REQUIRE(anonymous->status_ == Status::UNAUTHORIZED);
-   REQUIRE(HeaderValue(*anonymous, "WWW-Authenticate") == R"(Bearer realm="jspronet")");
+   auto const& anonymous_response = anonymous.value_or(HttpResponse{});
+   REQUIRE(anonymous_response.status_ == Status::UNAUTHORIZED);
+   REQUIRE(HeaderValue(anonymous_response, "WWW-Authenticate") == R"(Bearer realm="jspronet")");
 
    auto const allowed = policy.Guard(
      MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", PROXY_SECRET}}), "127.0.0.1", false
@@ -972,14 +1065,15 @@ TEST_CASE("The guard produces hardened refusal statuses and quotas", "[security]
      MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", PROXY_SECRET}}), "127.0.0.1", false
    );
    REQUIRE(limited.has_value());
-   REQUIRE(limited->status_ == Status::TOO_MANY_REQUESTS);
-   REQUIRE(HeaderValue(*limited, "Retry-After") == "1");
+   auto const& limited_response = limited.value_or(HttpResponse{});
+   REQUIRE(limited_response.status_ == Status::TOO_MANY_REQUESTS);
+   REQUIRE(HeaderValue(limited_response, "Retry-After") == "1");
 
    // Another client still has its own bucket.
    auto const other_unauthorized =
      policy.Guard(MakeRequest(Method::GET, "/"), "198.51.100.9", false);
    REQUIRE(other_unauthorized.has_value());
-   REQUIRE(other_unauthorized->status_ == Status::UNAUTHORIZED);
+   REQUIRE(other_unauthorized.value_or(HttpResponse{}).status_ == Status::UNAUTHORIZED);
 }
 
 TEST_CASE("A shared session store lets several policies accept the same session", "[security]") {
@@ -997,7 +1091,8 @@ TEST_CASE("A shared session store lets several policies accept the same session"
    REQUIRE(node_b.ValidateSession(id));
    auto const record = store->Find(id);
    REQUIRE(record.has_value());
-   REQUIRE(record->expires_ms_ > record->created_ms_);
+   auto const& record_value = record.value_or(SessionRecord{});
+   REQUIRE(record_value.expires_ms_ > record_value.created_ms_);
 
    // Revoking on node B removes it for node A as well.
    node_b.RevokeSession(id);
@@ -1012,7 +1107,9 @@ TEST_CASE("A shared session store lets several policies accept the same session"
 }
 
 TEST_CASE("InMemorySessionStore purges expired records and caps capacity", "[security]") {
-   InMemorySessionStore store{3};
+   constexpr std::int64_t UPDATED_EXPIRY_MS = 250;
+   constexpr std::int64_t PURGE_AT_MS       = 100;
+   InMemorySessionStore   store{3};
    REQUIRE(store.MaxEntries() == 3);
 
    REQUIRE(store.Insert("a", SessionRecord{.created_ms_ = 0, .expires_ms_ = 100}));
@@ -1022,15 +1119,17 @@ TEST_CASE("InMemorySessionStore purges expired records and caps capacity", "[sec
    REQUIRE(store.Count() == 3);
 
    // Existing entries are updated in place.
-   store.Update("b", SessionRecord{.created_ms_ = 0, .expires_ms_ = 250});
-   REQUIRE(store.Find("b")->expires_ms_ == 250);
+   store.Update("b", SessionRecord{.created_ms_ = 0, .expires_ms_ = UPDATED_EXPIRY_MS});
+   auto const updated = store.Find("b");
+   REQUIRE(updated.has_value());
+   REQUIRE(updated.value_or(SessionRecord{}).expires_ms_ == UPDATED_EXPIRY_MS);
 
    // Purging at t=100 removes "a"; lowering the ceiling below the current count evicts the
    // soonest to expire ("b") first.
-   store.PurgeExpired(100, 3);
+   store.PurgeExpired(PURGE_AT_MS, 3);
    REQUIRE_FALSE(store.Find("a").has_value());
    REQUIRE(store.Insert("d", SessionRecord{.created_ms_ = 100, .expires_ms_ = 400}));
-   store.PurgeExpired(100, 2);
+   store.PurgeExpired(PURGE_AT_MS, 2);
    REQUIRE(store.Count() == 2);
    REQUIRE_FALSE(store.Find("b").has_value());
    REQUIRE(store.Find("c").has_value());
@@ -1078,50 +1177,55 @@ TEST_CASE("Secrets can be rotated without dropping the previous one", "[security
 }
 
 TEST_CASE("Bans and automatic banning block clients with 403", "[security]") {
-   SecurityOptions options{};
+   constexpr std::uint32_t        BAN_TEST_RATE = 100;
+   constexpr std::chrono::seconds AUTO_BAN_PERIOD{60};
+   constexpr std::chrono::seconds MANUAL_BAN_SHORT{30};
+   constexpr std::chrono::seconds MANUAL_BAN_TINY{5};
+   constexpr std::chrono::seconds MANUAL_BAN_EXPIRED{10};
+   SecurityOptions                options{};
    options.exposure_            = Exposure::REVERSE_PROXY;
    options.allowed_hosts_       = {"vfrnav.example.com"};
    options.shared_secret_       = PROXY_SECRET;
-   options.port_                = 8080;
-   options.request_burst_       = 100;
-   options.requests_per_second_ = 100;
+   options.port_                = PROXY_PORT;
+   options.request_burst_       = BAN_TEST_RATE;
+   options.requests_per_second_ = BAN_TEST_RATE;
    options.auto_ban_threshold_  = 3;
-   options.auto_ban_duration_   = std::chrono::seconds{60};
-   options.auto_ban_window_     = std::chrono::seconds{60};
+   options.auto_ban_duration_   = AUTO_BAN_PERIOD;
+   options.auto_ban_window_     = AUTO_BAN_PERIOD;
    SecurityPolicy policy{options};
 
    // Manual ban/unban.
-   policy.Ban("198.51.100.5", std::chrono::seconds{30});
+   policy.Ban("198.51.100.5", MANUAL_BAN_SHORT);
    REQUIRE(policy.IsBanned("198.51.100.5"));
    REQUIRE(policy.BannedCount() == 1);
 
    auto const banned = policy.Guard(MakeRequest(Method::GET, "/"), "198.51.100.5", false);
    REQUIRE(banned.has_value());
-   REQUIRE(banned->status_ == Status::FORBIDDEN);
+   REQUIRE(banned.value_or(HttpResponse{}).status_ == Status::FORBIDDEN);
    REQUIRE(policy.GetStats().banned_refusals_ == 1);
 
    policy.Unban("198.51.100.5");
    REQUIRE_FALSE(policy.IsBanned("198.51.100.5"));
    auto const after_unban = policy.Guard(MakeRequest(Method::GET, "/"), "198.51.100.5", false);
    REQUIRE(after_unban.has_value());
-   REQUIRE(after_unban->status_ == Status::UNAUTHORIZED);
+   REQUIRE(after_unban.value_or(HttpResponse{}).status_ == Status::UNAUTHORIZED);
 
    // Automatic ban after repeated authentication failures from one client.
    for (int i = 0; i < 3; ++i) {
       auto const refused = policy.Guard(MakeRequest(Method::GET, "/"), "203.0.113.20", false);
       REQUIRE(refused.has_value());
-      REQUIRE(refused->status_ == Status::UNAUTHORIZED);
+      REQUIRE(refused.value_or(HttpResponse{}).status_ == Status::UNAUTHORIZED);
    }
 
    REQUIRE(policy.IsBanned("203.0.113.20"));
    auto const auto_banned = policy.Guard(MakeRequest(Method::GET, "/"), "203.0.113.20", false);
    REQUIRE(auto_banned.has_value());
-   REQUIRE(auto_banned->status_ == Status::FORBIDDEN);
+   REQUIRE(auto_banned.value_or(HttpResponse{}).status_ == Status::FORBIDDEN);
 
    // A different client is unaffected.
    auto const other = policy.Guard(MakeRequest(Method::GET, "/"), "203.0.113.21", false);
    REQUIRE(other.has_value());
-   REQUIRE(other->status_ == Status::UNAUTHORIZED);
+   REQUIRE(other.value_or(HttpResponse{}).status_ == Status::UNAUTHORIZED);
 
    // Stats reflect the decisions.
    auto const stats = policy.GetStats();
@@ -1130,20 +1234,22 @@ TEST_CASE("Bans and automatic banning block clients with 403", "[security]") {
 
    // Bans expire on the clock.
    auto const start = SecurityPolicy::Clock::now();
-   policy.Ban("192.0.2.1", std::chrono::seconds{5});
+   policy.Ban("192.0.2.1", MANUAL_BAN_TINY);
    REQUIRE(policy.IsBanned("192.0.2.1", start));
-   REQUIRE_FALSE(policy.IsBanned("192.0.2.1", start + std::chrono::seconds{10}));
+   REQUIRE_FALSE(policy.IsBanned("192.0.2.1", start + MANUAL_BAN_EXPIRED));
 }
 
 TEST_CASE("Security options customise headers and session caps", "[security]") {
-   SecurityOptions options{};
+   constexpr std::chrono::seconds ABSOLUTE_TTL{60};
+   constexpr std::chrono::seconds SLIDING_TTL{50};
+   SecurityOptions                options{};
    options.exposure_                = Exposure::REVERSE_PROXY;
    options.allowed_hosts_           = {"vfrnav.example.com"};
    options.shared_secret_           = PROXY_SECRET;
-   options.port_                    = 8080;
+   options.port_                    = PROXY_PORT;
    options.content_security_policy_ = "default-src 'none'";
-   options.session_absolute_ttl_    = std::chrono::seconds{60};
-   options.session_ttl_             = std::chrono::seconds{50};
+   options.session_absolute_ttl_    = ABSOLUTE_TTL;
+   options.session_ttl_             = SLIDING_TTL;
    SecurityPolicy policy{options};
 
    auto response = HttpResponse::Text(Status::OK, "ok");
@@ -1162,7 +1268,7 @@ TEST_CASE("Security options customise headers and session caps", "[security]") {
    direct.exposure_                  = Exposure::DIRECT;
    direct.allowed_hosts_             = {"vfrnav.example.com"};
    direct.shared_secret_             = PROXY_SECRET;
-   direct.port_                      = 8443;
+   direct.port_                      = TLS_PORT;
    direct.tls_                       = std::make_shared<StubTlsEngine>();
    direct.strict_transport_security_ = "max-age=63072000; includeSubDomains; preload";
    SecurityPolicy direct_policy{direct};
@@ -1231,7 +1337,7 @@ TEST_CASE("Secure configures a hardened listener", "[security]") {
    direct.exposure_      = Exposure::DIRECT;
    direct.allowed_hosts_ = {"vfrnav.example.com"};
    direct.shared_secret_ = PROXY_SECRET;
-   direct.port_          = 8443;
+   direct.port_          = TLS_PORT;
    REQUIRE_THROWS_AS(Secure(direct_config, direct), std::invalid_argument);
 
    // With a secured engine the same call succeeds and installs it.
@@ -1253,13 +1359,14 @@ TEST_CASE(
   "Secure listener enforces the reverse-proxy pipeline over loopback",
   "[security][integration]"
 ) {
-   SecurityOptions options{};
+   constexpr std::uint32_t PIPELINE_RATE = 50;
+   SecurityOptions         options{};
    options.exposure_            = Exposure::REVERSE_PROXY;
    options.allowed_hosts_       = {"localhost"};
    options.shared_secret_       = PROXY_SECRET;
    options.port_                = 0;
-   options.request_burst_       = 50;
-   options.requests_per_second_ = 50;
+   options.request_burst_       = PIPELINE_RATE;
+   options.requests_per_second_ = PIPELINE_RATE;
 
    ServerConfig config{};
    auto const   policy = Secure(config, options);
@@ -1276,20 +1383,15 @@ TEST_CASE(
       observed_peer = std::string{request.Peer()};
       return HttpResponse::Text(Status::OK, "hello " + std::string{request.Target()});
    });
-   server.OnUpgrade([&observed_peer](
-                      Server::Request const& request, std::shared_ptr<AsyncSocket> socket
-                    ) {
-      observed_peer = std::string{request.Peer()};
-      auto body     = [socket]() -> Promise<void> {
-         co_await socket->Write(
-           std::string{"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nACCEPTED"}
-         );
-      };
-      return Promise<void>{std::move(body)};
-   });
+   server.OnUpgrade(
+     [&observed_peer](Server::Request const& request, std::shared_ptr<AsyncSocket> socket) {
+        observed_peer = std::string{request.Peer()};
+        return ReplyAccepted(std::move(socket));
+     }
+   );
 
    auto const        running = server.Run();
-   ServerGuard const guard{.server_ = server, .running_ = running};
+   ServerGuard const guard{server, running};
    auto const        port = server.Port();
    REQUIRE(port != 0);
 
@@ -1409,16 +1511,11 @@ TEST_CASE(
       return HttpResponse::Text(Status::OK, "local");
    });
    server.OnUpgrade([](Server::Request const& /*request*/, std::shared_ptr<AsyncSocket> socket) {
-      auto body = [socket]() -> Promise<void> {
-         co_await socket->Write(
-           std::string{"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nACCEPTED"}
-         );
-      };
-      return Promise<void>{std::move(body)};
+      return ReplyAccepted(std::move(socket));
    });
 
    auto const        running = server.Run();
-   ServerGuard const guard{.server_ = server, .running_ = running};
+   ServerGuard const guard{server, running};
    auto const        port = server.Port();
 
    auto const post = [port](std::string const& request) {
@@ -1432,9 +1529,10 @@ TEST_CASE(
    REQUIRE(BodyOf(page) == "local");
    auto const set_cookie = HeaderFromWire(page, "Set-Cookie");
    REQUIRE(set_cookie.has_value());
-   REQUIRE(set_cookie->find("; HttpOnly") != std::string_view::npos);
-   REQUIRE(set_cookie->find("; SameSite=Strict") != std::string_view::npos);
-   auto const session_id = CookieIdFrom(*set_cookie);
+   auto const& set_cookie_value = set_cookie.value_or(std::string_view{});
+   REQUIRE(set_cookie_value.find("; HttpOnly") != std::string_view::npos);
+   REQUIRE(set_cookie_value.find("; SameSite=Strict") != std::string_view::npos);
+   auto const session_id = CookieIdFrom(set_cookie_value);
    REQUIRE(policy->ValidateSession(session_id));
 
    // Browser upgrade with the cookie and a loopback origin is admitted.
@@ -1478,26 +1576,43 @@ namespace {
 /** @brief Build one masked client text frame (client-to-server frames must be masked). */
 std::string
 MaskedTextFrame(std::string_view payload) {
-   static constexpr std::array<std::uint8_t, 4> MASK{0x11, 0x22, 0x33, 0x44};
-   std::string                                  frame{};
-   frame.push_back(static_cast<char>(0x81));
+   constexpr std::uint8_t  FIN_TEXT_FRAME     = 0x81;
+   constexpr std::size_t   SHORT_PAYLOAD_MAX  = 125;
+   constexpr std::uint8_t  MASK_FLAG          = 0x80u;
+   constexpr std::uint8_t  MEDIUM_LENGTH_CODE = 126u;
+   constexpr std::uint8_t  LONG_LENGTH_CODE   = 127u;
+   constexpr std::size_t   MEDIUM_PAYLOAD_MAX = 0xffff;
+   constexpr unsigned      BYTE_BITS          = 8;
+   constexpr std::uint64_t BYTE_MASK          = 0xff;
+   constexpr int           LONG_SHIFT_START   = 56;
+   constexpr std::size_t   MASK_BYTES         = 4;
+
+   static constexpr std::array<std::uint8_t, MASK_BYTES> MASK{0x11, 0x22, 0x33, 0x44};
+   std::string                                           frame{};
+   frame.push_back(static_cast<char>(FIN_TEXT_FRAME));
    auto const size = payload.size();
-   if (size <= 125) {
-      frame.push_back(static_cast<char>(0x80u | size));
-   } else if (size <= 0xffff) {
-      frame.push_back(static_cast<char>(0x80u | 126u));
-      frame.push_back(static_cast<char>((size >> 8) & 0xff));
-      frame.push_back(static_cast<char>(size & 0xff));
+   if (size <= SHORT_PAYLOAD_MAX) {
+      frame.push_back(static_cast<char>(MASK_FLAG | size));
+   } else if (size <= MEDIUM_PAYLOAD_MAX) {
+      frame.push_back(static_cast<char>(MASK_FLAG | MEDIUM_LENGTH_CODE));
+      frame.push_back(static_cast<char>((size >> BYTE_BITS) & BYTE_MASK));
+      frame.push_back(static_cast<char>(size & BYTE_MASK));
    } else {
-      frame.push_back(static_cast<char>(0x80u | 127u));
-      for (int shift = 56; shift >= 0; shift -= 8) {
-         frame.push_back(static_cast<char>((static_cast<std::uint64_t>(size) >> shift) & 0xff));
+      frame.push_back(static_cast<char>(MASK_FLAG | LONG_LENGTH_CODE));
+      for (int shift = LONG_SHIFT_START; shift >= 0; shift -= static_cast<int>(BYTE_BITS)) {
+         frame.push_back(
+           static_cast<char>((static_cast<std::uint64_t>(size) >> shift) & BYTE_MASK)
+         );
       }
    }
 
-   frame.append(reinterpret_cast<char const*>(MASK.data()), MASK.size());
+   for (auto const byte : MASK) {
+      frame.push_back(static_cast<char>(byte));
+   }
    for (std::size_t i = 0; i < size; ++i) {
-      frame.push_back(static_cast<char>(static_cast<unsigned char>(payload[i]) ^ MASK[i % 4]));
+      frame.push_back(
+        static_cast<char>(static_cast<unsigned char>(payload.at(i)) ^ MASK.at(i % MASK_BYTES))
+      );
    }
 
    return frame;
@@ -1508,23 +1623,29 @@ MaskedTextFrame(std::string_view payload) {
 TEST_CASE("WebSocketProtocol enforces a configured maximum message size", "[security]") {
    using Role = WebSocketProtocol::Role;
 
+   constexpr std::size_t MESSAGE_LIMIT        = 64;
+   constexpr std::size_t CLOSE_FIN_TEXT       = 0x88;
+   constexpr std::size_t CLOSE_STATUS_HIGH    = 0x03;
+   constexpr std::size_t CLOSE_STATUS_LOW     = 0xf1;
+   constexpr std::size_t CLOSE_FRAME_MIN_SIZE = 4;
+
    // Exactly at the limit: accepted.
-   WebSocketProtocol accepting{Role::SERVER, 64};
-   auto const        exact    = MaskedTextFrame(std::string(64, 'a'));
+   WebSocketProtocol accepting{Role::SERVER, MESSAGE_LIMIT};
+   auto const        exact    = MaskedTextFrame(std::string(MESSAGE_LIMIT, 'a'));
    auto const        messages = accepting.Feed(std::span<char const>{exact});
    REQUIRE(messages.size() == 1);
-   REQUIRE(messages[0] == std::string(64, 'a'));
+   REQUIRE(messages.at(0) == std::string(MESSAGE_LIMIT, 'a'));
 
    // One byte over the limit: the peer is told 1009 (message too big) and input stops.
-   WebSocketProtocol rejecting{Role::SERVER, 64};
-   auto const        over = MaskedTextFrame(std::string(65, 'a'));
+   WebSocketProtocol rejecting{Role::SERVER, MESSAGE_LIMIT};
+   auto const        over = MaskedTextFrame(std::string(MESSAGE_LIMIT + 1, 'a'));
    REQUIRE(rejecting.Feed(std::span<char const>{over}).empty());
    REQUIRE_FALSE(rejecting.WantsInput());
    auto const close = rejecting.TakeOutput();
-   REQUIRE(close.size() >= 4);
-   REQUIRE(static_cast<unsigned char>(close[0]) == 0x88);
-   REQUIRE(static_cast<unsigned char>(close[2]) == 0x03);
-   REQUIRE(static_cast<unsigned char>(close[3]) == 0xf1);
+   REQUIRE(close.size() >= CLOSE_FRAME_MIN_SIZE);
+   REQUIRE(static_cast<unsigned char>(close.at(0)) == CLOSE_FIN_TEXT);
+   REQUIRE(static_cast<unsigned char>(close.at(2)) == CLOSE_STATUS_HIGH);
+   REQUIRE(static_cast<unsigned char>(close.at(3)) == CLOSE_STATUS_LOW);
 
    // Zero falls back to the default 16 MiB ceiling rather than disabling the limit.
    WebSocketProtocol fallback{Role::SERVER, 0};
@@ -1535,6 +1656,10 @@ TEST_CASE("WebSocketProtocol enforces a configured maximum message size", "[secu
 TEST_CASE("permessage-deflate inflation is bounded by the message limit", "[security][deflate]") {
    using Role = WebSocketProtocol::Role;
 
+   constexpr std::size_t SMALL_LIMIT_BYTES = 256;
+   constexpr std::size_t OVERSIZED_PAYLOAD = 4096;
+   constexpr std::size_t WITHIN_LIMIT_FILL = 200;
+
    WebSocketDeflate const config{
      .enabled_                    = true,
      .client_no_context_takeover_ = true,
@@ -1543,26 +1668,28 @@ TEST_CASE("permessage-deflate inflation is bounded by the message limit", "[secu
 
    // A small compressed frame that inflates far beyond the server's 256-byte ceiling.
    WebSocketProtocol client{Role::CLIENT};
-   WebSocketProtocol server{Role::SERVER, 256};
+   WebSocketProtocol server{Role::SERVER, SMALL_LIMIT_BYTES};
    client.EnableDeflate(config);
    server.EnableDeflate(config);
 
-   auto const payload = std::string(4096, 'a');
+   auto const payload = std::string(OVERSIZED_PAYLOAD, 'a');
    client.QueueText(payload);
    auto const wire = client.TakeOutput();
-   REQUIRE(wire.size() < 256);  // below the wire limit: only the inflated size trips it
+   REQUIRE(
+     wire.size() < SMALL_LIMIT_BYTES
+   );  // below the wire limit: only the inflated size trips it
 
    REQUIRE_THROWS_AS(server.Feed(std::span<char const>{wire}), std::runtime_error);
 
    // A payload within the limit still round-trips.
    WebSocketProtocol small_client{Role::CLIENT};
-   WebSocketProtocol small_server{Role::SERVER, 256};
+   WebSocketProtocol small_server{Role::SERVER, SMALL_LIMIT_BYTES};
    small_client.EnableDeflate(config);
    small_server.EnableDeflate(config);
-   small_client.QueueText(std::string(200, 'b'));
+   small_client.QueueText(std::string(WITHIN_LIMIT_FILL, 'b'));
    auto const received = small_server.Feed(std::span<char const>{small_client.TakeOutput()});
    REQUIRE(received.size() == 1);
-   REQUIRE(received[0] == std::string(200, 'b'));
+   REQUIRE(received.at(0) == std::string(WITHIN_LIMIT_FILL, 'b'));
 }
 #endif
 
@@ -1583,35 +1710,11 @@ TEST_CASE(
       return HttpResponse::Text(Status::OK, "alive");
    });
    server.OnUpgrade([](Server::Request const& request, std::shared_ptr<AsyncSocket> socket) {
-      auto body = [request, socket]() -> Promise<void> {
-         auto stream =
-           co_await WebSocketStream::Accept(socket, request.Raw(), request.ConfiguredLimits());
-
-         // Outgoing message above the listener limit is rejected, not queued.
-         bool oversized_rejected = false;
-         try {
-            co_await stream->WriteText(
-              std::string(request.ConfiguredLimits().ws_message_bytes_ + 1, 'x')
-            );
-         } catch (std::exception const&) {
-            oversized_rejected = true;
-         }
-
-         co_await stream->WriteText(oversized_rejected ? "OUT-REJECTED" : "OUT-ACCEPTED");
-
-         try {
-            while (auto message = co_await stream->Read()) {
-               co_await stream->WriteText(*message);
-            }
-         } catch (std::exception const&) {
-            // An oversized inbound message tears the stream down; that is the intended outcome.
-         }
-      };
-      return Promise<void>{std::move(body)};
+      return ServeLimitedWebSocket(std::move(socket), request);
    });
 
    auto const        running = server.Run();
-   ServerGuard const guard{.server_ = server, .running_ = running};
+   ServerGuard const guard{server, running};
    auto const        port = server.Port();
    REQUIRE(port != 0);
 
@@ -1624,20 +1727,22 @@ TEST_CASE(
    REQUIRE(handshake.starts_with("HTTP/1.1 101"));
 
    // First frame: the server reports its oversized write was rejected.
-   auto const control = ws.ReadBytes(2);
-   REQUIRE(control.size() == 2);
-   REQUIRE(static_cast<unsigned char>(control[0]) == 0x81);
-   auto const control_length = static_cast<unsigned char>(control[1]);
+   constexpr std::size_t UNMASKED_TEXT_FRAME = 0x81;
+   constexpr std::size_t MASK_HEADER_BYTES   = 2;
+   auto const            control             = ws.ReadBytes(MASK_HEADER_BYTES);
+   REQUIRE(control.size() == MASK_HEADER_BYTES);
+   REQUIRE(static_cast<unsigned char>(control.at(0)) == UNMASKED_TEXT_FRAME);
+   auto const control_length = static_cast<unsigned char>(control.at(1));
    REQUIRE(control_length == std::string_view{"OUT-REJECTED"}.size());
    auto const control_payload = ws.ReadBytes(control_length);
    REQUIRE(control_payload == "OUT-REJECTED");
 
    // A message inside the limit is echoed.
    ws.Send(MaskedTextFrame("ping"));
-   auto const echo_head = ws.ReadBytes(2);
-   REQUIRE(echo_head.size() == 2);
-   REQUIRE(static_cast<unsigned char>(echo_head[0]) == 0x81);
-   REQUIRE(static_cast<unsigned char>(echo_head[1]) == 4);
+   auto const echo_head = ws.ReadBytes(MASK_HEADER_BYTES);
+   REQUIRE(echo_head.size() == MASK_HEADER_BYTES);
+   REQUIRE(static_cast<unsigned char>(echo_head.at(0)) == UNMASKED_TEXT_FRAME);
+   REQUIRE(static_cast<unsigned char>(echo_head.at(1)) == 4);
    REQUIRE(ws.ReadBytes(4) == "ping");
 
    // One byte over the listener's ws_message_bytes_ closes the connection without an echo. The
@@ -1668,9 +1773,17 @@ struct TempDirectory {
       path_ = std::filesystem::temp_directory_path() / (std::string{prefix} + "-" + token);
       std::filesystem::create_directories(path_);
    }
-   ~TempDirectory() {
+   TempDirectory(TempDirectory const&)            = delete;
+   TempDirectory& operator=(TempDirectory const&) = delete;
+   TempDirectory(TempDirectory&&)                 = delete;
+   TempDirectory& operator=(TempDirectory&&)      = delete;
+   ~TempDirectory() noexcept {
       std::error_code error{};
-      std::filesystem::remove_all(path_, error);
+      try {
+         std::filesystem::remove_all(path_, error);
+      } catch (...) {
+         static_cast<void>(0);  // Best effort cleanup: the test result must not depend on it.
+      }
    }
 };
 
@@ -1683,15 +1796,19 @@ ReadFile(std::string const& path) {
 }  // namespace
 
 TEST_CASE("RotatingLogSink rotates files and bounds their count", "[security]") {
-   TempDirectory const directory{"vfrnav-log"};
-   auto const          log_path = (directory.path_ / "access.log").string();
+   constexpr std::size_t LOG_MAX_BYTES    = 120;
+   constexpr std::size_t LOG_MAX_FILES    = 2;
+   constexpr int         LOG_LINE_COUNT   = 12;
+   constexpr std::size_t LOG_LINE_PADDING = 30;
+   TempDirectory const   directory{"vfrnav-log"};
+   auto const            log_path = (directory.path_ / "access.log").string();
 
-   RotatingLogSink sink{log_path, 120, 2};
+   RotatingLogSink sink{log_path, LOG_MAX_BYTES, LOG_MAX_FILES};
    REQUIRE(sink.Healthy());
    REQUIRE(sink.Path() == log_path);
 
-   for (int i = 0; i < 12; ++i) {
-      sink.Write("line-" + std::to_string(i) + "-" + std::string(30, 'x'));
+   for (int i = 0; i < LOG_LINE_COUNT; ++i) {
+      sink.Write("line-" + std::to_string(i) + "-" + std::string(LOG_LINE_PADDING, 'x'));
    }
 
    REQUIRE(sink.Healthy());
@@ -1705,7 +1822,7 @@ TEST_CASE("RotatingLogSink rotates files and bounds their count", "[security]") 
    // The active file contains the most recent line.
    auto const active = ReadFile(log_path);
    REQUIRE(active.find("line-11-") != std::string::npos);
-   REQUIRE(active.size() <= 120);
+   REQUIRE(active.size() <= LOG_MAX_BYTES);
 
    // Rotation never splits a line: the oldest kept rotation holds earlier lines, while the oldest
    // lines were discarded once `max_files_` rotations piled up.
@@ -1716,23 +1833,30 @@ TEST_CASE("RotatingLogSink rotates files and bounds their count", "[security]") 
 }
 
 TEST_CASE("The policy writes access records to a rotating log file", "[security]") {
-   TempDirectory const directory{"vfrnav-access"};
-   auto const          log_path = (directory.path_ / "logs" / "access.log").string();
+   constexpr std::size_t LOG_MAX_BYTES   = 256;
+   constexpr std::size_t LOG_MAX_FILES   = 3;
+   constexpr int         LOG_ENTRY_COUNT = 10;
+   constexpr std::size_t LOG_ENTRY_BYTES = 100;
+   TempDirectory const   directory{"vfrnav-access"};
+   auto const            log_path = (directory.path_ / "logs" / "access.log").string();
 
    SecurityOptions options = ProxyOptions();
    options.log_file_       = log_path;
-   options.log_max_bytes_  = 256;
-   options.log_max_files_  = 3;
+   options.log_max_bytes_  = LOG_MAX_BYTES;
+   options.log_max_files_  = LOG_MAX_FILES;
    SecurityPolicy policy{options};
 
    auto const request = MakeRequest(
      Method::GET, "/ws?token=" + PROXY_SECRET + "&x=1", {{"X-JSProNet-Auth", PROXY_SECRET}}
    );
 
-   for (int i = 0; i < 10; ++i) {
+   for (int i = 0; i < LOG_ENTRY_COUNT; ++i) {
       policy.LogAccess(
         ExchangeResult{
-          .status_ = Status::OK, .bytes_ = 100, .keep_alive_ = true, .peer_ = "127.0.0.1"
+          .status_     = Status::OK,
+          .bytes_      = LOG_ENTRY_BYTES,
+          .keep_alive_ = true,
+          .peer_       = "127.0.0.1"
         },
         request,
         "127.0.0.1"
@@ -1752,7 +1876,7 @@ TEST_CASE("TLS reload and version policy", "[security]") {
       options.exposure_      = Exposure::DIRECT;
       options.allowed_hosts_ = {"vfrnav.example.com"};
       options.shared_secret_ = PROXY_SECRET;
-      options.port_          = 8443;
+      options.port_          = TLS_PORT;
       auto const stub        = std::make_shared<StubTlsEngine>();
       options.tls_           = stub;
 
@@ -1784,10 +1908,13 @@ TEST_CASE(
   "The in-flight concurrency budget answers 503 when saturated",
   "[security][integration]"
 ) {
-   SecurityOptions options{};
+   constexpr std::uint32_t IN_FLIGHT_RATE       = 50;
+   constexpr int           SLOT_OCCUPY_WAIT_MS  = 80;
+   constexpr int           SLOT_RELEASE_WAIT_MS = 50;
+   SecurityOptions         options{};
    options.port_                = 0;
-   options.request_burst_       = 50;
-   options.requests_per_second_ = 50;
+   options.request_burst_       = IN_FLIGHT_RATE;
+   options.requests_per_second_ = IN_FLIGHT_RATE;
 
    ServerConfig config{};
    static_cast<void>(Secure(config, options));
@@ -1796,19 +1923,20 @@ TEST_CASE(
    auto const server_owner = Server::Create(config);
    Server&    server       = *server_owner;
    server.OnRequest([](Server::Request const&) {
-      std::this_thread::sleep_for(std::chrono::milliseconds{300});
+      constexpr int HANDLER_DELAY_MS = 300;
+      std::this_thread::sleep_for(std::chrono::milliseconds{HANDLER_DELAY_MS});
       return HttpResponse::Text(Status::OK, "slow");
    });
 
    auto const        running = server.Run();
-   ServerGuard const guard{.server_ = server, .running_ = running};
+   ServerGuard const guard{server, running};
    auto const        port = server.Port();
    REQUIRE(port != 0);
 
    // First request occupies the single in-flight slot while its handler sleeps.
    RawConnection first{port};
    first.Send("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-   std::this_thread::sleep_for(std::chrono::milliseconds{80});
+   std::this_thread::sleep_for(std::chrono::milliseconds{SLOT_OCCUPY_WAIT_MS});
 
    // Second concurrent request is shed with 503 + Retry-After.
    RawConnection second{port};
@@ -1823,7 +1951,7 @@ TEST_CASE(
    REQUIRE(BodyOf(slow) == "slow");
 
    // Once the handler returned, a new request is admitted again.
-   std::this_thread::sleep_for(std::chrono::milliseconds{50});
+   std::this_thread::sleep_for(std::chrono::milliseconds{SLOT_RELEASE_WAIT_MS});
    RawConnection after{port};
    auto const ok = after.Request("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
    REQUIRE(StatusCodeOf(ok) == 200);
@@ -1831,10 +1959,11 @@ TEST_CASE(
 }
 
 TEST_CASE("PROXY protocol v1 supplies the client address", "[security][integration]") {
-   SecurityOptions options{};
+   constexpr std::uint32_t PROXY_TEST_RATE = 100;
+   SecurityOptions         options{};
    options.port_                = 0;
-   options.request_burst_       = 100;
-   options.requests_per_second_ = 100;
+   options.request_burst_       = PROXY_TEST_RATE;
+   options.requests_per_second_ = PROXY_TEST_RATE;
 
    ServerConfig config{};
    static_cast<void>(Secure(config, options));
@@ -1847,7 +1976,7 @@ TEST_CASE("PROXY protocol v1 supplies the client address", "[security][integrati
    });
 
    auto const        running = server.Run();
-   ServerGuard const guard{.server_ = server, .running_ = running};
+   ServerGuard const guard{server, running};
    auto const        port = server.Port();
    REQUIRE(port != 0);
 
@@ -1880,4 +2009,48 @@ TEST_CASE("PROXY protocol v1 supplies the client address", "[security][integrati
      "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
    );
    REQUIRE(StatusCodeOf(refused_port) == 400);
+}
+
+TEST_CASE(
+  "Throwing guard and response filter are contained on upgrades",
+  "[security][integration]"
+) {
+   ServerConfig config{};
+   config.port_                = 0;
+   config.require_same_origin_ = false;
+   config.allowed_hosts_       = {"localhost"};
+   config.request_guard_ =
+     [](HttpRequest const&, std::string_view, bool) -> std::optional<HttpResponse> {
+      throw std::runtime_error{"guard boom"};
+   };
+   config.response_filter_ = [](HttpRequest const&, HttpResponse&, std::string_view) {
+      throw std::runtime_error{"filter boom"};
+   };
+
+   auto server         = Server::Create(config);
+   bool upgrade_called = false;
+   server->OnUpgrade(
+     [&upgrade_called](Server::Request const&, std::shared_ptr<AsyncSocket> socket) {
+        upgrade_called = true;
+        (void)socket;
+        return Promise<void>{[]() -> Promise<void> {
+           co_return;
+        }};
+     }
+   );
+   server->OnRequest([](Server::Request const&) {
+      return HttpResponse::Text(Status::OK, "ok");
+   });
+
+   auto const        running = server->Run();
+   ServerGuard const guard{*server, running};
+
+   RawConnection connection{server->Port()};
+   auto const    response = connection.Request(
+     "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+     "Origin: http://localhost\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+     "Sec-WebSocket-Version: 13\r\n\r\n"
+   );
+   REQUIRE(StatusCodeOf(response) == 500);
+   REQUIRE_FALSE(upgrade_called);
 }

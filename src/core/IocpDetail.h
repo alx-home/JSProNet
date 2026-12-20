@@ -121,6 +121,8 @@ struct IocpOperation {
 
    IocpOperation(IocpOperation const&)            = delete;
    IocpOperation& operator=(IocpOperation const&) = delete;
+   IocpOperation(IocpOperation&&)                 = delete;
+   IocpOperation& operator=(IocpOperation&&)      = delete;
 };
 
 }  // namespace transport::detail

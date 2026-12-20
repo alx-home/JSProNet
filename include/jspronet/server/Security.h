@@ -130,6 +130,36 @@ enum class Exposure : std::uint8_t {
 /** @brief Connection ceiling and shedding policy for an internet-facing listener. */
 [[nodiscard]] ConnectionPolicy HardenedPolicy() noexcept;
 
+/** @brief Default tuning values used by the security helpers. */
+namespace security_defaults {
+/** @brief One kibibyte in bytes. */
+inline constexpr std::size_t KIB = 1024;
+/** @brief One mebibyte in bytes. */
+inline constexpr std::size_t MIB = KIB * KIB;
+/** @brief Default size at which an access log rotates. */
+inline constexpr std::size_t LOG_MAX_BYTES = 10 * MIB;
+/** @brief Default number of rotated access log files retained. */
+inline constexpr std::size_t LOG_MAX_FILES = 5;
+/** @brief Default capacity of the in-memory session store. */
+inline constexpr std::size_t SESSION_STORE_MAX_ENTRIES = 4096;
+/** @brief Default sustained per-client request budget. */
+inline constexpr std::uint32_t REQUESTS_PER_SECOND = 20;
+/** @brief Default per-client request burst. */
+inline constexpr std::uint32_t REQUEST_BURST = 40;
+/** @brief Default upper bound on tracked rate-limit buckets. */
+inline constexpr std::size_t MAX_RATE_LIMIT_CLIENTS = 1024;
+/** @brief Default sliding session lifetime. */
+inline constexpr std::chrono::seconds SESSION_TTL{std::chrono::hours{12}};
+/** @brief Default absolute session lifetime. */
+inline constexpr std::chrono::seconds SESSION_ABSOLUTE_TTL{std::chrono::hours{24}};
+/** @brief Default duration of an automatic ban. */
+inline constexpr std::chrono::seconds AUTO_BAN_DURATION{std::chrono::minutes{15}};
+/** @brief Default window for counting authentication failures before a ban. */
+inline constexpr std::chrono::seconds AUTO_BAN_WINDOW{std::chrono::minutes{5}};
+/** @brief Default upper bound on tracked banned clients. */
+inline constexpr std::size_t MAX_BANNED_CLIENTS = 1024;
+}  // namespace security_defaults
+
 /**
  * @brief Append-only access-log file with size-based rotation.
  *
@@ -147,13 +177,16 @@ public:
     */
    explicit RotatingLogSink(
      std::string path,
-     std::size_t max_bytes = 10 * 1024 * 1024,
-     std::size_t max_files = 5
-   ) noexcept(false);
+     std::size_t max_bytes = security_defaults::LOG_MAX_BYTES,
+     std::size_t max_files = security_defaults::LOG_MAX_FILES
+   );
+   /** @brief Flush and close the active log file. */
    ~RotatingLogSink();
 
    RotatingLogSink(RotatingLogSink const&)            = delete;
    RotatingLogSink& operator=(RotatingLogSink const&) = delete;
+   RotatingLogSink(RotatingLogSink&&)                 = delete;
+   RotatingLogSink& operator=(RotatingLogSink&&)      = delete;
 
    /** @brief Append one line (a trailing newline is added). */
    void Write(std::string_view line) noexcept;
@@ -161,6 +194,7 @@ public:
    /** @brief Flush buffered data to disk. */
    void Flush() noexcept;
 
+   /** @brief Path of the active log file. */
    [[nodiscard]] std::string const& Path() const noexcept { return path_; }
    /** @brief Number of rotations performed since construction. */
    [[nodiscard]] std::size_t Rotations() const noexcept;
@@ -168,17 +202,27 @@ public:
    [[nodiscard]] bool Healthy() const noexcept;
 
 private:
+   /** @brief Rotate and reopen the file; the caller holds `mutex_`. */
    bool RotateLocked() noexcept;
 
-   std::string        path_;
-   std::string        temporary_;
-   std::size_t        max_bytes_{};
-   std::size_t        max_files_{};
+   /** @brief Path of the active log file. */
+   std::string path_;
+   /** @brief Staging name reserved for future atomic rotations. */
+   std::string temporary_;
+   /** @brief Size at which the file is rotated; zero disables rotation. */
+   std::size_t max_bytes_{};
+   /** @brief Number of rotated files retained. */
+   std::size_t max_files_{};
+   /** @brief Serializes writes, flushes and rotations. */
    mutable std::mutex mutex_;
-   std::ofstream      file_{};
-   std::size_t        size_{0};
-   std::size_t        rotations_{0};
-   bool               healthy_{false};
+   /** @brief Active output stream. */
+   std::ofstream file_{};
+   /** @brief Bytes currently written to the active file. */
+   std::size_t size_{0};
+   /** @brief Rotations performed since construction. */
+   std::size_t rotations_{0};
+   /** @brief Whether the active file is usable. */
+   bool healthy_{false};
 };
 
 /** @brief Persistent record of one authenticated session, in Unix epoch milliseconds. */
@@ -203,9 +247,12 @@ struct SessionRecord {
  */
 class ISessionStore {
 public:
+   /** @brief Destroy the store through the interface. */
    virtual ~ISessionStore()                       = default;
    ISessionStore(ISessionStore const&)            = delete;
    ISessionStore& operator=(ISessionStore const&) = delete;
+   ISessionStore(ISessionStore&&)                 = delete;
+   ISessionStore& operator=(ISessionStore&&)      = delete;
 
    /**
     * @brief Store a new session record.
@@ -250,7 +297,9 @@ protected:
  */
 class InMemorySessionStore final : public ISessionStore {
 public:
-   explicit InMemorySessionStore(std::size_t max_entries = 4096) noexcept;
+   explicit InMemorySessionStore(
+     std::size_t max_entries = security_defaults::SESSION_STORE_MAX_ENTRIES
+   );
 
    bool Insert(std::string_view id, SessionRecord const& record) override;
    [[nodiscard]] std::optional<SessionRecord> Find(std::string_view id) const override;
@@ -263,8 +312,8 @@ public:
    [[nodiscard]] std::size_t MaxEntries() const noexcept { return max_entries_; }
 
 private:
-   std::size_t                                    max_entries_{4096};
-   mutable std::mutex                             mutex_;
+   std::size_t        max_entries_{security_defaults::SESSION_STORE_MAX_ENTRIES};
+   mutable std::mutex mutex_;
    std::unordered_map<std::string, SessionRecord> entries_;
 };
 
@@ -305,15 +354,15 @@ struct SecurityOptions {
    /** @brief Cookie carrying the session identifier. */
    std::string session_cookie_name_{"jspronet_session"};
    /** @brief Sustained per-client request budget, in requests per second. */
-   std::uint32_t requests_per_second_{20};
+   std::uint32_t requests_per_second_{security_defaults::REQUESTS_PER_SECOND};
    /** @brief Per-client burst size, in requests. */
-   std::uint32_t request_burst_{40};
+   std::uint32_t request_burst_{security_defaults::REQUEST_BURST};
    /** @brief Upper bound on tracked rate-limit buckets. */
-   std::size_t max_rate_limit_clients_{1024};
+   std::size_t max_rate_limit_clients_{security_defaults::MAX_RATE_LIMIT_CLIENTS};
    /** @brief Session lifetime; slid forward on every use. */
-   std::chrono::seconds session_ttl_{12 * 60 * 60};
+   std::chrono::seconds session_ttl_{security_defaults::SESSION_TTL};
    /** @brief Absolute session lifetime, regardless of activity; zero disables the cap. */
-   std::chrono::seconds session_absolute_ttl_{24 * 60 * 60};
+   std::chrono::seconds session_absolute_ttl_{security_defaults::SESSION_ABSOLUTE_TTL};
    /** @brief Override for the `Content-Security-Policy` header; empty keeps the safe default. */
    std::string content_security_policy_{};
    /** @brief `Strict-Transport-Security` value sent by the `DIRECT` profile. */
@@ -322,19 +371,19 @@ struct SecurityOptions {
     *  auto-banned. Zero disables automatic banning. */
    std::size_t auto_ban_threshold_{0};
    /** @brief Duration of an automatic ban. */
-   std::chrono::seconds auto_ban_duration_{15 * 60};
+   std::chrono::seconds auto_ban_duration_{security_defaults::AUTO_BAN_DURATION};
    /** @brief Window in which authentication failures are counted for auto-banning. */
-   std::chrono::seconds auto_ban_window_{5 * 60};
+   std::chrono::seconds auto_ban_window_{security_defaults::AUTO_BAN_WINDOW};
    /** @brief Upper bound on tracked banned clients. */
-   std::size_t max_banned_clients_{1024};
+   std::size_t max_banned_clients_{security_defaults::MAX_BANNED_CLIENTS};
    /** @brief Whether the policy emits structured JSON access log lines. */
    bool log_access_{true};
    /** @brief Optional access-log file path; empty writes to `stderr` or the installed sink. */
    std::string log_file_{};
    /** @brief Rotate the access-log file when a write would exceed this size (0 disables). */
-   std::size_t log_max_bytes_{10 * 1024 * 1024};
+   std::size_t log_max_bytes_{security_defaults::LOG_MAX_BYTES};
    /** @brief Number of rotated access-log files kept. */
-   std::size_t log_max_files_{5};
+   std::size_t log_max_files_{security_defaults::LOG_MAX_FILES};
    /** @brief Send `Cache-Control: no-store` on every response. */
    bool no_store_{true};
    /** @brief Bound port, used to derive the allowed browser origins. */
@@ -349,6 +398,7 @@ struct SecurityOptions {
  */
 class SecurityPolicy {
 public:
+   /** @brief Clock used for rate-limit, ban and session timestamps. */
    using Clock = std::chrono::steady_clock;
 
    /**
@@ -366,17 +416,23 @@ public:
    explicit SecurityPolicy(
      SecurityOptions                options,
      std::shared_ptr<ISessionStore> session_store = nullptr
-   ) noexcept(false);
+   );
+
+   /** @brief Release the policy and its session store reference. */
+   ~SecurityPolicy() = default;
 
    /** @brief Session store in use. */
    [[nodiscard]] std::shared_ptr<ISessionStore> Sessions() const noexcept { return session_store_; }
 
    SecurityPolicy(SecurityPolicy const&)            = delete;
    SecurityPolicy& operator=(SecurityPolicy const&) = delete;
+   SecurityPolicy(SecurityPolicy&&)                 = delete;
+   SecurityPolicy& operator=(SecurityPolicy&&)      = delete;
 
    /** @brief Validated, completed options. */
    [[nodiscard]] SecurityOptions const& Options() const noexcept { return options_; }
-   [[nodiscard]] Exposure               GetExposure() const noexcept { return options_.exposure_; }
+   /** @brief Deployment profile selected by the options. */
+   [[nodiscard]] Exposure GetExposure() const noexcept { return options_.exposure_; }
    /** @brief Browser origins accepted on upgrades, derived or explicit. */
    [[nodiscard]] std::vector<std::string> const& AllowedOrigins() const noexcept {
       return allowed_origins_;
@@ -443,14 +499,22 @@ public:
 
    /** @brief Security counters for metrics/monitoring. */
    struct Stats {
+      /** @brief Requests admitted by the policy. */
       std::uint64_t requests_allowed_{};
+      /** @brief Authentication failures observed. */
       std::uint64_t auth_failures_{};
+      /** @brief Upgrade origin checks refused. */
       std::uint64_t origin_refusals_{};
+      /** @brief Requests refused by rate limiting. */
       std::uint64_t rate_limited_{};
+      /** @brief Requests refused because the client is banned. */
       std::uint64_t banned_refusals_{};
+      /** @brief Successful secret rotations. */
       std::uint64_t secrets_rotated_{};
-      std::size_t   active_sessions_{};
-      std::size_t   banned_clients_{};
+      /** @brief Sessions currently stored. */
+      std::size_t active_sessions_{};
+      /** @brief Clients currently banned. */
+      std::size_t banned_clients_{};
    };
    /** @brief Snapshot of the security counters. */
    [[nodiscard]] Stats GetStats() const noexcept;
@@ -470,8 +534,11 @@ public:
 
    /** @brief Outcome of the admission decision for one request. */
    struct Authorization {
-      bool        allowed_{false};
-      Status      status_{Status::OK};
+      /** @brief Whether the request may proceed. */
+      bool allowed_{false};
+      /** @brief Status to return when refused. */
+      Status status_{Status::OK};
+      /** @brief Short refusal reason when refused. */
       std::string reason_{};
       /** @brief A valid credential was presented. */
       bool credential_presented_{false};
@@ -507,7 +574,9 @@ public:
 
    /** @brief Outcome of a token-bucket check. */
    struct RateDecision {
-      bool          allowed_{true};
+      /** @brief Whether a token was available. */
+      bool allowed_{true};
+      /** @brief Seconds to wait before retrying when refused. */
       std::uint32_t retry_after_s_{};
    };
 
@@ -587,6 +656,54 @@ private:
    /** @brief Convert a policy clock time point to Unix epoch milliseconds. */
    [[nodiscard]] std::int64_t ToEpochMs(Clock::time_point point) const noexcept;
 
+   /** @brief Whether the secret header is present and matches the active or previous secret. */
+   [[nodiscard]] bool
+   HeaderMatches(HttpRequest const& request, std::string_view peer) const noexcept;
+   /** @brief Whether the request carries a valid bearer token. */
+   [[nodiscard]] bool BearerMatches(HttpRequest const& request) const noexcept;
+   /** @brief Whether the request carries a valid query token. */
+   [[nodiscard]] bool QueryMatches(HttpRequest const& request) const;
+   /** @brief Whether the request carries a valid session cookie. */
+   [[nodiscard]] bool CookieMatches(HttpRequest const& request) const;
+   /** @brief Whether any credential (header, bearer, query or cookie) was presented. */
+   [[nodiscard]] bool AnyCredentialPresented(HttpRequest const& request) const;
+   /** @brief First valid credential among header, bearer token and query token. */
+   [[nodiscard]] std::optional<std::string> ValidCredential(
+     HttpRequest const& request,
+     std::string_view   peer,
+     bool               require_trusted_proxy
+   ) const;
+   /** @brief Whether `candidate` is present, non-empty and matches the active secret. */
+   [[nodiscard]] bool CredentialMatches(
+     std::optional<std::string_view> const& candidate
+   ) const noexcept;
+   /** @brief Whether the secret header may be honoured for this peer. */
+   [[nodiscard]] bool
+   HeaderCredentialAllowed(std::string_view peer, bool require_trusted_proxy) const noexcept;
+   /** @brief Record the presented credentials on the authorization result; returns validity. */
+   bool EvaluateCredentials(
+     HttpRequest const& request,
+     std::string_view   peer,
+     Authorization&     result
+   ) const;
+   /** @brief Check the origin of an upgrade; on refusal fills `result` and returns true. */
+   bool
+   RejectUpgradeOrigin(HttpRequest const& request, bool has_origin, Authorization& result) const;
+   /** @brief Whether an unauthenticated originless upgrade is the allowed local native client. */
+   [[nodiscard]] bool OriginlessLocalClient(HttpRequest const& request, bool has_origin) const;
+   /** @brief Mark an authorization result as allowed and count it. */
+   [[nodiscard]] Authorization AllowRequest(Authorization result) const noexcept;
+   /** @brief Mark an authorization result as refused for origin, counting the refusal. */
+   [[nodiscard]] Authorization RefuseOrigin(Authorization result, char const* reason) const;
+   /** @brief Mark an authorization result as unauthorized and record the failure. */
+   [[nodiscard]] Authorization RefuseUnauthorized(
+     Authorization      result,
+     HttpRequest const& request,
+     std::string_view   peer
+   ) const;
+   /** @brief Evict the least recently used rate-limit bucket; the caller holds `rate_mutex_`. */
+   void EvictOldestBucketLocked() const;
+
    struct Bucket {
       double            tokens_{0.0};
       Clock::time_point updated_{};
@@ -607,11 +724,11 @@ private:
    void PurgeExpiredBans(Clock::time_point now) const noexcept;
 
    SecurityOptions                                            options_;
+   std::string                                                local_token_;
    std::string                                                secret_;
    std::vector<std::string>                                   previous_secrets_{};
-   std::string                                                local_token_;
-   std::vector<std::string>                                   allowed_origins_;
    bool                                                       explicit_origins_{false};
+   std::vector<std::string>                                   allowed_origins_;
    std::shared_ptr<ISessionStore>                             session_store_{};
    mutable std::mutex                                         rate_mutex_;
    mutable std::unordered_map<std::string, Bucket>            buckets_;

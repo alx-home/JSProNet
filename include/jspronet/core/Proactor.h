@@ -34,9 +34,6 @@ SOFTWARE.
 
 #if defined(_WIN32)
 /** @brief Whether this build can use I/O completion ports. */
-#   define JSPRONET_HAS_IOCP 1
-#else
-#   define JSPRONET_HAS_IOCP 0
 #endif
 
 namespace transport {
@@ -68,6 +65,8 @@ public:
 
    IIoProactor(IIoProactor const&)            = delete;
    IIoProactor& operator=(IIoProactor const&) = delete;
+   IIoProactor(IIoProactor&&)                 = delete;
+   IIoProactor& operator=(IIoProactor&&)      = delete;
 
 protected:
    /**

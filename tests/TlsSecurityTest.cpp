@@ -40,6 +40,7 @@ SOFTWARE.
  * OpenSSL available; the Schannel section only on Windows with `JSPRONET_SCHANNEL=ON`.
  */
 
+#include <jspronet/client/OpenSslClientTls.h>
 #include <jspronet/server/OpenSslTls.h>
 #include <jspronet/server/SchannelTls.h>
 #include <jspronet/server/Security.h>
@@ -47,7 +48,6 @@ SOFTWARE.
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
@@ -62,6 +62,8 @@ SOFTWARE.
 
 #if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
 #   include <jspronet/core/Error.h>
+#   include <jspronet/core/SocketPlatform.h>
+#   include <jspronet/core/Transport.h>
 
 #   include <openssl/err.h>
 #   include <openssl/pem.h>
@@ -80,28 +82,39 @@ SOFTWARE.
 #      include <ws2tcpip.h>
 #   else
 #      include <arpa/inet.h>
+#      include <fcntl.h>
 #      include <netinet/in.h>
 #      include <sys/socket.h>
 #      include <unistd.h>
 #   endif
+extern "C" BIO* jspronet_openssl_socket_bio(transport::NativeSocket socket);
 #endif
 
 namespace {
 
 std::string const DIRECT_SECRET = "0123456789abcdef-direct-secret";
 
+constexpr std::size_t TOKEN_BYTES = 8;
+
 /** @brief Unique temporary directory removed on destruction. */
 struct TempDirectory {
    std::filesystem::path path_{};
    explicit TempDirectory(std::string_view prefix) {
-      static std::atomic<int> s__counter{0};
       path_ = std::filesystem::temp_directory_path()
-              / (std::string{prefix} + "-" + std::to_string(s__counter.fetch_add(1)));
+              / (std::string{prefix} + "-" + transport::RandomTokenHex(TOKEN_BYTES));
       std::filesystem::create_directories(path_);
    }
-   ~TempDirectory() {
+   TempDirectory(TempDirectory const&)            = delete;
+   TempDirectory& operator=(TempDirectory const&) = delete;
+   TempDirectory(TempDirectory&&)                 = delete;
+   TempDirectory& operator=(TempDirectory&&)      = delete;
+   ~TempDirectory() noexcept {
       std::error_code error{};
-      std::filesystem::remove_all(path_, error);
+      try {
+         std::filesystem::remove_all(path_, error);
+      } catch (...) {
+         static_cast<void>(0);  // Best effort cleanup: the test result must not depend on it.
+      }
    }
 };
 
@@ -112,7 +125,17 @@ StatusCodeOf(std::string_view response) {
       return 0;
    }
 
-   return std::atoi(std::string{response.substr(space + 1, 3)}.c_str());
+   constexpr int DECIMAL_BASE = 10;
+   int           status       = 0;
+
+   for (char const digit : response.substr(space + 1, 3)) {
+      if (digit < '0' || digit > '9') {
+         return 0;
+      }
+      status = status * DECIMAL_BASE + (digit - '0');
+   }
+
+   return status;
 }
 
 [[maybe_unused]] std::optional<std::string>
@@ -141,8 +164,8 @@ HeaderOf(std::string_view response, std::string_view name) {
 
             for (std::size_t i = 0; i < field.size(); ++i) {
                same = same
-                      && std::tolower(static_cast<unsigned char>(field[i]))
-                           == std::tolower(static_cast<unsigned char>(name[i]));
+                      && std::tolower(static_cast<unsigned char>(field.at(i)))
+                           == std::tolower(static_cast<unsigned char>(name.at(i)));
             }
 
             if (same) {
@@ -168,12 +191,27 @@ BodyOf(std::string_view response) {
                                               : std::string{response.substr(separator + 4)};
 }
 
+/** @brief Stops a running test server when the guard goes out of scope. */
 struct ServerGuard {
-   transport::Server&   server_;
-   Promise<void> const& running_;
-   ~ServerGuard() {
-      server_.Stop();
-      running_.WaitDone();
+   transport::Server*   server_{};
+   Promise<void> const* running_{};
+
+   ServerGuard(transport::Server& server, Promise<void> const& running) noexcept
+      : server_{&server}
+      , running_{&running} {}
+
+   ServerGuard(ServerGuard const&)            = delete;
+   ServerGuard& operator=(ServerGuard const&) = delete;
+   ServerGuard(ServerGuard&&)                 = delete;
+   ServerGuard& operator=(ServerGuard&&)      = delete;
+
+   ~ServerGuard() noexcept {
+      try {
+         server_->Stop();
+         running_->WaitDone();
+      } catch (...) {
+         static_cast<void>(0);  // A failing wait must not terminate the test process.
+      }
    }
 };
 
@@ -300,7 +338,9 @@ WriteSelfSigned(
      is_ca ? "critical,digitalSignature,keyEncipherment,keyCertSign"
            : "critical,digitalSignature,keyEncipherment"
    );
-   AddExtension(cert, NID_ext_key_usage, "serverAuth");
+   // A CA is used both as the TLS server certificate and as the trust anchor that signs client
+   // certificates, so its extended key usage must permit both purposes.
+   AddExtension(cert, NID_ext_key_usage, is_ca ? "serverAuth,clientAuth" : "serverAuth");
    AddExtension(cert, NID_subject_alt_name, "DNS:localhost,IP:127.0.0.1");
 
    if (X509_sign(cert, key, EVP_sha256()) <= 0) {
@@ -492,8 +532,8 @@ public:
          }
       }
 
-      fd_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      if (fd_ < 0) {
+      fd_ = static_cast<transport::NativeSocket>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+      if (!transport::SocketPlatform::Valid(fd_)) {
          Cleanup();
          throw std::runtime_error("socket() failed");
       }
@@ -513,7 +553,13 @@ public:
          ThrowOpenSsl("SSL_new");
       }
 
-      SSL_set_fd(ssl_, static_cast<int>(fd_));
+      BIO* bio = jspronet_openssl_socket_bio(fd_);
+      if (bio == nullptr) {
+         Cleanup();
+         ThrowOpenSsl("jspronet_openssl_socket_bio");
+      }
+
+      SSL_set_bio(ssl_, bio, bio);
       if (!options_.server_name.empty()) {
          SSL_set_tlsext_host_name(ssl_, options_.server_name.c_str());
 
@@ -638,21 +684,17 @@ private:
          ctx_ = nullptr;
       }
 
-      if (fd_ >= 0) {
-#   ifdef _WIN32
-         closesocket(fd_);
-#   else
-         close(fd_);
-#   endif
-         fd_ = -1;
+      if (transport::SocketPlatform::Valid(fd_)) {
+         transport::SocketPlatform::Close(fd_);
+         fd_ = static_cast<transport::NativeSocket>(-1);
       }
    }
 
-   Options  options_{};
-   SSL_CTX* ctx_{nullptr};
-   SSL*     ssl_{nullptr};
-   int      fd_{-1};
-   bool     handshaken_{false};
+   Options                 options_{};
+   SSL_CTX*                ctx_{nullptr};
+   SSL*                    ssl_{nullptr};
+   transport::NativeSocket fd_{static_cast<transport::NativeSocket>(-1)};
+   bool                    handshaken_{false};
 };
 
 }  // namespace
@@ -692,7 +734,7 @@ TEST_CASE(
    });
 
    auto const        running = server->Run();
-   ServerGuard const guard{.server_ = *server, .running_ = running};
+   ServerGuard const guard{*server, running};
    auto const        port = server->Port();
    REQUIRE(port != 0);
 
@@ -752,7 +794,7 @@ TEST_CASE("OpenSSL TLS version policy is enforced", "[security][tls][openssl]") 
    static_cast<void>(transport::Secure(config, options));
    auto              server  = transport::Server::Create(config);
    auto const        running = server->Run();
-   ServerGuard const guard{.server_ = *server, .running_ = running};
+   ServerGuard const guard{*server, running};
    auto const        port = server->Port();
 
    OpenSslClient::Options client_options{};
@@ -784,7 +826,7 @@ TEST_CASE("OpenSSL TLS version policy is enforced", "[security][tls][openssl]") 
    static_cast<void>(transport::Secure(strict_config, options));
    auto              strict_server  = transport::Server::Create(strict_config);
    auto const        strict_running = strict_server->Run();
-   ServerGuard const strict_guard{.server_ = *strict_server, .running_ = strict_running};
+   ServerGuard const strict_guard{*strict_server, strict_running};
    auto const        strict_port = strict_server->Port();
 
    OpenSslClient::Options tls12_only = client_options;
@@ -821,7 +863,7 @@ TEST_CASE("OpenSSL certificate hot reload serves the new certificate", "[securit
    auto const              policy  = transport::Secure(config, options);
    auto                    server  = transport::Server::Create(config);
    auto const              running = server->Run();
-   ServerGuard const       guard{.server_ = *server, .running_ = running};
+   ServerGuard const       guard{*server, running};
    auto const              port = server->Port();
 
    OpenSslClient::Options client_options{};
@@ -893,7 +935,7 @@ TEST_CASE(
    });
 
    auto const        running = server->Run();
-   ServerGuard const guard{.server_ = *server, .running_ = running};
+   ServerGuard const guard{*server, running};
    auto const        port = server->Port();
 
    // Without a client certificate the connection is refused (handshake or first request fails).
@@ -917,12 +959,210 @@ TEST_CASE(
       with_cert.client_key  = client_key.string();
       OpenSslClient client{port, with_cert};
       REQUIRE(client.Handshake());
-      auto const response =
-        client.Request("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      auto const response = client.Request(
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-JSProNet-Auth: " + DIRECT_SECRET
+        + "\r\nConnection: close\r\n\r\n"
+      );
       REQUIRE(StatusCodeOf(response) == 200);
       REQUIRE(BodyOf(response) == "mtls ok");
    }
 }
+
+TEST_CASE("OpenSSL engine validates TLS policy settings", "[security][tls][openssl]") {
+   TempDirectory const directory{"vfrnav-tls-policy"};
+   auto const          cert_path = directory.path_ / "server.crt";
+   auto const          key_path  = directory.path_ / "server.key";
+   WriteSelfSigned(cert_path, key_path, "localhost", 40, true);
+
+   auto config = [&]() {
+      return transport::OpenSslServerConfig{
+        .certificate_chain_file_ = cert_path.string(),
+        .private_key_file_       = key_path.string(),
+      };
+   };
+
+   // Legacy protocol bounds are accepted as engine policy even if the peer later refuses them.
+   for (auto const* version : {"1.0", "1.1", "1.3"}) {
+      auto settings         = config();
+      settings.min_version_ = version;
+      auto engine           = transport::MakeOpenSslTlsEngine(settings);
+      REQUIRE(engine != nullptr);
+   }
+
+   {
+      auto settings         = config();
+      settings.min_version_ = "9.9";
+      REQUIRE_THROWS_AS(transport::MakeOpenSslTlsEngine(settings), transport::TransportError);
+   }
+   {
+      auto settings         = config();
+      settings.max_version_ = "9.9";
+      REQUIRE_THROWS_AS(transport::MakeOpenSslTlsEngine(settings), transport::TransportError);
+   }
+   {
+      auto settings            = config();
+      settings.alpn_protocols_ = {""};
+      REQUIRE_THROWS_AS(transport::MakeOpenSslTlsEngine(settings), transport::TransportError);
+   }
+   {
+      auto settings            = config();
+      settings.alpn_protocols_ = {std::string(256, 'a')};
+      REQUIRE_THROWS_AS(transport::MakeOpenSslTlsEngine(settings), transport::TransportError);
+   }
+   {
+      auto settings         = config();
+      settings.cipher_list_ = "NOT-A-CIPHER";
+      REQUIRE_THROWS_AS(transport::MakeOpenSslTlsEngine(settings), transport::TransportError);
+   }
+   {
+      auto settings          = config();
+      settings.ciphersuites_ = "NOT-A-CIPHER";
+      REQUIRE_THROWS_AS(transport::MakeOpenSslTlsEngine(settings), transport::TransportError);
+   }
+   {
+      auto settings            = config();
+      settings.client_ca_file_ = (directory.path_ / "missing-ca.pem").string();
+      REQUIRE_THROWS_AS(transport::MakeOpenSslTlsEngine(settings), transport::TransportError);
+   }
+
+   // Valid explicit policy settings construct, reload and destroy cleanly.
+   {
+      auto settings                 = config();
+      settings.min_version_         = "1.2";
+      settings.max_version_         = "1.3";
+      settings.cipher_list_         = "ECDHE-RSA-AES128-GCM-SHA256";
+      settings.ciphersuites_        = "TLS_AES_128_GCM_SHA256";
+      settings.client_ca_file_      = cert_path.string();
+      settings.require_client_cert_ = true;
+      settings.alpn_protocols_      = {"http/1.1"};
+      auto engine                   = transport::MakeOpenSslTlsEngine(settings);
+      REQUIRE(engine != nullptr);
+      REQUIRE(engine->Reload());
+      engine.reset();
+   }
+
+   // A client CA may be configured without requiring every client to present a certificate.
+   {
+      auto settings                 = config();
+      settings.client_ca_file_      = cert_path.string();
+      settings.require_client_cert_ = false;
+      auto engine                   = transport::MakeOpenSslTlsEngine(settings);
+      REQUIRE(engine != nullptr);
+      engine.reset();
+   }
+
+   // An empty ALPN list disables ALPN advertisement without rejecting the engine.
+   {
+      auto settings            = config();
+      settings.alpn_protocols_ = {};
+      auto engine              = transport::MakeOpenSslTlsEngine(settings);
+      REQUIRE(engine != nullptr);
+      REQUIRE(engine->Reload());
+      engine.reset();
+   }
+
+   // A client that shares no ALPN protocol with the server still completes the handshake.
+   {
+      transport::SecurityOptions options{};
+      options.exposure_      = transport::Exposure::DIRECT;
+      options.allowed_hosts_ = {"localhost"};
+      options.shared_secret_ = DIRECT_SECRET;
+      options.port_          = 0;
+      options.tls_           = transport::MakeOpenSslTlsEngine(
+        transport::OpenSslServerConfig{
+          .certificate_chain_file_ = cert_path.string(),
+          .private_key_file_       = key_path.string(),
+          .min_version_            = "1.2",
+          .alpn_protocols_         = {"h2"},
+        }
+      );
+      transport::ServerConfig server_config{};
+      static_cast<void>(transport::Secure(server_config, options));
+      auto              server  = transport::Server::Create(server_config);
+      auto const        running = server->Run();
+      ServerGuard const guard{*server, running};
+
+      OpenSslClient::Options client_options{};
+      client_options.ca_file = cert_path.string();
+      client_options.alpn    = "http/1.1";
+      OpenSslClient client{server->Port(), client_options};
+      REQUIRE(client.Handshake());
+      REQUIRE(client.NegotiatedProtocol().empty());
+   }
+
+   // Client engine lifecycle runs through its configured context.
+   {
+      auto engine = transport::MakeOpenSslClientTlsEngine(
+        transport::OpenSslClientConfig{.verify_peer_ = false}
+      );
+      REQUIRE(engine != nullptr);
+      engine.reset();
+   }
+}
+
+TEST_CASE("OpenSSL socket BIO handles direct control queries", "[security][tls][openssl]") {
+   BIO* bio = jspronet_openssl_socket_bio(static_cast<transport::NativeSocket>(0));
+   REQUIRE(bio != nullptr);
+
+   char buffer[1]{};
+   REQUIRE(BIO_read(bio, nullptr, 1) == 0);
+   REQUIRE(BIO_read(bio, buffer, 0) == 0);
+   REQUIRE(BIO_write(bio, nullptr, 1) == 0);
+   REQUIRE(BIO_write(bio, buffer, 0) == 0);
+   REQUIRE(BIO_ctrl(bio, BIO_CTRL_GET_CLOSE, 0, nullptr) == BIO_NOCLOSE);
+   REQUIRE(BIO_ctrl(bio, BIO_CTRL_SET_CLOSE, BIO_NOCLOSE, nullptr) == BIO_NOCLOSE);
+   REQUIRE(BIO_ctrl(bio, BIO_CTRL_FLUSH, 0, nullptr) == 1);
+   REQUIRE(BIO_ctrl(bio, BIO_CTRL_DUP, 0, nullptr) == 1);
+   REQUIRE(BIO_ctrl(bio, 12345, 0, nullptr) == 0);
+   REQUIRE(BIO_free(bio) == 1);
+}
+
+#   if !defined(_WIN32)
+TEST_CASE("OpenSSL socket BIO reports would-block reads and writes", "[security][tls][openssl]") {
+   int fds[2]{};
+   REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+   int const flags = ::fcntl(fds[0], F_GETFL, 0);
+   REQUIRE(flags != -1);
+   REQUIRE(::fcntl(fds[0], F_SETFL, flags | O_NONBLOCK) != -1);
+
+   BIO* bio = jspronet_openssl_socket_bio(static_cast<transport::NativeSocket>(fds[0]));
+   REQUIRE(bio != nullptr);
+   std::array<char, 4096> buffer{};
+
+   REQUIRE(BIO_read(bio, buffer.data(), static_cast<int>(buffer.size())) == -1);
+   REQUIRE(BIO_should_retry(bio) != 0);
+
+   std::size_t total = 0;
+   for (;;) {
+      int const written = BIO_write(bio, buffer.data(), static_cast<int>(buffer.size()));
+      if (written <= 0) {
+         break;
+      }
+      total += static_cast<std::size_t>(written);
+      if (total > 64 * 1024 * 1024) {
+         break;
+      }
+   }
+   REQUIRE(total > 0);
+   REQUIRE(BIO_should_retry(bio) != 0);
+
+   REQUIRE(BIO_free(bio) == 1);
+   ::close(fds[0]);
+   ::close(fds[1]);
+
+   int closed[2]{};
+   REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, closed) == 0);
+   BIO* bad_bio = jspronet_openssl_socket_bio(static_cast<transport::NativeSocket>(closed[0]));
+   REQUIRE(bad_bio != nullptr);
+   ::close(closed[0]);
+   ::close(closed[1]);
+   REQUIRE(BIO_read(bad_bio, buffer.data(), static_cast<int>(buffer.size())) == -1);
+   REQUIRE(BIO_should_retry(bad_bio) == 0);
+   REQUIRE(BIO_write(bad_bio, buffer.data(), static_cast<int>(buffer.size())) == -1);
+   REQUIRE(BIO_should_retry(bad_bio) == 0);
+   REQUIRE(BIO_free(bad_bio) == 1);
+}
+#   endif
 
 #   if defined(JSPRONET_HAS_HTTP2) && JSPRONET_HAS_HTTP2
 TEST_CASE("OpenSSL ALPN negotiates HTTP/2 over TLS", "[security][tls][openssl][http2]") {
@@ -954,7 +1194,7 @@ TEST_CASE("OpenSSL ALPN negotiates HTTP/2 over TLS", "[security][tls][openssl][h
    });
 
    auto const        running = server->Run();
-   ServerGuard const guard{.server_ = *server, .running_ = running};
+   ServerGuard const guard{*server, running};
    auto const        port = server->Port();
 
    OpenSslClient::Options h2_options{};
@@ -1034,9 +1274,8 @@ struct SchannelFiles {
    std::filesystem::path ca_{};
 
    SchannelFiles() {
-      static std::atomic<int> s__counter{0};
-      auto const              dir = std::filesystem::temp_directory_path();
-      auto const base = "jspronet-tls-security-schannel-" + std::to_string(s__counter.fetch_add(1));
+      auto const dir  = std::filesystem::temp_directory_path();
+      auto const base = "jspronet-tls-security-schannel-" + transport::RandomTokenHex(TOKEN_BYTES);
       pfx_            = dir / (base + ".pfx");
       ca_             = dir / (base + ".crt");
 
@@ -1076,9 +1315,17 @@ struct SchannelFiles {
       std::ofstream pfx_file{pfx_, std::ios::binary};
       REQUIRE(pfx_file.good());
       pfx_file.write(
-        reinterpret_cast<char const*>(bytes.data()), static_cast<std::streamsize>(size)
+        reinterpret_cast<char const*>(  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+          bytes.data()
+        ),
+        static_cast<std::streamsize>(size)
       );
    }
+
+   SchannelFiles(SchannelFiles const&)            = delete;
+   SchannelFiles& operator=(SchannelFiles const&) = delete;
+   SchannelFiles(SchannelFiles&&)                 = delete;
+   SchannelFiles& operator=(SchannelFiles&&)      = delete;
 
    ~SchannelFiles() {
       std::error_code error{};
@@ -1147,7 +1394,7 @@ TEST_CASE(
       );
    });
    auto const        running = server->Run();
-   ServerGuard const guard{.server_ = *server, .running_ = running};
+   ServerGuard const guard{*server, running};
    auto const        port = server->Port();
 
    Pool<true, 2>              pool{"tls security schannel client"};
@@ -1183,7 +1430,7 @@ TEST_CASE(
    REQUIRE(ok.body_ == "secure /");
    auto const cookie = ok.Get("Set-Cookie");
    REQUIRE(cookie.has_value());
-   REQUIRE(cookie->find("; Secure") != std::string_view::npos);
+   REQUIRE(cookie.value_or(std::string_view{}).find("; Secure") != std::string_view::npos);
 
    // Reloading the same valid PKCS#12 succeeds.
    REQUIRE(policy->ReloadTls());

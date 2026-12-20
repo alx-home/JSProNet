@@ -57,6 +57,8 @@ public:
 
    ITransport(ITransport const&)            = delete;
    ITransport& operator=(ITransport const&) = delete;
+   ITransport(ITransport&&)                 = delete;
+   ITransport& operator=(ITransport&&)      = delete;
 
    /**
     * @brief Read available bytes.
@@ -254,6 +256,10 @@ public:
 
    /** @brief Close the socket. */
    ~PlainTransport() override;
+   PlainTransport(PlainTransport const&)            = delete;
+   PlainTransport& operator=(PlainTransport const&) = delete;
+   PlainTransport(PlainTransport&&)                 = delete;
+   PlainTransport& operator=(PlainTransport&&)      = delete;
 
    /**
     * @brief Read available bytes into a caller buffer.

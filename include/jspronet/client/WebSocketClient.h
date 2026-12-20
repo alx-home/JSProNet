@@ -50,7 +50,7 @@ struct WebSocketClientOptions {
    /** @brief Offer `permessage-deflate` during the upgrade and use it when accepted. */
    bool permessage_deflate_{true};
    /** @brief Budget for one TCP connect attempt. */
-   Duration connect_timeout_{30'000};
+   Duration connect_timeout_{DEFAULT_CONNECT_TIMEOUT};
 };
 
 /** @brief Convenience facade that dials `ws://`/`wss://` and returns a connected WebSocket stream.

@@ -31,7 +31,10 @@ SOFTWARE.
 
 #include <atomic>
 #include <deque>
+#include <exception>
 #include <optional>
+#include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -127,6 +130,25 @@ private:
    );
    /** @brief Keep the stream alive while waiting for messages and writing control frames. */
    static Promise<std::optional<std::string>> ReadImpl(std::shared_ptr<WebSocketStream> self);
+   /**
+    * @brief Feed received bytes to the protocol, collect completed messages and control output.
+    *
+    * @param input   Bytes read from the socket.
+    * @param control Receives queued control frames (for example the close frame) on success.
+    * @param failure Receives the first protocol error raised while feeding or collecting output.
+    */
+   void
+   DrainProtocol(std::span<char const> input, std::string& control, std::exception_ptr& failure);
+   /**
+    * @brief Feed one received chunk and write any control frame it produced.
+    *
+    * @param self  Stream to feed.
+    * @param input Bytes read from the socket.
+    *
+    * @return The first failure observed while feeding or writing, or null when the step succeeded.
+    */
+   static Promise<std::exception_ptr>
+   FeedAndFlush(std::shared_ptr<WebSocketStream> self, std::string input);
    /** @brief Reserve output capacity and serialize frame writes. */
    Promise<void> QueueFrame(std::string frame);
    /** @brief Release the capacity reserved by the active write. */

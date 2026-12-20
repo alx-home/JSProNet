@@ -38,6 +38,7 @@ SOFTWARE.
 #include <jspronet/core/Transport.h>
 
 #include "../core/WorkerPool.h"
+#include "ServerInternal.h"
 
 #include <utils/Pool.h>
 
@@ -48,6 +49,7 @@ SOFTWARE.
 #   include <sys/socket.h>
 #endif
 
+#include <bit>
 #include <mutex>
 #include <thread>
 #include <unordered_set>
@@ -57,328 +59,36 @@ namespace transport {
 
 namespace {
 
-void ReportExchange(
-  AccessLog const&   log,
-  HttpRequest const& request,
-  Status             status,
-  std::size_t        bytes,
-  bool               keep_alive,
-  std::string_view   peer
-) noexcept;
+using detail::AcceptsAnyOrigin;
+using detail::CountHostHeaders;
+using detail::HostAllowed;
+using detail::HostOf;
+using detail::HostPart;
+using detail::OriginHostAllowed;
+using detail::OriginListed;
+using detail::OriginOf;
+using detail::ParseProxyProtocolV1;
+using detail::PeerGone;
+using detail::PreHttp11;
+using detail::ReportExchange;
+using detail::ValidateHost;
+using detail::ValidateOrigin;
+using detail::WrittenSlice;
 
-/**
- * @brief Whether an error code means the peer is already gone.
- *
- * These are normal traffic - a client that timed out, cancelled, disconnected or ran out of
- * deadline - rather than a server failure, so they close the connection without being logged as an
- * error. Everything else is a real fault and stops the socket explicitly.
- *
- * @param code Error reported by the exchange.
- *
- * @return True when the connection needs no error handling beyond closing it.
- */
-bool
-PeerGone(ErrorCode code) noexcept {
-   switch (code) {
-      case ErrorCode::TIMEOUT:
-      case ErrorCode::CANCELLED:
-      case ErrorCode::STOPPED:
-      case ErrorCode::END_OF_STREAM:
-         return true;
+constexpr std::size_t WORKER_POOL_1             = 1;
+constexpr std::size_t WORKER_POOL_2             = 2;
+constexpr std::size_t WORKER_POOL_4             = 4;
+constexpr std::size_t WORKER_POOL_8             = 8;
+constexpr std::size_t WORKER_POOL_16            = 16;
+constexpr std::size_t MAX_PROXY_V1_HEADER_BYTES = 107;
+constexpr Duration    REFUSAL_DRAIN_BUDGET      = Duration{50};
 
-      default:
-         return false;
-   }
-}
-
-/** @brief Host part of an authority, without a port and lowercased. */
-std::string
-HostPart(std::string_view authority) {
-   // `[::1]:8080` keeps its brackets, so an IPv6 literal is compared as written.
-   if (!authority.empty() && authority.front() == '[') {
-      auto const close = authority.find(']');
-
-      if (close == std::string_view::npos) {
-         authority = {};
-      } else {
-         authority = authority.substr(0, close + 1);
-      }
-   } else if (auto const colon = authority.rfind(':'); colon != std::string_view::npos) {
-      authority = authority.substr(0, colon);
-   }
-
-   std::string lowered{authority};
-   std::ranges::transform(lowered, lowered.begin(), [](char character) {
-      return static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
-   });
-   return lowered;
-}
-
-/** @brief The `Host` value of a request, empty when absent. */
-std::string_view
-HostOf(HttpRequest const& request) noexcept {
-   for (auto const& [name, value] : request.headers_) {
-      if (EqualsAsciiNoCase(name, HeaderName(Header::HOST))) {
-         return value;
-      }
-   }
-   return {};
-}
-
-/** @brief Whether the request predates HTTP/1.1, which did not require a `Host` header. */
-bool
-PreHttp11(HttpRequest const& request) noexcept {
-   return request.major_ < 1 || (request.major_ == 1 && request.minor_ < 1);
-}
-
-/**
- * @brief Count the `Host` headers, mapping "one of them is empty" onto the invalid sentinel `2`.
- *
- * @param request Request whose headers to scan.
- *
- * @return 0 when absent, 1 when exactly one non-empty value is present, 2 otherwise.
- */
-std::size_t
-CountHostHeaders(HttpRequest const& request) noexcept {
-   auto hosts = std::size_t{0};
-   for (auto const& [name, value] : request.headers_) {
-      if (!EqualsAsciiNoCase(name, HeaderName(Header::HOST))) {
-         continue;
-      }
-
-      ++hosts;
-      if (value.empty()) {
-         return 2;  // an empty Host is as unusable as a missing one
-      }
-   }
-
-   return hosts;
-}
-
-/** @brief Whether the request's authority is one of the configured ones, port ignored. */
-bool
-HostAllowed(HttpRequest const& request, std::vector<std::string> const& allowed) {
-   auto const host = HostPart(HostOf(request));
-   return std::ranges::any_of(allowed, [&host](std::string const& candidate) {
-      return HostPart(candidate) == host;
-   });
-}
-
-/**
- * @brief Enforce exactly one non-empty authority, optionally one of an expected set.
- *
- * RFC 9112 3.2 requires it of an HTTP/1.1 request and RFC 9113 8.3.1 of an HTTP/2 one, and a server
- * that accepts a message without it is open to host-header attacks: a request that claims an
- * arbitrary authority is what poisons a shared cache or resets a password on the wrong tenant.
- *
- * Checking only that *a* Host exists leaves DNS rebinding open: an attacker points their own domain
- * at `127.0.0.1`, the browser then sends that domain as the authority, and the server happily
- * answers. `allowed_hosts_` closes that, so when it is set the value is compared too.
- *
- * @param request Request to check.
- * @param allowed Configured authorities; empty accepts any well-formed one.
- *
- * @throws TransportError with `ErrorCode::INVALID_HTTP` when the authority is missing, empty,
- *         supplied twice, or not one of `allowed`.
- */
-void
-ValidateHost(HttpRequest const& request, std::vector<std::string> const& allowed) noexcept(false) {
-   if (PreHttp11(request)) {
-      return;
-   }
-
-   auto const hosts = CountHostHeaders(request);
-   if (hosts != 1) {
-      throw TransportError{
-        ErrorCode::INVALID_HTTP,
-        hosts == 0 ? "Request is missing its Host header" : "Request carries an invalid Host header"
-      };
-   }
-
-   if (allowed.empty() || HostAllowed(request, allowed)) {
-      return;
-   }
-
-   // 421 rather than 400: the message is well formed, it is addressed to a name this server does
-   // not answer for - which is exactly what Misdirected Request means.
-   throw TransportError{
-     ErrorCode::INVALID_HTTP, "Request is addressed to an authority this server does not serve"
-   };
-}
-
-/** @brief Whether the configured origin list is the `*` wildcard accepting any origin. */
-bool
-AcceptsAnyOrigin(std::vector<std::string> const& origins) noexcept {
-   return std::ranges::any_of(origins, [](std::string const& candidate) {
-      return candidate == "*";
-   });
-}
-
-/** @brief The request's `Origin` header, empty when absent. */
-std::string_view
-OriginOf(HttpRequest const& request) noexcept {
-   for (auto const& [name, value] : request.headers_) {
-      if (EqualsAsciiNoCase(name, HeaderName(Header::ORIGIN))) {
-         return value;
-      }
-   }
-
-   return {};
-}
-
-/** @brief Whether `origin` is listed verbatim (case-insensitively) in `origins`. */
-bool
-OriginListed(std::string_view origin, std::vector<std::string> const& origins) noexcept {
-   return std::ranges::any_of(origins, [origin](std::string const& candidate) {
-      return EqualsAsciiNoCase(candidate, origin);
-   });
-}
-
-/**
- * @brief Whether an origin's host is one of `hosts`, the implicit same-origin list.
- *
- * With no explicit origin list, an origin is accepted when its host is one of the configured
- * authorities - that is same-origin, and it means a server lists its names only once.
- */
-bool
-OriginHostAllowed(std::string_view origin, std::vector<std::string> const& hosts) {
-   auto const scheme_end = origin.find("://");
-   auto const host_part =
-     scheme_end == std::string_view::npos ? origin : origin.substr(scheme_end + 3);
-   auto const host = HostPart(host_part);
-
-   return std::ranges::any_of(hosts, [&host](std::string const& candidate) {
-      return HostPart(candidate) == host;
-   });
-}
-
-/**
- * @brief Enforce the WebSocket `Origin`, or throw.
- *
- * The handshake is not subject to CORS, so without this check a page on any site can open a socket
- * to `ws://127.0.0.1:<port>` and drive whatever it controls - the browser becomes a confused deputy
- * for the attacker. This is the check that matters most for a local control server.
- *
- * @param request Upgrade request.
- * @param config Server configuration, for the origin and authority lists.
- *
- * @throws TransportError with `ErrorCode::INVALID_HTTP` when the origin is absent or not allowed.
- */
-void
-ValidateOrigin(HttpRequest const& request, ServerConfig const& config) noexcept(false) {
-   if (!config.require_same_origin_ || AcceptsAnyOrigin(config.allowed_origins_)) {
-      return;
-   }
-
-   auto const origin = OriginOf(request);
-   if (origin.empty()) {
-      // A browser always sends one on a WebSocket handshake, so its absence means a non-browser
-      // client: exactly the case a relayed control socket should not accept by default.
-      throw TransportError{
-        ErrorCode::INVALID_HTTP,
-        "WebSocket upgrade has no Origin; set ServerConfig::require_same_origin_ to false to allow "
-        "non-browser clients"
-      };
-   }
-
-   if (OriginListed(origin, config.allowed_origins_)) {
-      return;
-   }
-
-   // Only when there is no explicit origin list is the authority list consulted as the implicit
-   // same-origin set.
-   if (config.allowed_origins_.empty() && OriginHostAllowed(origin, config.allowed_hosts_)) {
-      return;
-   }
-
-   throw TransportError{
-     ErrorCode::INVALID_HTTP,
-     "WebSocket upgrade refused: Origin '" + std::string{origin} + "' is not allowed"
-   };
-}
-
-/**
- * @brief Parse a HAProxy PROXY protocol v1 header line (without the CRLF).
- *
- * Accepted forms: `PROXY TCP4 <src> <dst> <sport> <dport>`, `PROXY TCP6 <src> <dst> <sport>
- * <dport>` and `PROXY UNKNOWN[ ...]`. The source address is validated as an IP literal of the
- * advertised family; an UNKNOWN header leaves `source` empty so the connection's real peer is kept.
- *
- * @param line   Header line without CRLF.
- * @param source Receives the client source address when the header carries one.
- *
- * @return True when the header is valid.
- */
-bool
-ParseProxyProtocolV1(std::string_view line, std::string& source) {
-   if (!line.starts_with("PROXY ")) {
-      return false;
-   }
-
-   auto const rest     = line.substr(6);
-   auto const protocol = rest.substr(0, rest.find(' '));
-   if (protocol == "UNKNOWN") {
-      return true;
-   }
-
-   bool const is_v4 = protocol == "TCP4";
-   bool const is_v6 = protocol == "TCP6";
-   if (!is_v4 && !is_v6) {
-      return false;
-   }
-
-   std::vector<std::string_view> fields{};
-   auto                          remaining = rest;
-   while (!remaining.empty()) {
-      auto const separator = remaining.find(' ');
-      auto const field     = remaining.substr(0, separator);
-
-      if (!field.empty()) {
-         fields.push_back(field);
-      }
-
-      if (separator == std::string_view::npos) {
-         break;
-      }
-
-      remaining.remove_prefix(separator + 1);
-   }
-
-   if (fields.size() != 5) {
-      return false;
-   }
-
-   auto const valid_port = [](std::string_view text) {
-      if (text.empty() || text.size() > 5) {
-         return false;
-      }
-
-      return std::ranges::all_of(text, [](char c) {
-         return c >= '0' && c <= '9';
-      });
-   };
-
-   if (!valid_port(fields[3]) || !valid_port(fields[4])) {
-      return false;
-   }
-
-   std::string const text{fields[1]};
-   if (is_v4) {
-      in_addr v4{};
-
-      if (inet_pton(AF_INET, text.c_str(), &v4) != 1) {
-         return false;
-      }
-   } else {
-      in6_addr v6{};
-
-      if (inet_pton(AF_INET6, text.c_str(), &v6) != 1) {
-         return false;
-      }
-   }
-
-   source = text;
-   return true;
+/** @brief View a socket address structure as its concrete family layout (`sockaddr_in`, ...). */
+template <typename T, typename U>
+[[nodiscard]] T*
+AddressView(U* address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(address);
+   return std::bit_cast<T*>(raw);
 }
 
 }  // namespace
@@ -434,8 +144,12 @@ struct Server::State {
     * rather than being a value the library silently ignores. Five instantiations cover the range a
     * server actually uses without generating one per possible number.
     */
-   using Pools =
-     std::variant<WorkerPool<1>, WorkerPool<2>, WorkerPool<4>, WorkerPool<8>, WorkerPool<16>>;
+   using Pools = std::variant<
+     WorkerPool<WORKER_POOL_1>,
+     WorkerPool<WORKER_POOL_2>,
+     WorkerPool<WORKER_POOL_4>,
+     WorkerPool<WORKER_POOL_8>,
+     WorkerPool<WORKER_POOL_16>>;
    Pools pools_{MakePools(config_.threads_)};
 
    /**
@@ -469,7 +183,7 @@ struct Server::State {
     *
     * @note Must be called from a thread that is not a handler worker.
     */
-   void JoinPools() noexcept {
+   void JoinPools() {
       std::visit(
         [](auto& pool) {
            pool.Join();
@@ -488,23 +202,23 @@ struct Server::State {
    static Pools MakePools(std::size_t threads) {
       // `WorkerPool` owns threads and a mutex, so it is neither copyable nor movable: the variant
       // has to be constructed in place rather than assigned from a temporary.
-      if (threads <= 1) {
-         return Pools{std::in_place_type<WorkerPool<1>>, "jspronet handler"};
+      if (threads <= WORKER_POOL_1) {
+         return Pools{std::in_place_type<WorkerPool<WORKER_POOL_1>>, "jspronet handler"};
       }
 
-      if (threads <= 2) {
-         return Pools{std::in_place_type<WorkerPool<2>>, "jspronet handler"};
+      if (threads <= WORKER_POOL_2) {
+         return Pools{std::in_place_type<WorkerPool<WORKER_POOL_2>>, "jspronet handler"};
       }
 
-      if (threads <= 4) {
-         return Pools{std::in_place_type<WorkerPool<4>>, "jspronet handler"};
+      if (threads <= WORKER_POOL_4) {
+         return Pools{std::in_place_type<WorkerPool<WORKER_POOL_4>>, "jspronet handler"};
       }
 
-      if (threads <= 8) {
-         return Pools{std::in_place_type<WorkerPool<8>>, "jspronet handler"};
+      if (threads <= WORKER_POOL_8) {
+         return Pools{std::in_place_type<WorkerPool<WORKER_POOL_8>>, "jspronet handler"};
       }
 
-      return Pools{std::in_place_type<WorkerPool<16>>, "jspronet handler"};
+      return Pools{std::in_place_type<WorkerPool<WORKER_POOL_16>>, "jspronet handler"};
    }
 
    /**
@@ -551,7 +265,7 @@ struct Server::State {
     */
    SocketReadiness& NextPoller() noexcept {
       auto const index = next_poller_.fetch_add(1, std::memory_order_relaxed) % readiness_.size();
-      return *readiness_[index];
+      return *readiness_.at(index);
    }
 
    /**
@@ -626,22 +340,17 @@ struct Server::State {
    HttpResponse HandleHttp2(HttpRequest const& request, std::string_view peer) {
       struct Permit {
          State* state_;
+         explicit Permit(State* state) noexcept
+            : state_{state} {}
+         Permit(Permit const&)            = delete;
+         Permit& operator=(Permit const&) = delete;
+         Permit(Permit&&)                 = delete;
+         Permit& operator=(Permit&&)      = delete;
          ~Permit() { state_->LeaveRequest(); }
       };
 
       if (!TryEnterRequest()) {
-         auto response = HttpResponse::Text(Status::SERVICE_UNAVAILABLE, "Service Unavailable");
-         response.SetHeader("Retry-After", "1");
-         response.SetHeader("Connection", "close");
-
-         if (config_.response_filter_) {
-            try {
-               config_.response_filter_(request, response, peer);
-            } catch (...) {
-            }
-         }
-
-         return response;
+         return Overloaded(request, peer);
       }
 
       Permit permit{this};
@@ -657,14 +366,8 @@ struct Server::State {
          );
       }
 
-      if (config_.request_guard_) {
-         try {
-            if (auto refusal = config_.request_guard_(request, peer, false)) {
-               return *refusal;
-            }
-         } catch (...) {
-            return HttpResponse::Text(Status::INTERNAL_SERVER_ERROR, "Internal Server Error");
-         }
+      if (auto refusal = RunGuard(request, peer, false)) {
+         return *refusal;
       }
 
       auto response =
@@ -672,14 +375,116 @@ struct Server::State {
           ? on_request_(Server::Request{request, nullptr, 0, std::string{peer}, config_.limits_})
           : HttpResponse::Text(Status::NOT_FOUND, "Not Found");
 
+      return Filtered(request, std::move(response), peer);
+   }
+
+   /**
+    * @brief Apply the configured response filter, swallowing filter failures.
+    *
+    * @param request Request being answered.
+    * @param response Response to amend in place.
+    * @param peer    Raw peer address text.
+    *
+    * @return The filtered response.
+    */
+   HttpResponse Filtered(HttpRequest const& request, HttpResponse response, std::string_view peer) {
       if (config_.response_filter_) {
          try {
             config_.response_filter_(request, response, peer);
          } catch (...) {
+            // A response filter must never break the response it is decorating.
+            static_cast<void>(0);
          }
       }
 
       return response;
+   }
+
+   /**
+    * @brief Run the configured admission guard, mapping a throwing guard to a 500 response.
+    *
+    * @param request Request to admit.
+    * @param peer    Raw peer address text.
+    * @param upgrade Whether the request is an upgrade.
+    *
+    * @return The refusal response, or nullopt when the request may proceed.
+    */
+   std::optional<HttpResponse>
+   RunGuard(HttpRequest const& request, std::string_view peer, bool upgrade) const {
+      if (!config_.request_guard_) {
+         return std::nullopt;
+      }
+
+      try {
+         return config_.request_guard_(request, peer, upgrade);
+      } catch (...) {
+         return HttpResponse::Text(Status::INTERNAL_SERVER_ERROR, "Internal Server Error");
+      }
+   }
+
+   /**
+    * @brief Build the filtered 503 response sent when the in-flight budget is exhausted.
+    *
+    * @param request Request that could not be admitted.
+    * @param peer    Raw peer address text.
+    *
+    * @return The ready-to-write refusal response.
+    */
+   HttpResponse Overloaded(HttpRequest const& request, std::string_view peer) {
+      auto response = HttpResponse::Text(Status::SERVICE_UNAVAILABLE, "Service Unavailable");
+      response.SetHeader("Retry-After", "1");
+      response.SetHeader("Connection", "close");
+
+      return Filtered(request, std::move(response), peer);
+   }
+
+   /** @brief Which HTTP/2 dispatch the negotiated connection state calls for. */
+   enum class Http2Negotiation : std::uint8_t {
+      SKIP,     /**< Serve HTTP/1.1. */
+      MAYBE_H2, /**< Cleartext: sniff the HTTP/2 preface. */
+      FORCE_H2, /**< ALPN selected `h2`. */
+   };
+
+   /**
+    * @brief Decide whether the connection should be offered to the HTTP/2 driver.
+    *
+    * @param socket    Accepted connection.
+    * @param over_limit Whether the connection is being refused for being over the limit.
+    *
+    * @return The HTTP/2 negotiation outcome.
+    */
+   /**
+    * @brief Whether the PROXY protocol header must be read before any request byte.
+    *
+    * @param over_limit Whether the connection is already being refused for being over the limit.
+    *
+    * @return True when PROXY protocol v1 is enabled and the connection is admitted.
+    */
+   [[nodiscard]] bool ShouldApplyProxyHeader(bool over_limit) const noexcept {
+      return config_.proxy_protocol_ && !over_limit;
+   }
+
+   [[nodiscard]] Http2Negotiation
+   Http2ModeFor(std::shared_ptr<AsyncSocket> const& socket, bool over_limit) const noexcept {
+#if JSPRONET_HAS_HTTP2
+      if (over_limit) {
+         return Http2Negotiation::SKIP;
+      }
+
+      auto const negotiated = socket->NegotiatedProtocol();
+      if (negotiated == "h2") {
+         return Http2Negotiation::FORCE_H2;
+      }
+
+      if (config_.http2_ && negotiated.empty()) {
+         return Http2Negotiation::MAYBE_H2;
+      }
+#else
+      static_cast<void>(socket);
+      static_cast<void>(over_limit);
+#endif
+
+      return Http2Negotiation::SKIP;
    }
 
    /**
@@ -749,70 +554,6 @@ struct Server::RefusalPermit {
    }
 };
 
-Server::Request::Request(
-  HttpRequest                     request,
-  std::shared_ptr<PlainTransport> transport,
-  std::size_t                     body_bytes,
-  std::string                     peer,
-  struct Limits                   limits
-)
-   : request_{std::move(request)}
-   , transport_{std::move(transport)}
-   , body_bytes_{body_bytes}
-   , peer_{std::move(peer)}
-   , limits_{limits} {}
-
-std::string_view
-Server::Request::Path() const noexcept {
-   auto const end = request_.target_.find_first_of("?#");
-   if (end == std::string::npos) {
-      return request_.target_;
-   }
-
-   return std::string_view{request_.target_}.substr(0, end);
-}
-
-std::string_view
-Server::Request::QueryString() const noexcept {
-   auto const start = request_.target_.find('?');
-   if (start == std::string::npos) {
-      return {};
-   }
-
-   auto const end = request_.target_.find('#', start + 1);
-   return std::string_view{request_.target_}.substr(
-     start + 1, end == std::string::npos ? std::string::npos : end - start - 1
-   );
-}
-
-std::optional<std::string>
-Server::Request::Query(std::string_view name) const {
-   return QueryValue(QueryString(), name);
-}
-
-std::optional<std::string>
-Server::Request::Cookie(std::string_view name) const {
-   auto const header = request_.Get(Header::COOKIE);
-   if (!header) {
-      return std::nullopt;
-   }
-
-   return FindCookie(*header, name);
-}
-
-Promise<std::string>
-Server::Request::ReadBody() noexcept(false) {
-   // The parser retains the body (bounded by `Limits::body_bytes_`), so hand it over once. A second
-   // call returns empty rather than replaying it: a handler that needs the body twice should keep
-   // the returned string.
-   if (body_consumed_) {
-      return Promise<std::string>::Resolve(std::string{});
-   }
-
-   body_consumed_ = true;
-   return Promise<std::string>::Resolve(std::move(request_.body_));
-}
-
 Server::Server(ServerConfig config) {
    state_ = std::make_shared<State>(std::move(config));
 
@@ -823,13 +564,13 @@ Server::Server(ServerConfig config) {
    socklen_t length = sizeof(address);
 #endif
 
-   if (
-     getsockname(state_->acceptor_.Handle(), reinterpret_cast<sockaddr*>(&address), &length) == 0
-   ) {
+   // The socket API represents every address family as `sockaddr`; the storage itself is large
+   // enough for all of them and `ss_family` selects the concrete layout below.
+   if (getsockname(state_->acceptor_.Handle(), AddressView<sockaddr>(&address), &length) == 0) {
       if (address.ss_family == AF_INET6) {
-         port_ = ntohs(reinterpret_cast<sockaddr_in6*>(&address)->sin6_port);
+         port_ = ntohs(AddressView<sockaddr_in6 const>(&address)->sin6_port);
       } else {
-         port_ = ntohs(reinterpret_cast<sockaddr_in*>(&address)->sin_port);
+         port_ = ntohs(AddressView<sockaddr_in const>(&address)->sin_port);
       }
    }
 }
@@ -845,32 +586,38 @@ Server::Create(ServerConfig config) noexcept(false) {
 }
 
 Server::~Server() {
-   Stop();
+   try {
+      Stop();
 
-   // Join every poller before the pool it dispatches into dies: a completion must never outlive it.
-   for (auto const& poller : state_->readiness_) {
-      poller->Stop();
-   }
-   state_->accept_readiness_.Stop();
-   state_->StopPools();
-   state_->accept_pool_.Stop();
+      // Join every poller before the pool it dispatches into dies: a completion must never outlive
+      // it.
+      for (auto const& poller : state_->readiness_) {
+         poller->Stop();
+      }
+      state_->accept_readiness_.Stop();
+      state_->StopPools();
+      state_->accept_pool_.Stop();
 
-   // Join the worker threads before the state is released. A detached session keeps the state
-   // alive and, when the handle is already gone, drops its reference from inside a handler
-   // worker; if that reference were the last, the state would destroy its pools on the very
-   // thread they own, and joining a thread from itself throws `std::system_error(EDEADLK)` out of
-   // a destructor, terminating the process (seen on CI as "Resource deadlock avoided"). Once the
-   // joins below return no worker is running, so the last reference can only be dropped here.
-   state_->JoinPools();
-   state_->accept_pool_.Join();
+      // Join the worker threads before the state is released. A detached session keeps the state
+      // alive and, when the handle is already gone, drops its reference from inside a handler
+      // worker; if that reference were the last, the state would destroy its pools on the very
+      // thread they own, and joining a thread from itself throws `std::system_error(EDEADLK)` out
+      // of a destructor, terminating the process (seen on CI as "Resource deadlock avoided"). Once
+      // the joins below return no worker is running, so the last reference can only be dropped
+      // here.
+      state_->JoinPools();
+      state_->accept_pool_.Join();
 
 #if JSPRONET_HAS_IOCP
-   // Last: every transport holds a reference, so its operations have all settled by now, and
-   // closing the port with completions still queued would strand their coroutines.
-   if (state_->proactor_) {
-      state_->proactor_->Stop();
-   }
+      // Last: every transport holds a reference, so its operations have all settled by now, and
+      // closing the port with completions still queued would strand their coroutines.
+      if (state_->proactor_) {
+         state_->proactor_->Stop();
+      }
 #endif
+   } catch (...) {
+      static_cast<void>(0);
+   }
 }
 
 Server&
@@ -914,31 +661,39 @@ Server::Stopped() const noexcept {
 
 void
 Server::Stop() noexcept {
-   if (state_->stopping_.exchange(true)) {
-      return;
-   }
+   try {
+      if (state_->stopping_.exchange(true)) {
+         return;
+      }
 
-   state_->acceptor_.Stop();
-   state_->StopAllConnections();
+      state_->acceptor_.Stop();
+      state_->StopAllConnections();
+   } catch (...) {
+      static_cast<void>(0);
+   }
 }
 
 std::size_t
 Server::Drain(Duration deadline) noexcept {
-   state_->stopping_.store(true);
-   state_->acceptor_.Stop();
+   try {
+      state_->stopping_.store(true);
+      state_->acceptor_.Stop();
 
-   auto const until = std::chrono::steady_clock::now() + deadline;
-   for (;;) {
-      auto const remaining = state_->OpenConnections();
+      auto const until = std::chrono::steady_clock::now() + deadline;
+      for (;;) {
+         auto const remaining = state_->OpenConnections();
 
-      if (remaining == 0 || std::chrono::steady_clock::now() >= until) {
-         // Out of time (or out of work): force whatever is left, then report how much there was.
-         state_->StopAllConnections();
-         state_->drained_.store(true);
-         return remaining;
+         if (remaining == 0 || std::chrono::steady_clock::now() >= until) {
+            // Out of time (or out of work): force whatever is left, then report how much there was.
+            state_->StopAllConnections();
+            state_->drained_.store(true);
+            return remaining;
+         }
+
+         std::this_thread::sleep_for(std::chrono::milliseconds{2});
       }
-
-      std::this_thread::sleep_for(std::chrono::milliseconds{2});
+   } catch (...) {
+      return 0;
    }
 }
 
@@ -1005,6 +760,85 @@ Server::ServeProtocol(
    return Promise<void>{std::move(task)};
 }
 
+namespace {
+
+/** @brief Result of reading a PROXY protocol v1 header from a fresh connection. */
+enum class ProxyHeaderResult : std::uint8_t {
+   PROCEED, /**< Header accepted (or absent); pending bytes follow it. */
+   CLOSED,  /**< Connection closed, timed out or sent an invalid header. */
+};
+
+struct ProxyHeaderOutcome {
+   ProxyHeaderResult result_{ProxyHeaderResult::CLOSED};
+   std::string       pending_{};
+   std::string       peer_{};
+};
+
+Promise<ProxyHeaderOutcome>
+ApplyProxyHeaderV1(std::shared_ptr<AsyncSocket> socket, std::string pending, std::string peer) {
+   while (pending.find("\r\n") == std::string::npos) {
+      auto chunk = co_await socket->Read();
+      if (chunk.empty()) {
+         co_return ProxyHeaderOutcome{
+           .result_  = ProxyHeaderResult::CLOSED,
+           .pending_ = std::move(pending),
+           .peer_    = std::move(peer),
+         };
+      }
+
+      pending += chunk;
+      if (pending.size() > MAX_PROXY_V1_HEADER_BYTES) {
+         break;
+      }
+   }
+
+   auto const  line_end = pending.find("\r\n");
+   std::string source{};
+   bool const  valid =
+     line_end != std::string::npos && line_end <= MAX_PROXY_V1_HEADER_BYTES
+     && ParseProxyProtocolV1(std::string_view{pending}.substr(0, line_end), source);
+
+   if (!valid) {
+      co_await socket->Write(
+        HttpResponse::Text(Status::BAD_REQUEST, "Invalid PROXY protocol header").Serialize()
+      );
+
+      co_return ProxyHeaderOutcome{
+        .result_  = ProxyHeaderResult::CLOSED,
+        .pending_ = std::move(pending),
+        .peer_    = std::move(peer),
+      };
+   }
+
+   if (!source.empty()) {
+      peer = std::move(source);
+   }
+
+   pending.erase(0, line_end + 2);
+
+   co_return ProxyHeaderOutcome{
+     .result_  = ProxyHeaderResult::PROCEED,
+     .pending_ = std::move(pending),
+     .peer_    = std::move(peer),
+   };
+}
+
+Promise<void>
+SendRefusal(
+  std::shared_ptr<AsyncSocket> socket,
+  AccessLog                    log,
+  HttpRequest                  request,
+  HttpResponse                 response,
+  std::string_view             peer
+) {
+   auto bytes = response.Serialize();
+   ReportExchange(log, request, response.status_, bytes.size(), false, peer);
+
+   co_await socket->Write(std::move(bytes));
+}
+
+}  // namespace
+
 Promise<void>
 Server::ServeProtocolBody(
   std::shared_ptr<State>       state,
@@ -1024,52 +858,22 @@ Server::ServeProtocolBody(
    std::string pending{};
 
    // PROXY protocol v1: the load balancer's header precedes every other byte on the connection.
-   if (state->config_.proxy_protocol_ && !over_limit) {
-      while (pending.find("\r\n") == std::string::npos) {
-         auto chunk = co_await socket->Read();
-         if (chunk.empty()) {
-            co_return;
-         }
-
-         pending += chunk;
-         if (pending.size() > 107) {
-            break;
-         }
-      }
-
-      auto const line_end = pending.find("\r\n");
-      if (line_end == std::string::npos || line_end > 107) {
-         co_await socket->Write(
-           HttpResponse::Text(Status::BAD_REQUEST, "Invalid PROXY protocol header").Serialize()
-         );
-
+   if (state->ShouldApplyProxyHeader(over_limit)) {
+      auto header = co_await ApplyProxyHeaderV1(socket, std::move(pending), std::move(peer));
+      if (header.result_ == ProxyHeaderResult::CLOSED) {
          co_return;
       }
 
-      auto const  line = std::string_view{pending}.substr(0, line_end);
-      std::string source{};
-      if (!ParseProxyProtocolV1(line, source)) {
-         co_await socket->Write(
-           HttpResponse::Text(Status::BAD_REQUEST, "Invalid PROXY protocol header").Serialize()
-         );
-
-         co_return;
-      }
-
-      if (!source.empty()) {
-         peer = std::move(source);
-      }
-
-      pending.erase(0, line_end + 2);
+      pending = std::move(header.pending_);
+      peer    = std::move(header.peer_);
    }
 
    // One read decides the protocol. An HTTP/2 client opens with a literal preface that llhttp would
    // reject, so the branch has to happen before the HTTP/1.1 parser ever sees a byte. Over TLS, an
    // ALPN negotiation of `h2` selects HTTP/2 directly; cleartext `h2c` requires `http2_`.
 #if JSPRONET_HAS_HTTP2
-   auto const negotiated = socket->NegotiatedProtocol();
-   bool const alpn_h2    = negotiated == "h2";
-   if (!over_limit && (alpn_h2 || (state->config_.http2_ && negotiated.empty()))) {
+   auto const mode = state->Http2ModeFor(socket, over_limit);
+   if (mode != State::Http2Negotiation::SKIP) {
       if (pending.empty()) {
          pending = co_await socket->Read();
       }
@@ -1078,7 +882,7 @@ Server::ServeProtocolBody(
          co_return;
       }
 
-      if (alpn_h2 || StartsWithHttp2Preface(pending)) {
+      if (mode == State::Http2Negotiation::FORCE_H2 || StartsWithHttp2Preface(pending)) {
          co_await ServeHttp2Connection(state, socket, std::move(pending), std::move(peer));
          co_return;
       }
@@ -1166,6 +970,7 @@ Server::ServeHttp2ConnectionBody(
      [state, peer](HttpRequest const& request) -> Promise<HttpResponse> {
         auto [promise, resolve, reject] = Promise<HttpResponse>::Create();
         try {
+           // NOLINTNEXTLINE(bugprone-exception-escape): the lambda is only copied into the pool.
            state->DispatchCompletion([state, request, peer, resolve, reject]() mutable {
               try {
                  (*resolve)(state->HandleHttp2(request, peer));
@@ -1195,6 +1000,8 @@ Server::ServeHttp2ConnectionBody(
                 request
               );
            } catch (...) {
+              // A logging hook must never break the response it is logging.
+              static_cast<void>(0);
            }
         }
      }
@@ -1242,12 +1049,13 @@ Server::RefuseOverloadBody(std::shared_ptr<AsyncSocket> socket) noexcept(false) 
    // sees a connection reset rather than the refusal. Consume what is already there, bounded by a
    // short deadline, so the close is orderly. The HTTP/2 GOAWAY path drains for the same reason.
    try {
-      socket->SetReadDeadline(std::chrono::milliseconds{50});
+      socket->SetReadDeadline(REFUSAL_DRAIN_BUDGET);
 
       while (!(co_await socket->Read()).empty()) {
       }
    } catch (std::exception const&) {
       // A timeout means the peer had nothing more to send; either way the close can proceed.
+      static_cast<void>(0);
    }
 
    socket->SetReadDeadline(Duration::zero());
@@ -1304,6 +1112,12 @@ Server::ExchangeStreamingBody(
 
    struct InFlightPermit {
       std::shared_ptr<State> state_;
+      explicit InFlightPermit(std::shared_ptr<State> state) noexcept
+         : state_{std::move(state)} {}
+      InFlightPermit(InFlightPermit const&)            = delete;
+      InFlightPermit& operator=(InFlightPermit const&) = delete;
+      InFlightPermit(InFlightPermit&&)                 = delete;
+      InFlightPermit& operator=(InFlightPermit&&)      = delete;
       ~InFlightPermit() { state_->LeaveRequest(); }
    };
 
@@ -1384,78 +1198,36 @@ Server::TryUpgradeStreamingBody(
    }
 
    if (refusal) {
-      auto response = HttpResponse::Text(Status::FORBIDDEN, refusal->what());
-      if (state->config_.response_filter_) {
-         try {
-            state->config_.response_filter_(head, response, peer);
-         } catch (...) {
-         }
-      }
+      auto response =
+        state->Filtered(head, HttpResponse::Text(Status::FORBIDDEN, refusal->what()), peer);
 
-      ReportExchange(
-        state->config_.access_log_, head, response.status_, response.Serialize().size(), false, peer
-      );
-      co_await socket->Write(response.Serialize());
-
+      co_await SendRefusal(socket, state->config_.access_log_, head, std::move(response), peer);
       co_return std::optional<ExchangeOutcome>{ExchangeOutcome{}};
    }
 
-   if (state->config_.request_guard_) {
-      std::optional<HttpResponse> guard_refusal{};
-      try {
-         guard_refusal = state->config_.request_guard_(head, peer, true);
-      } catch (...) {
-         guard_refusal = HttpResponse::Text(Status::INTERNAL_SERVER_ERROR, "Internal Server Error");
-      }
+   if (auto guard_refusal = state->RunGuard(head, peer, true)) {
+      guard_refusal->SetHeader("Connection", "close");
+      auto response = state->Filtered(head, std::move(*guard_refusal), peer);
 
-      if (guard_refusal) {
-         guard_refusal->SetHeader("Connection", "close");
-         if (state->config_.response_filter_) {
-            try {
-               state->config_.response_filter_(head, *guard_refusal, peer);
-            } catch (...) {
-            }
-         }
-
-         ReportExchange(
-           state->config_.access_log_,
-           head,
-           guard_refusal->status_,
-           guard_refusal->Serialize().size(),
-           false,
-           peer
-         );
-
-         co_await socket->Write(guard_refusal->Serialize());
-
-         co_return std::optional<ExchangeOutcome>{ExchangeOutcome{}};
-      }
+      co_await SendRefusal(socket, state->config_.access_log_, head, std::move(response), peer);
+      co_return std::optional<ExchangeOutcome>{ExchangeOutcome{}};
    }
 
    struct InFlightPermit {
       std::shared_ptr<State> state_;
+      explicit InFlightPermit(std::shared_ptr<State> state) noexcept
+         : state_{std::move(state)} {}
+      InFlightPermit(InFlightPermit const&)            = delete;
+      InFlightPermit& operator=(InFlightPermit const&) = delete;
+      InFlightPermit(InFlightPermit&&)                 = delete;
+      InFlightPermit& operator=(InFlightPermit&&)      = delete;
       ~InFlightPermit() { state_->LeaveRequest(); }
    };
 
    if (!state->TryEnterRequest()) {
-      auto response = HttpResponse::Text(Status::SERVICE_UNAVAILABLE, "Service Unavailable");
-
-      response.SetHeader("Retry-After", "1");
-      response.SetHeader("Connection", "close");
-
-      if (state->config_.response_filter_) {
-         try {
-            state->config_.response_filter_(head, response, peer);
-         } catch (...) {
-         }
-      }
-
-      ReportExchange(
-        state->config_.access_log_, head, response.status_, response.Serialize().size(), false, peer
+      co_await SendRefusal(
+        socket, state->config_.access_log_, head, state->Overloaded(head, peer), peer
       );
-
-      co_await socket->Write(response.Serialize());
-
       co_return std::optional<ExchangeOutcome>{ExchangeOutcome{}};
    }
 
@@ -1484,8 +1256,8 @@ Promise<Server::ExchangeOutcome>
 Server::ExchangeUpgradeBody(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
-  HttpRequest const&           request,
-  std::string                  peer
+  HttpRequest const& request,  // NOLINT(cppcoreguidelines-avoid-reference-coroutine-parameters)
+  std::string        peer
 ) noexcept(false) {
    // An upgrade takes over the connection: the handler owns it until its promise settles. The
    // server deliberately does not read the stream - `WebSocketStream` allows one reader, and
@@ -1503,60 +1275,20 @@ Server::ExchangeUpgradeBody(
    }
 
    if (refusal) {
-      auto response = HttpResponse::Text(Status::FORBIDDEN, refusal->what());
-      if (state->config_.response_filter_) {
-         try {
-            state->config_.response_filter_(request, response, peer);
-         } catch (...) {
-         }
-      }
-
-      ReportExchange(
-        state->config_.access_log_,
-        request,
-        response.status_,
-        response.Serialize().size(),
-        false,
-        peer
-      );
-
-      co_await socket->Write(response.Serialize());
-
+      auto response =
+        state->Filtered(request, HttpResponse::Text(Status::FORBIDDEN, refusal->what()), peer);
+      co_await SendRefusal(socket, state->config_.access_log_, request, std::move(response), peer);
       co_return ExchangeOutcome{};
    }
 
    // The admission guard runs before the handshake, so a refused upgrade never reaches the
    // WebSocket layer.
-   if (state->config_.request_guard_) {
-      std::optional<HttpResponse> guard_refusal{};
-      try {
-         guard_refusal = state->config_.request_guard_(request, peer, true);
-      } catch (...) {
-         guard_refusal = HttpResponse::Text(Status::INTERNAL_SERVER_ERROR, "Internal Server Error");
-      }
+   if (auto guard_refusal = state->RunGuard(request, peer, true)) {
+      guard_refusal->SetHeader("Connection", "close");
+      auto response = state->Filtered(request, std::move(*guard_refusal), peer);
 
-      if (guard_refusal) {
-         guard_refusal->SetHeader("Connection", "close");
-         if (state->config_.response_filter_) {
-            try {
-               state->config_.response_filter_(request, *guard_refusal, peer);
-            } catch (...) {
-            }
-         }
-
-         ReportExchange(
-           state->config_.access_log_,
-           request,
-           guard_refusal->status_,
-           guard_refusal->Serialize().size(),
-           false,
-           peer
-         );
-
-         co_await socket->Write(guard_refusal->Serialize());
-
-         co_return ExchangeOutcome{};
-      }
+      co_await SendRefusal(socket, state->config_.access_log_, request, std::move(response), peer);
+      co_return ExchangeOutcome{};
    }
 
    Request const wrapped{request, nullptr, 0, peer, state->config_.limits_};
@@ -1590,6 +1322,12 @@ Server::ExchangeBody(
    // not consume a slot while waiting for bytes), released however the handler ends.
    struct InFlightPermit {
       std::shared_ptr<State> state_;
+      explicit InFlightPermit(std::shared_ptr<State> state) noexcept
+         : state_{std::move(state)} {}
+      InFlightPermit(InFlightPermit const&)            = delete;
+      InFlightPermit& operator=(InFlightPermit const&) = delete;
+      InFlightPermit(InFlightPermit&&)                 = delete;
+      InFlightPermit& operator=(InFlightPermit&&)      = delete;
       ~InFlightPermit() { state_->LeaveRequest(); }
    };
 
@@ -1598,13 +1336,7 @@ Server::ExchangeBody(
 
       response.SetHeader("Retry-After", "1");
       response.SetHeader("Connection", "close");
-
-      if (state->config_.response_filter_) {
-         try {
-            state->config_.response_filter_(*request, response, peer);
-         } catch (...) {
-         }
-      }
+      response = state->Filtered(*request, std::move(response), peer);
 
       ReportExchange(
         state->config_.access_log_,
@@ -1649,80 +1381,12 @@ Server::Respond(
    return Promise<bool>{std::move(task)};
 }
 
-namespace {
-
-/**
- * @brief Bytes of a serialized response that go on the wire.
- *
- * RFC 9110 9.3.2: a HEAD response carries the headers a GET would - including Content-Length - but
- * no body. Sending one makes caches and clients disagree with the origin about the message length,
- * which is why this is a correctness fix rather than an optimisation.
- *
- * @param serialized Serialized head plus body.
- * @param head Whether the request was a HEAD.
- *
- * @return The whole response, or for HEAD only the head up to and including the blank line.
- */
-std::string_view
-WrittenSlice(std::string const& serialized, bool head) noexcept {
-   if (!head) {
-      return serialized;
-   }
-
-   auto const header_end = serialized.find("\r\n\r\n");
-   auto const head_bytes = header_end == std::string::npos ? serialized.size() : header_end + 4;
-   return std::string_view{serialized}.substr(0, head_bytes);
-}
-
-/**
- * @brief Report one finished exchange to the access log, if one is installed.
- *
- * Called before the write, so the log records the decision the server made. A logging hook that
- * ran after `Write` would lose the exchange whenever the peer disconnected mid-response - which is
- * exactly the case worth knowing about.
- *
- * @param log Access log; may be empty.
- * @param request Request that was served.
- * @param status Status the response carries.
- * @param bytes Bytes written on the wire.
- * @param keep_alive Whether the connection stays open.
- */
-void
-ReportExchange(
-  AccessLog const&   log,
-  HttpRequest const& request,
-  Status             status,
-  std::size_t        bytes,
-  bool               keep_alive,
-  std::string_view   peer
-) noexcept {
-   if (!log) {
-      return;
-   }
-
-   try {
-      log(
-        ExchangeResult{
-          .status_     = status,
-          .bytes_      = bytes,
-          .keep_alive_ = keep_alive,
-          .peer_       = std::string{peer},
-        },
-        request
-      );
-   } catch (...) {
-      // A logging hook must never break the response it is logging.
-   }
-}
-
-}  // namespace
-
 Promise<bool>
 Server::RespondBody(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
-  HttpRequest const&           request,
-  std::string                  peer
+  HttpRequest const& request,  // NOLINT(cppcoreguidelines-avoid-reference-coroutine-parameters)
+  std::string        peer
 ) noexcept(false) {
    HttpResponse response{};
    try {
@@ -1774,19 +1438,14 @@ Promise<bool>
 Server::WriteResponseBody(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
-  HttpRequest const&           request,
-  HttpResponse                 response,
-  bool                         body_available,
-  std::string                  peer
+  HttpRequest const& request,  // NOLINT(cppcoreguidelines-avoid-reference-coroutine-parameters)
+  HttpResponse       response,
+  bool               body_available,
+  std::string        peer
 ) noexcept(false) {
    // Response hardening runs first, so compression, Content-Length, keep-alive, the metrics and
    // the access log all observe the headers that actually go out.
-   if (state->config_.response_filter_) {
-      try {
-         state->config_.response_filter_(request, response, peer);
-      } catch (...) {
-      }
-   }
+   response = state->Filtered(request, std::move(response), peer);
 
    // Applied before the keep-alive decision, so the log and `Content-Length` report the size that
    // actually goes out. An absent `Accept-Encoding` negotiates identity but still adds `Vary`,
@@ -1877,9 +1536,10 @@ Server::Refuse(std::shared_ptr<AsyncSocket> socket, TransportError const& error)
 }
 
 Promise<std::optional<HttpRequest>>
-Server::RefuseBody(std::shared_ptr<AsyncSocket> socket, TransportError const& error) noexcept(
-  false
-) {
+Server::RefuseBody(
+  std::shared_ptr<AsyncSocket> socket,
+  TransportError const& error  // NOLINT(cppcoreguidelines-avoid-reference-coroutine-parameters)
+) noexcept(false) {
    if (auto const status = StatusFor(error.Code())) {
       co_await socket->Write(HttpResponse::Text(*status, error.what()).Serialize());
    }

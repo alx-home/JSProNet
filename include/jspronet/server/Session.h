@@ -79,6 +79,9 @@ private:
 };
 
 /** @brief Settings of a `SessionStore`. */
+constexpr Duration    SESSION_DEFAULT_TTL{std::chrono::milliseconds{3'600'000}};
+constexpr std::size_t SESSION_DEFAULT_CAPACITY = 100'000;
+
 struct SessionConfig {
    /** @brief Name of the cookie carrying the session identifier. */
    std::string cookie_name_{"jspronet_session"};
@@ -89,9 +92,9 @@ struct SessionConfig {
    /** @brief `SameSite` attribute of the session cookie. */
    SameSite same_site_{SameSite::LAX};
    /** @brief Sliding lifetime; each `Open` and `Save` extends it by this much. */
-   Duration ttl_{std::chrono::milliseconds{3'600'000}};
+   Duration ttl_{SESSION_DEFAULT_TTL};
    /** @brief Upper bound on concurrently stored sessions; the oldest expires first. */
-   std::size_t max_sessions_{100'000};
+   std::size_t max_sessions_{SESSION_DEFAULT_CAPACITY};
 };
 
 /**
@@ -170,6 +173,16 @@ public:
 
 private:
    struct Entry {
+      /**
+       * @brief Construct an entry expiring at `expires`.
+       *
+       * @param expires Time at which the entry stops being valid.
+       *
+       * @throws std::bad_alloc if the map cannot allocate its header node.
+       */
+      explicit Entry(std::chrono::steady_clock::time_point expires) noexcept(false)
+         : expires_{expires} {}
+
       std::map<std::string, std::string, std::less<>> values_{};
       std::chrono::steady_clock::time_point           expires_{};
    };

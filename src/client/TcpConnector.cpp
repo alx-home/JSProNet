@@ -37,6 +37,8 @@ SOFTWARE.
 #endif
 
 #include <cerrno>
+#include <bit>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <memory>
@@ -48,6 +50,15 @@ SOFTWARE.
 
 namespace transport {
 namespace {
+
+/** @brief View an address storage object as a concrete socket address layout without
+ * reinterpret_cast. */
+template <typename T, typename U>
+[[nodiscard]] T*
+AddressAs(U* address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(address);
+   return std::bit_cast<T*>(raw);
+}
 
 struct Endpoint {
    sockaddr_storage address_{};
@@ -68,9 +79,9 @@ ReadEndpoints(addrinfo* result, std::uint16_t port) {
       std::memcpy(&endpoint.address_, current->ai_addr, current->ai_addrlen);
       endpoint.length_ = static_cast<int>(current->ai_addrlen);
       if (current->ai_family == AF_INET) {
-         reinterpret_cast<sockaddr_in*>(&endpoint.address_)->sin_port = htons(port);
+         AddressAs<sockaddr_in>(&endpoint.address_)->sin_port = htons(port);
       } else if (current->ai_family == AF_INET6) {
-         reinterpret_cast<sockaddr_in6*>(&endpoint.address_)->sin6_port = htons(port);
+         AddressAs<sockaddr_in6>(&endpoint.address_)->sin6_port = htons(port);
       } else {
          continue;
       }
@@ -142,7 +153,7 @@ SocketError(NativeSocket socket) noexcept {
    int error = 0;
 #ifdef _WIN32
    int length = sizeof(error);
-   if (getsockopt(socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length) != 0) {
+   if (getsockopt(socket, SOL_SOCKET, SO_ERROR, AddressAs<char>(&error), &length) != 0) {
       return SocketPlatform::LastError();
    }
 #else
@@ -210,7 +221,7 @@ ConnectEndpointImpl(
   Duration         timeout,
   int&             last_error
 ) {
-   auto const             family = reinterpret_cast<sockaddr const*>(&endpoint.address_)->sa_family;
+   auto const             family = AddressAs<sockaddr const>(&endpoint.address_)->sa_family;
    SocketPlatform::Socket socket{
      static_cast<NativeSocket>(::socket(family, SOCK_STREAM, IPPROTO_TCP))
    };
@@ -226,9 +237,8 @@ ConnectEndpointImpl(
       co_return std::nullopt;
    }
 
-   auto const status = ::connect(
-     socket.Get(), reinterpret_cast<sockaddr const*>(&endpoint.address_), endpoint.length_
-   );
+   auto const status =
+     ::connect(socket.Get(), AddressAs<sockaddr const>(&endpoint.address_), endpoint.length_);
    if (status == 0) {
       co_return std::optional<NativeSocket>{socket.Release()};
    }

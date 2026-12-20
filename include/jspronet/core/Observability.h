@@ -123,6 +123,11 @@ public:
    /** @brief Called after every counter change, on the thread that changed it. */
    class Sink {
    public:
+      Sink()                       = default;
+      Sink(Sink const&)            = delete;
+      Sink& operator=(Sink const&) = delete;
+      Sink(Sink&&)                 = delete;
+      Sink& operator=(Sink&&)      = delete;
       /** @brief Release the sink. */
       virtual ~Sink() = default;
 
@@ -151,6 +156,9 @@ public:
 
    Metrics(Metrics const&)            = delete;
    Metrics& operator=(Metrics const&) = delete;
+   Metrics(Metrics&&)                 = delete;
+   Metrics& operator=(Metrics&&)      = delete;
+   ~Metrics()                         = default;
 
    /**
     * @brief Add to a counter.
@@ -161,7 +169,7 @@ public:
     * @return The value after the increment.
     */
    std::uint64_t Add(Metric metric, std::uint64_t amount = 1) noexcept {
-      auto&      counter = counters_[static_cast<std::size_t>(metric)];
+      auto&      counter = counters_.at(static_cast<std::size_t>(metric));
       auto const value   = counter.fetch_add(amount, std::memory_order_relaxed) + amount;
       if (sink_) {
          sink_->Observe(metric, value);
@@ -177,7 +185,7 @@ public:
     * @param value New value.
     */
    void Set(Metric metric, std::uint64_t value) noexcept {
-      counters_[static_cast<std::size_t>(metric)].store(value, std::memory_order_relaxed);
+      counters_.at(static_cast<std::size_t>(metric)).store(value, std::memory_order_relaxed);
       if (sink_) {
          sink_->Observe(metric, value);
       }
@@ -191,7 +199,7 @@ public:
     * @return Its current value.
     */
    [[nodiscard]] std::uint64_t Get(Metric metric) const noexcept {
-      return counters_[static_cast<std::size_t>(metric)].load(std::memory_order_relaxed);
+      return counters_.at(static_cast<std::size_t>(metric)).load(std::memory_order_relaxed);
    }
 
 private:
@@ -247,6 +255,11 @@ LogLevelName(LogLevel level) noexcept {
  */
 class LogSink {
 public:
+   LogSink()                          = default;
+   LogSink(LogSink const&)            = delete;
+   LogSink& operator=(LogSink const&) = delete;
+   LogSink(LogSink&&)                 = delete;
+   LogSink& operator=(LogSink&&)      = delete;
    /** @brief Release the sink. */
    virtual ~LogSink() = default;
 
@@ -269,6 +282,11 @@ public:
  */
 class Clock {
 public:
+   Clock()                        = default;
+   Clock(Clock const&)            = delete;
+   Clock& operator=(Clock const&) = delete;
+   Clock(Clock&&)                 = delete;
+   Clock& operator=(Clock&&)      = delete;
    /** @brief Release the clock. */
    virtual ~Clock() = default;
 

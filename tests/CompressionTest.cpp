@@ -216,9 +216,12 @@ TEST_CASE("Compressed bodies round-trip and shrink", "[compression]") {
 
       // gzip starts with 1f 8b; brotli has no magic, so only gzip is checked structurally.
       if (encoding == transport::Encoding::GZIP) {
+         constexpr unsigned char GZIP_ID1 = 0x1f;
+         constexpr unsigned char GZIP_ID2 = 0x8b;
+
          REQUIRE(encoded.size() > 2);
-         REQUIRE(static_cast<unsigned char>(encoded[0]) == 0x1f);
-         REQUIRE(static_cast<unsigned char>(encoded[1]) == 0x8b);
+         REQUIRE(static_cast<unsigned char>(encoded.at(0)) == GZIP_ID1);
+         REQUIRE(static_cast<unsigned char>(encoded.at(1)) == GZIP_ID2);
       }
    }
 }
@@ -379,6 +382,7 @@ TEST_CASE("An explicit refusal beats the wildcard", "[compression]") {
 TEST_CASE("An unknown encoding compresses to nothing", "[compression]") {
    // `Compress` is public, so an out-of-range `Encoding` must return empty rather than assert: the
    // caller treats empty as "send it uncompressed".
+   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): testing an unknown value.
    auto const unknown = static_cast<transport::Encoding>(99);
    REQUIRE(transport::Compress(unknown, "body", transport::CompressionPolicy::Default()).empty());
 
@@ -497,11 +501,17 @@ TEST_CASE("A body that would not shrink is sent unchanged", "[compression]") {
 
    // Pseudo-random bytes do not compress: the encoder produces more bytes than it was given, and
    // applying that result would make the response larger, so the identity must win.
-   std::string   noise(8192, '\0');
-   std::uint32_t state = 0x12345678u;
+   constexpr std::size_t   NOISE_BYTES    = 8192;
+   constexpr std::uint32_t LCG_SEED       = 0x12345678u;
+   constexpr std::uint32_t LCG_MULTIPLIER = 1664525u;
+   constexpr std::uint32_t LCG_INCREMENT  = 1013904223u;
+   constexpr unsigned      LCG_TOP_SHIFT  = 24;
+
+   std::string   noise(NOISE_BYTES, '\0');
+   std::uint32_t state = LCG_SEED;
    for (auto& character : noise) {
-      state     = (state * 1664525u) + 1013904223u;
-      character = static_cast<char>(state >> 24);
+      state     = (state * LCG_MULTIPLIER) + LCG_INCREMENT;
+      character = static_cast<char>(state >> LCG_TOP_SHIFT);
    }
 
    transport::HttpResponse response = transport::HttpResponse::Text(transport::Status::OK, noise);
@@ -519,6 +529,7 @@ TEST_CASE("A body that would not shrink is sent unchanged", "[compression]") {
 #endif
 
 TEST_CASE("Encoding names fall back to identity for an unknown coding", "[compression]") {
+   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): testing an unknown value.
    REQUIRE(transport::EncodingName(static_cast<transport::Encoding>(99)) == "identity");
 }
 

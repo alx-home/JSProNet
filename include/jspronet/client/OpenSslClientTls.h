@@ -66,6 +66,10 @@ public:
     */
    explicit OpenSslClientTlsEngine(OpenSslClientConfig config = {}) noexcept(false);
    ~OpenSslClientTlsEngine() override;
+   OpenSslClientTlsEngine(OpenSslClientTlsEngine const&)            = delete;
+   OpenSslClientTlsEngine& operator=(OpenSslClientTlsEngine const&) = delete;
+   OpenSslClientTlsEngine(OpenSslClientTlsEngine&&)                 = delete;
+   OpenSslClientTlsEngine& operator=(OpenSslClientTlsEngine&&)      = delete;
 
    /** @brief Perform the TLS client handshake over an established plain transport. */
    [[nodiscard]] Promise<ClientTlsResult> Wrap(

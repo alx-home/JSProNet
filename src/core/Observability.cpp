@@ -25,6 +25,7 @@ SOFTWARE.
 #include <jspronet/core/Observability.h>
 
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <utility>
 
@@ -47,16 +48,25 @@ public:
  * costs nothing measurable, and reading the pointer while another thread replaces it needs the
  * stronger guarantee anyway (the sink must stay alive for the duration of `Write`).
  */
+struct SinkState {
+   std::mutex               mutex_{};
+   std::shared_ptr<LogSink> sink_{};
+};
+
+SinkState&
+GlobalSinkState() noexcept {
+   static std::shared_ptr<SinkState> const STATE = std::make_shared<SinkState>();
+   return *STATE;
+}
+
 std::mutex&
 SinkMutex() noexcept {
-   static std::mutex s__mutex{};
-   return s__mutex;
+   return GlobalSinkState().mutex_;
 }
 
 std::shared_ptr<LogSink>&
 InstalledSink() noexcept {
-   static std::shared_ptr<LogSink> s__sink{};
-   return s__sink;
+   return GlobalSinkState().sink_;
 }
 
 }  // namespace
@@ -92,6 +102,7 @@ ReportDiagnostic(LogLevel level, std::string_view message) noexcept {
       std::cerr << '[' << LogLevelName(level) << "] " << message << std::endl;
    } catch (...) {
       // A diagnostic is never worth taking the process down for.
+      static_cast<void>(0);
    }
 }
 

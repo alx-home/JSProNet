@@ -28,6 +28,7 @@ SOFTWARE.
 #include <cstdint>
 #include <stdexcept>
 #include <utility>
+#include <span>
 #include <vector>
 
 #ifdef _WIN32
@@ -62,24 +63,36 @@ std::string
 Base64Url(std::uint8_t const* bytes, std::size_t size) {
    static constexpr std::string_view ALPHABET =
      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-   std::string result{};
-   result.reserve(((size + 2) / 3) * 4);
+   constexpr std::size_t   SEED_BYTES            = 3;
+   constexpr unsigned      SEXTET_BITS           = 6;
+   constexpr std::uint32_t SEXTET_MASK           = 63;
+   constexpr unsigned      SHIFT_FIRST           = 18;
+   constexpr unsigned      SHIFT_SECOND          = 12;
+   constexpr unsigned      SHIFT_THIRD           = 6;
+   constexpr unsigned      SHIFT_FOURTH          = 8;
+   constexpr unsigned      SHIFT_THIRD_SOURCE    = 16;
+   constexpr std::uint32_t OUTPUT_BYTES_PER_SEED = 4;
 
-   for (std::size_t i = 0; i < size; i += 3) {
+   std::span<std::uint8_t const> const input{bytes, size};
+   std::string                         result{};
+   result.reserve(((size + SEED_BYTES - 1) / SEED_BYTES) * OUTPUT_BYTES_PER_SEED);
+
+   for (std::size_t i = 0; i < size; i += SEED_BYTES) {
       auto const          remaining = size - i;
-      std::uint32_t const value =
-        (static_cast<std::uint32_t>(bytes[i]) << 16)
-        | (remaining > 1 ? static_cast<std::uint32_t>(bytes[i + 1]) << 8 : 0)
-        | (remaining > 2 ? static_cast<std::uint32_t>(bytes[i + 2]) : 0);
-      result.push_back(ALPHABET[(value >> 18) & 63]);
-      result.push_back(ALPHABET[(value >> 12) & 63]);
+      auto const          at        = input.begin() + static_cast<std::ptrdiff_t>(i);
+      auto const          first     = static_cast<std::uint32_t>(*at);
+      auto const          second    = remaining > 1 ? static_cast<std::uint32_t>(*(at + 1)) : 0U;
+      auto const          third     = remaining > 2 ? static_cast<std::uint32_t>(*(at + 2)) : 0U;
+      std::uint32_t const value = (first << SHIFT_THIRD_SOURCE) | (second << SHIFT_FOURTH) | third;
+      result.push_back(ALPHABET.at((value >> SHIFT_FIRST) & SEXTET_MASK));
+      result.push_back(ALPHABET.at((value >> SHIFT_SECOND) & SEXTET_MASK));
 
       if (remaining > 1) {
-         result.push_back(ALPHABET[(value >> 6) & 63]);
+         result.push_back(ALPHABET.at((value >> SHIFT_THIRD) & SEXTET_MASK));
       }
 
       if (remaining > 2) {
-         result.push_back(ALPHABET[value & 63]);
+         result.push_back(ALPHABET.at(value & SEXTET_MASK));
       }
    }
 
@@ -209,7 +222,7 @@ SessionStore::Open(std::string_view cookie_header, HttpResponse& response) {
    }
 
    auto id = NewIdLocked();
-   entries_.emplace(id, Entry{{}, now + ttl});
+   entries_.emplace(id, Entry{now + ttl});
    auto const seconds = std::chrono::duration_cast<std::chrono::seconds>(ttl).count();
    response.AddCookie(MakeCookie(id, static_cast<std::int64_t>(seconds)));
    return std::make_shared<SessionEnabler>(id, std::map<std::string, std::string, std::less<>>{});

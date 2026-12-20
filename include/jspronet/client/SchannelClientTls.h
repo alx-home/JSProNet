@@ -66,6 +66,10 @@ public:
     */
    explicit SchannelClientTlsEngine(SchannelClientConfig config = {}) noexcept(false);
    ~SchannelClientTlsEngine() override;
+   SchannelClientTlsEngine(SchannelClientTlsEngine const&)            = delete;
+   SchannelClientTlsEngine& operator=(SchannelClientTlsEngine const&) = delete;
+   SchannelClientTlsEngine(SchannelClientTlsEngine&&)                 = delete;
+   SchannelClientTlsEngine& operator=(SchannelClientTlsEngine&&)      = delete;
 
    /** @brief Perform the Schannel client handshake over an established plain transport. */
    [[nodiscard]] Promise<ClientTlsResult> Wrap(

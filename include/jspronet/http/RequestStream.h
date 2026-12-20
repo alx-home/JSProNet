@@ -55,12 +55,14 @@ namespace transport {
 class RequestStream : public std::enable_shared_from_this<RequestStream> {
 public:
    /** @brief Default cap of `ReadAll`, one mebibyte. */
-   static constexpr std::size_t DEFAULT_READ_ALL_BYTES = 1024 * 1024;
+   static constexpr std::size_t DEFAULT_READ_ALL_BYTES = std::size_t{1024} * 1024;
 
    /** @brief Streams cannot be copied. */
    RequestStream(RequestStream const&) = delete;
    /** @brief Streams cannot be copy-assigned. */
    RequestStream& operator=(RequestStream const&) = delete;
+   RequestStream(RequestStream&&)                 = delete;
+   RequestStream& operator=(RequestStream&&)      = delete;
 
    /** @brief Release the stream and its parser. */
    ~RequestStream();

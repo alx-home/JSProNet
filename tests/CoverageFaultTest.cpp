@@ -36,6 +36,7 @@ SOFTWARE.
 #include <jspronet/http/HttpResponse.h>
 #include <jspronet/http/Router.h>
 #include <jspronet/server/OpenSslTls.h>
+#include <jspronet/server/Security.h>
 #include <jspronet/client/OpenSslClientTls.h>
 #include <jspronet/server/Session.h>
 #include <jspronet/websocket/WebSocketHandshake.h>
@@ -237,7 +238,7 @@ long  __real_SSL_CTX_ctrl(void*, int, long, void*);
 int   __real_SSL_CTX_set_default_verify_paths(void*);
 int   __real_SSL_CTX_check_private_key(void const*);
 void* __real_SSL_new(void*);
-void* __real_BIO_new_socket(int, int);
+void* __real_jspronet_openssl_socket_bio(int);
 #   endif
 #   if defined(COVERAGE_FAULT_ZLIB)
 int __real_deflateInit2_(void*, int, int, int, int, int, char const*, int);
@@ -426,8 +427,8 @@ __wrap_SSL_new(void* context) {
 }
 
 void*
-__wrap_BIO_new_socket(int socket, int close_flag) {
-   return Consume(Fault::SSL_BIO) ? nullptr : __real_BIO_new_socket(socket, close_flag);
+__wrap_jspronet_openssl_socket_bio(int socket) {
+   return Consume(Fault::SSL_BIO) ? nullptr : __real_jspronet_openssl_socket_bio(socket);
 }
 #   endif
 
@@ -814,6 +815,11 @@ TEST_CASE("TcpConnector reports resolver failures and unusable addresses", "[cov
    expect_dns(Fault::GETADDRINFO_ERROR, "getaddrinfo failed");
    expect_dns(Fault::GETADDRINFO_EMPTY, "No usable address for host");
    expect_dns(Fault::GETADDRINFO_UNSUPPORTED, "No usable address for host");
+}
+
+TEST_CASE("Security token generation reports OS randomness failure", "[coverage][fault]") {
+   FaultGuard guard{Fault::RAND};
+   REQUIRE_THROWS_WITH(transport::RandomTokenHex(16), "RAND_bytes failed to produce random bytes");
 }
 #else
 

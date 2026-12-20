@@ -81,6 +81,8 @@ public:
    AsyncSocket(AsyncSocket const&) = delete;
    /** @brief Socket ownership cannot be copy-assigned. */
    AsyncSocket& operator=(AsyncSocket const&) = delete;
+   AsyncSocket(AsyncSocket&&)                 = delete;
+   AsyncSocket& operator=(AsyncSocket&&)      = delete;
 
    /**
     * @brief Read available bytes asynchronously.

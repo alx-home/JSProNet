@@ -79,8 +79,10 @@ using AccessLog = std::function<void(ExchangeResult const&, HttpRequest const&)>
 
 /** @brief Everything the server needs to start. */
 struct ServerConfig {
+   /** @brief Default port used when `port_` is not set explicitly. */
+   static constexpr std::uint16_t DEFAULT_PORT = 8080;
    /** @brief Port to listen on; `0` picks an ephemeral port. */
-   std::uint16_t port_{8080};
+   std::uint16_t port_{DEFAULT_PORT};
    /**
     * @brief Address literal the listener binds to: an IPv4 dotted quad or an IPv6 literal.
     *
@@ -211,6 +213,7 @@ struct ServerConfig {
     */
    using RequestGuard =
      std::function<std::optional<HttpResponse>(HttpRequest const&, std::string_view, bool)>;
+   /** @brief Admission hook evaluated before any handler; see `RequestGuard`. */
    RequestGuard request_guard_{};
 
    /**
@@ -222,6 +225,7 @@ struct ServerConfig {
     * those observe the final bytes.
     */
    using ResponseFilter = std::function<void(HttpRequest const&, HttpResponse&, std::string_view)>;
+   /** @brief Response hook applied before serialization; see `ResponseFilter`. */
    ResponseFilter response_filter_{};
 
    /**
@@ -468,6 +472,8 @@ public:
 
    Server(Server const&)            = delete;
    Server& operator=(Server const&) = delete;
+   Server(Server&&)                 = delete;
+   Server& operator=(Server&&)      = delete;
 
    /**
     * @brief Install the HTTP handler.

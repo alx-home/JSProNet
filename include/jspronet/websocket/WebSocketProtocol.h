@@ -49,6 +49,9 @@ namespace transport {
  * JSProNet negotiates; the window bits cap the LZ77 window of the respective compressor.
  */
 struct WebSocketDeflate {
+   /** @brief Default LZ77 window size negotiated for both directions. */
+   static constexpr std::uint8_t DEFAULT_WINDOW_BITS = 15;
+
    /** @brief Whether permessage-deflate was negotiated. */
    bool enabled_{false};
    /** @brief The client does not reuse its compression context across messages. */
@@ -56,9 +59,9 @@ struct WebSocketDeflate {
    /** @brief The server does not reuse its compression context across messages. */
    bool server_no_context_takeover_{false};
    /** @brief LZ77 window size (9-15) the server compressor may use. */
-   std::uint8_t server_max_window_bits_{15};
+   std::uint8_t server_max_window_bits_{DEFAULT_WINDOW_BITS};
    /** @brief LZ77 window size (9-15) the client compressor may use. */
-   std::uint8_t client_max_window_bits_{15};
+   std::uint8_t client_max_window_bits_{DEFAULT_WINDOW_BITS};
 };
 
 /**
@@ -75,7 +78,7 @@ public:
    };
 
    /** @brief Default largest accepted message, in bytes, when no explicit limit is given. */
-   static constexpr std::size_t DEFAULT_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+   static constexpr std::size_t DEFAULT_MAX_MESSAGE_BYTES = std::size_t{16} * 1024 * 1024;
 
    /** @brief Initialize the WebSocket framing state for a server endpoint. */
    WebSocketProtocol();

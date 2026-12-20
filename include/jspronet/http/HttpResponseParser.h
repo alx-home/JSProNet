@@ -91,6 +91,8 @@ public:
    ~HttpResponseParser();
    HttpResponseParser(HttpResponseParser const&)            = delete;
    HttpResponseParser& operator=(HttpResponseParser const&) = delete;
+   HttpResponseParser(HttpResponseParser&&)                 = delete;
+   HttpResponseParser& operator=(HttpResponseParser&&)      = delete;
 
    /**
     * @brief Parse response bytes until a final response is complete or input is exhausted.

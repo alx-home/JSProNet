@@ -149,6 +149,8 @@ public:
    SocketReadiness(SocketReadiness const&) = delete;
    /** @brief Readiness services cannot be copy-assigned. */
    SocketReadiness& operator=(SocketReadiness const&) = delete;
+   SocketReadiness(SocketReadiness&&)                 = delete;
+   SocketReadiness& operator=(SocketReadiness&&)      = delete;
 
    /**
     * @brief Wait for a socket to become readable or writable without blocking a pool worker.

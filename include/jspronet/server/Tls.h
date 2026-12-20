@@ -54,6 +54,8 @@ public:
 
    ITlsEngine(ITlsEngine const&)            = delete;
    ITlsEngine& operator=(ITlsEngine const&) = delete;
+   ITlsEngine(ITlsEngine&&)                 = delete;
+   ITlsEngine& operator=(ITlsEngine&&)      = delete;
 
 protected:
    /**

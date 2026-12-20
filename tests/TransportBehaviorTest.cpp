@@ -35,11 +35,9 @@ SOFTWARE.
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <string>
 #include <thread>
-#include <vector>
 
 #ifdef _WIN32
 #   include <ws2tcpip.h>
@@ -55,6 +53,14 @@ namespace {
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 
+constexpr std::size_t SMALL_IO_BYTES     = 8;
+constexpr int         DRAIN_DELAY_MS     = 200;
+constexpr int         RESET_SETTLE_MS    = 50;
+constexpr std::size_t KIB_BYTES          = 1024;
+constexpr std::size_t GATHER_PART_BYTES  = 32 * KIB_BYTES;
+constexpr std::size_t SINGLE_WRITE_BYTES = 64 * KIB_BYTES;
+constexpr std::size_t RESET_WRITE_BYTES  = 256 * KIB_BYTES;
+
 template <typename T>
 void
 WaitDone(Promise<T>& promise) {
@@ -66,68 +72,100 @@ WaitDone(Promise<T>& promise) {
 }
 
 struct Pair {
-   transport::NativeSocket client{transport::SocketPlatform::INVALID};
-   transport::NativeSocket server{transport::SocketPlatform::INVALID};
-   transport::NativeSocket listener{transport::SocketPlatform::INVALID};
+   transport::NativeSocket client_{transport::SocketPlatform::INVALID};
+   transport::NativeSocket server_{transport::SocketPlatform::INVALID};
+   transport::NativeSocket listener_{transport::SocketPlatform::INVALID};
 
-   Pair() {
-      listener = transport::SocketPlatform::Listen(0);
-      sockaddr_in address{};
+   Pair()
+      : listener_{transport::SocketPlatform::Listen(0)} {
+      constexpr int ACCEPT_POLL_ATTEMPTS = 2000;
+      sockaddr_in   address{};
 #ifdef _WIN32
       int length = sizeof(address);
 #else
       socklen_t length = sizeof(address);
 #endif
-      REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+      REQUIRE(
+        getsockname(
+          listener_,
+          reinterpret_cast<sockaddr*>(  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+            &address
+          ),
+          &length
+        )
+        == 0
+      );
       auto const port = ntohs(address.sin_port);
 
       address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       address.sin_port        = htons(port);
-      client = static_cast<transport::NativeSocket>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      client_ = static_cast<transport::NativeSocket>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+      REQUIRE(transport::SocketPlatform::Valid(client_));
+      REQUIRE(
+        connect(
+          client_,
+          reinterpret_cast<sockaddr*>(  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+            &address
+          ),
+          sizeof(address)
+        )
+        == 0
+      );
 
-      for (int attempt = 0; attempt < 2000 && !transport::SocketPlatform::Valid(server);
+      for (int attempt = 0;
+           attempt < ACCEPT_POLL_ATTEMPTS && !transport::SocketPlatform::Valid(server_);
            ++attempt) {
-         server = transport::SocketPlatform::Accept(listener);
-         if (!transport::SocketPlatform::Valid(server)) {
+         server_ = transport::SocketPlatform::Accept(listener_);
+         if (!transport::SocketPlatform::Valid(server_)) {
             std::this_thread::sleep_for(1ms);
          }
       }
-      REQUIRE(transport::SocketPlatform::Valid(server));
+      REQUIRE(transport::SocketPlatform::Valid(server_));
    }
 
+   Pair(Pair const&)            = delete;
+   Pair& operator=(Pair const&) = delete;
+   Pair(Pair&&)                 = delete;
+   Pair& operator=(Pair&&)      = delete;
+
    ~Pair() {
-      if (transport::SocketPlatform::Valid(listener)) {
-         transport::SocketPlatform::Close(listener);
+      if (transport::SocketPlatform::Valid(listener_)) {
+         transport::SocketPlatform::Close(listener_);
       }
-      if (transport::SocketPlatform::Valid(client)) {
-         transport::SocketPlatform::Close(client);
+      if (transport::SocketPlatform::Valid(client_)) {
+         transport::SocketPlatform::Close(client_);
       }
-      if (transport::SocketPlatform::Valid(server)) {
-         transport::SocketPlatform::Close(server);
+      if (transport::SocketPlatform::Valid(server_)) {
+         transport::SocketPlatform::Close(server_);
       }
    }
 
    transport::NativeSocket ReleaseClient() {
-      return std::exchange(client, transport::SocketPlatform::INVALID);
+      return std::exchange(client_, transport::SocketPlatform::INVALID);
    }
    transport::NativeSocket ReleaseServer() {
-      return std::exchange(server, transport::SocketPlatform::INVALID);
+      return std::exchange(server_, transport::SocketPlatform::INVALID);
    }
 };
 
 void
 ShrinkSendBuffer(transport::NativeSocket socket) {
    int const size = 4096;
-   setsockopt(socket, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<char const*>(&size), sizeof(size));
+   setsockopt(
+     socket,
+     SOL_SOCKET,
+     SO_SNDBUF,
+     reinterpret_cast<char const*>(&size),  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+     sizeof(size)
+   );
 }
 
 void
 DrainSocket(transport::NativeSocket socket, std::size_t expected) {
-   std::array<char, 16384> buffer{};
-   std::size_t             received = 0;
-   auto const              deadline = Clock::now() + 5000ms;
+   constexpr std::size_t               DRAIN_CHUNK_BYTES = 16384;
+   std::array<char, DRAIN_CHUNK_BYTES> buffer{};
+   std::size_t                         received = 0;
+   auto const                          deadline = Clock::now() + 5000ms;
    while (received < expected && Clock::now() < deadline) {
       auto const count = recv(socket, buffer.data(), static_cast<int>(buffer.size()), 0);
       if (count > 0) {
@@ -171,7 +209,7 @@ TEST_CASE("PlainTransport rejects operations after Stop", "[transport]") {
    outbound->Stop();
    REQUIRE(outbound->Stopped());
 
-   std::array<char, 8>                  buffer{};
+   std::array<char, SMALL_IO_BYTES>     buffer{};
    auto                                 read        = outbound->Read(buffer);
    auto                                 read_string = outbound->ReadString();
    auto                                 write = outbound->Write(std::span<char const>{"data"});
@@ -218,8 +256,8 @@ TEST_CASE("PlainTransport outlives a destroyed SocketReadiness facade", "[transp
    // The facade is gone; the poller is stopped, so new operations reject instead of touching a
    // destroyed object or hanging on a dead poller. The peer keeps the socket open so the read
    // really needs readiness rather than observing EOF.
-   std::array<char, 8> buffer{};
-   auto                read = transport->Read(buffer);
+   std::array<char, SMALL_IO_BYTES> buffer{};
+   auto                             read = transport->Read(buffer);
    WaitDone(read);
    REQUIRE(read.Rejected());
 
@@ -246,17 +284,17 @@ TEST_CASE("PlainTransport handles empty and large gathered writes", "[transport]
 
    SECTION("large gathered write waits for writability and resumes mid-part") {
       Pair pair;
-      ShrinkSendBuffer(pair.client);
+      ShrinkSendBuffer(pair.client_);
       auto        outbound = transport::PlainTransport::Adopt(readiness, pair.ReleaseClient());
       auto        server   = pair.ReleaseServer();
-      std::string first(32 * 1024, 'a');
-      std::string second(32 * 1024, 'b');
+      std::string first(GATHER_PART_BYTES, 'a');
+      std::string second(GATHER_PART_BYTES, 'b');
       std::array<std::span<char const>, 2> parts{
         std::span<char const>{first}, std::span<char const>{second}
       };
       auto const  total = first.size() + second.size();
       std::thread drain{[server, total] {
-         std::this_thread::sleep_for(200ms);
+         std::this_thread::sleep_for(std::chrono::milliseconds{DRAIN_DELAY_MS});
          DrainSocket(server, total);
          transport::SocketPlatform::Close(server);
       }};
@@ -269,12 +307,12 @@ TEST_CASE("PlainTransport handles empty and large gathered writes", "[transport]
 
    SECTION("large single write waits for writability") {
       Pair pair;
-      ShrinkSendBuffer(pair.client);
+      ShrinkSendBuffer(pair.client_);
       auto        outbound = transport::PlainTransport::Adopt(readiness, pair.ReleaseClient());
       auto        server   = pair.ReleaseServer();
-      std::string payload(64 * 1024, 'c');
+      std::string payload(SINGLE_WRITE_BYTES, 'c');
       std::thread drain{[server, size = payload.size()] {
-         std::this_thread::sleep_for(200ms);
+         std::this_thread::sleep_for(std::chrono::milliseconds{DRAIN_DELAY_MS});
          DrainSocket(server, size);
          transport::SocketPlatform::Close(server);
       }};
@@ -293,13 +331,20 @@ TEST_CASE("PlainTransport handles empty and large gathered writes", "[transport]
       reset.l_onoff  = 1;
       reset.l_linger = 0;
       setsockopt(
-        server, SOL_SOCKET, SO_LINGER, reinterpret_cast<char const*>(&reset), sizeof(reset)
+        server,
+        SOL_SOCKET,
+        SO_LINGER,
+        reinterpret_cast<char const*>(  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+          &reset
+        ),
+        sizeof(reset)
       );
       transport::SocketPlatform::Close(server);
-      std::this_thread::sleep_for(50ms);
-      std::string payload(256 * 1024, 'd');
-      bool        rejected = false;
-      for (int attempt = 0; attempt < 16 && !rejected; ++attempt) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{RESET_SETTLE_MS});
+      constexpr int REJECT_POLL_ATTEMPTS = 16;
+      std::string   payload(RESET_WRITE_BYTES, 'd');
+      bool          rejected = false;
+      for (int attempt = 0; attempt < REJECT_POLL_ATTEMPTS && !rejected; ++attempt) {
          auto promise = outbound->Write(std::span<char const>{payload});
          WaitDone(promise);
          rejected = promise.Rejected();
@@ -308,7 +353,7 @@ TEST_CASE("PlainTransport handles empty and large gathered writes", "[transport]
         std::span<char const>{payload}, std::span<char const>{payload}
       };
       bool many_rejected = false;
-      for (int attempt = 0; attempt < 16 && !many_rejected; ++attempt) {
+      for (int attempt = 0; attempt < REJECT_POLL_ATTEMPTS && !many_rejected; ++attempt) {
          auto promise = outbound->WriteMany(many_parts);
          WaitDone(promise);
          many_rejected = promise.Rejected();
@@ -323,9 +368,9 @@ TEST_CASE("The default ITransport::WriteMany writes parts in order", "[transport
    auto                                 transport = std::make_shared<RecordingTransport>();
    std::array<std::string, 3>           strings{"one", "", "two"};
    std::array<std::span<char const>, 3> parts{
-     std::span<char const>{strings[0]},
-     std::span<char const>{strings[1]},
-     std::span<char const>{strings[2]}
+     std::span<char const>{strings.at(0)},
+     std::span<char const>{strings.at(1)},
+     std::span<char const>{strings.at(2)}
    };
    auto promise = transport->WriteMany(parts);
    WaitDone(promise);
@@ -340,6 +385,7 @@ TEST_CASE("AsyncSocket direct construction and stopped wrapper operations", "[tr
 
    auto socket = std::make_shared<transport::AsyncSocket>(readiness, pair.ReleaseClient());
    transport::SocketPlatform::Close(pair.ReleaseServer());
+   REQUIRE(socket->NegotiatedProtocol().empty());
    auto read = socket->Read();
    WaitDone(read);
    REQUIRE(read.Resolved());

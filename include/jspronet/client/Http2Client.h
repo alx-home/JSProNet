@@ -83,6 +83,8 @@ public:
    ~Http2ClientConnection();
    Http2ClientConnection(Http2ClientConnection const&)            = delete;
    Http2ClientConnection& operator=(Http2ClientConnection const&) = delete;
+   Http2ClientConnection(Http2ClientConnection&&)                 = delete;
+   Http2ClientConnection& operator=(Http2ClientConnection&&)      = delete;
 
    /** @brief Submit one request; resolves when its response stream ends. */
    [[nodiscard]] Promise<Http2ClientResponse> Request(Http2ClientRequest request);

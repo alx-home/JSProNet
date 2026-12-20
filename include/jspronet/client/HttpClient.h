@@ -43,6 +43,11 @@ SOFTWARE.
 namespace transport {
 
 /** @brief Configuration shared by requests sent through one `HttpClient`. */
+/** @brief Default pool cap: parked keep-alive connections kept per origin. */
+constexpr std::size_t  DEFAULT_MAX_CONNECTIONS_PER_ORIGIN = 8;
+/** @brief Default limit on redirects followed by one request. */
+constexpr std::size_t  DEFAULT_MAX_REDIRECTS              = 10;
+
 struct HttpClientConfig {
    /** @brief Size limits applied per connection and response. */
    Limits limits_{Limits::Default()};
@@ -53,9 +58,9 @@ struct HttpClientConfig {
    /** @brief Headers added to every request unless overridden by the request. */
    std::vector<std::pair<std::string, std::string>> default_headers_{};
    /** @brief Cap on pooled idle HTTP/1.1 connections per origin. */
-   std::size_t max_connections_per_origin_{8};
+   std::size_t max_connections_per_origin_{DEFAULT_MAX_CONNECTIONS_PER_ORIGIN};
    /** @brief Maximum redirects followed by one `Send`. */
-   std::size_t max_redirects_{10};
+   std::size_t max_redirects_{DEFAULT_MAX_REDIRECTS};
    /** @brief Whether to follow 3xx redirects automatically. */
    bool follow_redirects_{true};
    /** @brief Whether to advertise and decode gzip/brotli response bodies. */
@@ -65,7 +70,7 @@ struct HttpClientConfig {
    /** @brief Use cleartext HTTP/2 prior knowledge for `http://` requests. */
    bool prior_knowledge_http2_{false};
    /** @brief Budget for each TCP connect attempt. */
-   Duration connect_timeout_{30'000};
+   Duration connect_timeout_{DEFAULT_CONNECT_TIMEOUT};
 };
 
 /** @brief One request sent through `HttpClient`. */
@@ -140,6 +145,8 @@ public:
 
    HttpClient(HttpClient const&)            = delete;
    HttpClient& operator=(HttpClient const&) = delete;
+   HttpClient(HttpClient&&)            = delete;
+   HttpClient& operator=(HttpClient&&) = delete;
 
    /** @brief Send a request, following redirects according to the configuration. */
    [[nodiscard]] Promise<HttpClientResponse> Send(HttpClientRequest request);

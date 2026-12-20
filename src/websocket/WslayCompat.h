@@ -27,5 +27,9 @@ SOFTWARE.
 // Include before wslay headers when compiling with MSVC, which lacks ssize_t.
 #ifdef _MSC_VER
 #   include <BaseTsd.h>
+#   ifdef __cplusplus
+using ssize_t = SSIZE_T;
+#   else
 typedef SSIZE_T ssize_t;
+#   endif
 #endif

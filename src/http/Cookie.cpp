@@ -31,6 +31,9 @@ SOFTWARE.
 namespace transport {
 namespace {
 
+/** @brief Extra capacity reserved for the cookie attributes appended by `Serialize`. */
+constexpr std::size_t ATTRIBUTE_RESERVE_BYTES = 64;
+
 constexpr std::string_view TOKEN_CHARS =
   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~";
 
@@ -45,8 +48,10 @@ bool
 IsValueChar(unsigned char value) noexcept {
    // RFC 6265 cookie-octet: printable ASCII except whitespace, DQUOTE, comma, semicolon and
    // backslash. Keeping the check strict is what makes header injection impossible.
-   return value >= 0x21 && value <= 0x7E && value != '"' && value != ',' && value != ';'
-          && value != '\\';
+   constexpr unsigned char PRINTABLE_FIRST = 0x21;
+   constexpr unsigned char PRINTABLE_LAST  = 0x7E;
+   return value >= PRINTABLE_FIRST && value <= PRINTABLE_LAST && value != '"' && value != ','
+          && value != ';' && value != '\\';
 }
 
 std::string_view
@@ -126,7 +131,7 @@ ParseCookieSegment(std::string_view segment) {
       value = value.substr(1, value.size() - 2);
    }
 
-   return CookiePair{std::string{name}, std::string{value}};
+   return CookiePair{.name_ = std::string{name}, .value_ = std::string{value}};
 }
 
 }  // namespace
@@ -137,7 +142,7 @@ Cookie::Serialize() const noexcept(false) {
    ValidateValue(value_);
 
    std::string result{};
-   result.reserve(name_.size() + value_.size() + 64);
+   result.reserve(name_.size() + value_.size() + ATTRIBUTE_RESERVE_BYTES);
    result.append(name_).append("=").append(value_);
 
    AppendAttribute(result, "Path", path_, ";\r\n", "Cookie Path contains an invalid character");

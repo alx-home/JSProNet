@@ -32,6 +32,14 @@ SOFTWARE.
 
 namespace transport {
 
+/** @brief Named defaults for response compression. */
+constexpr std::size_t COMPRESSION_DEFAULT_THRESHOLD = 1024;
+constexpr int         GZIP_DEFAULT_LEVEL            = 6;
+constexpr int         BROTLI_DEFAULT_QUALITY        = 5;
+constexpr int         BROTLI_DEFAULT_WINDOW         = 22;
+constexpr std::size_t COMPRESSION_FAST_THRESHOLD    = 2048;
+constexpr int         BROTLI_FAST_WINDOW            = 18;
+
 /**
  * @brief Content coding a response can be sent with.
  *
@@ -74,17 +82,17 @@ struct CompressionPolicy {
     * Compressing 200 bytes costs more CPU than it saves on the wire, and gzip output of a tiny body
     * can be larger than the input - which some clients handle badly and every proxy notices.
     */
-   std::size_t threshold_bytes_{1024};
+   std::size_t threshold_bytes_{COMPRESSION_DEFAULT_THRESHOLD};
 
    /** @brief gzip level, 1-9. 6 is the usual CPU/ratio trade and what every server defaults to. */
-   int gzip_level_{6};
+   int gzip_level_{GZIP_DEFAULT_LEVEL};
 
    /** @brief Brotli quality, 0-11. 5 is the usual dynamic-content trade; 11 is for static assets.
     */
-   int brotli_quality_{5};
+   int brotli_quality_{BROTLI_DEFAULT_QUALITY};
 
    /** @brief Brotli's window size, 10-24. Larger compresses better and buffers more. */
-   int brotli_window_{22};
+   int brotli_window_{BROTLI_DEFAULT_WINDOW};
 
    /** @brief The defaults. */
    [[nodiscard]] static constexpr CompressionPolicy Default() noexcept {
@@ -94,10 +102,10 @@ struct CompressionPolicy {
    /** @brief Cheapest settings, for a server that is CPU-bound rather than bandwidth-bound. */
    [[nodiscard]] static constexpr CompressionPolicy Fast() noexcept {
       return CompressionPolicy{
-        .threshold_bytes_ = 2048,
+        .threshold_bytes_ = COMPRESSION_FAST_THRESHOLD,
         .gzip_level_      = 3,
         .brotli_quality_  = 3,
-        .brotli_window_   = 18,
+        .brotli_window_   = BROTLI_FAST_WINDOW,
       };
    }
 };

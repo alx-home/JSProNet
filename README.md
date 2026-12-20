@@ -100,7 +100,7 @@ If you can write a JSProCpp coroutine, you can write a JSProNet server.
 
 ### Fast, and measured
 
-The promise layer costs little because it does little: a wait that can be satisfied immediately is one `recv` and one coroutine resume, a wait that blocks is one poll wake and one cross-thread dispatch. On Release, x86-64, a 2 KiB HTTP request parses at **1.4-1.5 GiB/s**, a 4 KiB response serializes at **13.9-15.5 GiB/s**, a WebSocket handshake costs **0.50-0.67 us**, queueing a 1 KiB masked frame costs **0.24-0.37 us**, and a single-threaded round trip over loopback costs **11-16 us** (about **29-51 us** when the read genuinely has to wait for the poller). These are the same order as the fastest C++ HTTP parsers, the figures are reproducible with the bundled `transport_benchmark`, and CPU time is measured alongside wall time rather than estimated - see [Performance](#performance).
+The promise layer costs little because it does little: a wait that can be satisfied immediately is one `recv` and one coroutine resume, a wait that blocks is one poll wake and one cross-thread dispatch. The Release benchmark suite measures parsing, serialization, WebSocket framing, loopback round trips, readiness batching, gathered sends and the promise layer, reporting wall time, process CPU time and calibrated cycles per operation. The numbers are **not hand-maintained**: the [Benchmark workflow](.github/workflows/benchmark.yml) runs on every push to `master`, updates the table in [Performance](#performance), and opens a `performance-regression` issue when a metric slows beyond tolerance. See [Performance](#performance) for the generated results and [Benchmark automation](#benchmark-automation) for how they are produced.
 
 
 ## At a glance
@@ -110,8 +110,13 @@ The promise layer costs little because it does little: a wait that can be satisf
 | **One-call server** | **`Server`**: listener, worker pool, keep-alive, limits, deadlines, connection caps and `Drain()` in one object |
 | Request body streaming | `Server::OnRequest(StreamingRequestHandler)` + `RequestStream`: read fixed-length or chunked uploads chunk by chunk instead of buffering them whole |
 | Routing and query strings | `Router`: method + `/users/:id` / wildcard patterns, path parameters, `405` with `Allow`; `ParseQuery`/`QueryValue` and `Request::Query` percent-decode parameters |
-| Cookies and sessions | `Cookie`/`ParseCookies`/`FindCookie`, `HttpResponse::AddCookie`; `SessionStore` with random 256-bit IDs, expiry, `HttpOnly`/`SameSite` cookies and in-memory data |
-| Built-in TLS backends | `OpenSslTlsEngine` / `OpenSslClientTlsEngine` built when `JSPRONET_TLS` finds OpenSSL; on Windows `SchannelTlsEngine` / `SchannelClientTlsEngine` built with the native Windows Schannel backend (`JSPRONET_SCHANNEL`); all support SNI/ALPN/hostname verification; `NullTlsEngine` stays the default |
+| Cookies and sessions | `Cookie`/`ParseCookies`/`FindCookie`, `HttpResponse::AddCookie`; `SessionStore` with random 256-bit IDs, expiry, `HttpOnly`/`SameSite` cookies and in-memory data; `SecurityPolicy` sessions use the pluggable `ISessionStore` (default `InMemorySessionStore`) for shared/multi-instance deployments |
+| Built-in TLS backends | `OpenSslTlsEngine` / `OpenSslClientTlsEngine` built when `JSPRONET_TLS` finds OpenSSL; on Windows `SchannelTlsEngine` / `SchannelClientTlsEngine` built with the native Windows Schannel backend (`JSPRONET_SCHANNEL`); all support SNI/ALPN/hostname verification, configurable TLS version and cipher policy, mutual TLS and certificate hot reload (`ReloadTls`); `NullTlsEngine` stays the default |
+| Security hardening | **`transport::Secure` + `SecurityPolicy`**: `LOCAL` / `REVERSE_PROXY` / `DIRECT` profiles, shared-secret / bearer / query-token / session authentication, constant-time comparisons, origin checks, per-client rate limiting, auto-ban, hardened headers/CSP/HSTS, request IDs, JSON access logs and bootstrap session cookies - see [Security policy and internet exposure](#security-policy-and-internet-exposure) |
+| Rotating access logs | `RotatingLogSink`: size-based rotation and retention for the JSON access log (`log_file_`, `log_max_bytes_`, `log_max_files_`); write failures degrade to `Healthy() == false` without throwing |
+| PROXY protocol | `ServerConfig::proxy_protocol_` reads a HAProxy PROXY protocol v1 header from the load balancer and uses its client address for policy, rate limiting and logs |
+| Concurrency budget | `ServerConfig::max_in_flight_requests_` bounds simultaneous handler executions across HTTP/1.1, HTTP/2, streaming and upgrades; excess requests receive `503 Service Unavailable` with `Retry-After` |
+| HTTP/2 over TLS | ALPN negotiation (`h2` / `http/1.1`) on the OpenSSL/Schannel server engines; `Secure` keeps cleartext `h2c` disabled and enables HTTP/2 only when TLS is installed |
 | JSON | Not bundled: parse and serialize bodies with [alx-home/json](https://github.com/alx-home/json), a C++20 typed JSON library with reflection |
 | Promise-based sockets | `AsyncSocket::Read`, `Write`, `Stop`, with one read and one write in flight |
 | Shared readiness poller | `SocketReadiness::Wait(socket, Event::READ, deadline)`, `Cancel`, `Stop` |
@@ -132,7 +137,7 @@ The promise layer costs little because it does little: a wait that can be satisf
 | I/O backends | `IIoBackend`: portable `poll`/`WSAPoll`, or `epoll` on Linux |
 | TLS seam | `ServerConfig::tls_` (`ITlsEngine`) and `HttpClientConfig::tls_` (`IClientTlsEngine`): null engines by default (no TLS library linked); optional OpenSSL backend, or your own engine |
 | Runtime limits | `Limits`, `Timeouts`, `ConnectionPolicy` - all configurable, no rebuild |
-| Benchmarks | `transport_benchmark`: wall-clock **and** CPU time per operation, per-core throughput |
+| Benchmarks | `transport_benchmark`: wall-clock **and** CPU time per operation, calibrated cycles, per-core throughput; README results refreshed on every push by the [Benchmark workflow](.github/workflows/benchmark.yml) |
 | Platforms | Windows (Winsock 2, `WSAPoll`, BCrypt) and Linux (`poll`, OpenSSL libcrypto); server listens on IPv4, client dials IPv4/IPv6 |
 
 ## Contents
@@ -143,6 +148,7 @@ The promise layer costs little because it does little: a wait that can be satisf
 - [Quick start](#quick-start)
 - [`Server`: the one-call facade](#server-the-one-call-facade)
 - [Routing, streaming, cookies, sessions and TLS](#routing-streaming-cookies-sessions-and-tls)
+- [Security policy and internet exposure](#security-policy-and-internet-exposure)
 - [Client (HTTP/1.1, WebSocket and HTTP/2)](#client-http11-websocket-and-http2)
 - [Basic usage](#basic-usage)
 - [Quick Card](#quick-card)
@@ -242,6 +248,7 @@ target_link_libraries(your_target PRIVATE alx-home::jspronet)
 ### Useful cache variables
 
 - `JSPRONET_BUILD_TESTS` builds the Catch2 tests. It exists only when `JSProNet` is the top-level project, where it defaults to `BUILD_TESTING` (`ON` unless you turn it off). As a subproject, the tests are not built unless you set it to `ON`.
+- `JSPRONET_CLANG_TIDY` (default `ON`) runs `clang-tidy` on every JSProNet translation unit as part of the normal compilation, through CMake's `CXX_CLANG_TIDY` target property and the repository's `.clang-tidy`; fetched dependencies are not linted. If no `clang-tidy` executable is found, configure prints a warning and skips it. `JSPRONET_CLANG_TIDY_EXECUTABLE` overrides the auto-detected binary (searched as `clang-tidy`, `clang-tidy-22` … `clang-tidy-18`). `JSPRONET_CLANG_TIDY_STRICT=ON` makes findings fail the build; it defaults to `ON`. The GitHub test workflows install `clang-tidy` and compile with the option enabled.
 - `JSPRONET_COMPRESSION` (`none`/`zlib`/`zlib-ng`), `JSPRONET_BROTLI` and `JSPRONET_HTTP2` add content coding and cleartext HTTP/2; see [Compression](#compression) and [HTTP/2](#http2).
 - `JSPROCPP_FETCH_BUILD_TOOLS`, `JSPROCPP_BUILD_TOOLS_GIT_REPOSITORY`, `JSPROCPP_BUILD_TOOLS_GIT_TAG`, `JSPROCPP_FETCH_CPP_UTILS`, `JSPROCPP_CPP_UTILS_GIT_REPOSITORY` and `JSPROCPP_CPP_UTILS_GIT_TAG` apply when `JSProNet` fetches JSProCpp (see the [JSProCpp README](https://github.com/alx-home/JSProCpp#useful-cache-variables)).
 - CMake's `FETCHCONTENT_SOURCE_DIR_<NAME>` variables point a dependency at a local checkout for offline or mirrored builds: `JSPROCPP`, `LLHTTP`, `WSLAY`, `NGHTTP2` and `CATCH2`, plus JSProCpp's `ALX_HOME_BUILD_TOOLS` and `ALX_HOME_CPP_UTILS`. A local llhttp checkout needs the release layout (a `release/*` branch, which contains the generated C sources).
@@ -1275,7 +1282,7 @@ server->OnRequest([](transport::Server::Request const&, transport::RequestStream
 
 `Cookie` serializes a `Set-Cookie` value with `Path`, `Domain`, `Max-Age`, `Secure`, `HttpOnly` and `SameSite` (`Strict`, `Lax`, `None`); `HttpResponse::AddCookie` appends it without replacing earlier cookies. `ParseCookies` / `FindCookie` read the `Cookie` request header, and `Server::Request::Cookie(name)` is a shortcut for it.
 
-`SessionStore` keeps thread-safe in-memory sessions keyed by a random 256-bit identifier (`BCryptGenRandom` on Windows, `RAND_bytes` on POSIX) carried in an `HttpOnly` cookie with a sliding expiry; `Open` creates a session and sets the cookie when absent, `Save` persists changes, `Destroy` deletes it and expires the cookie. Sessions live in process memory only - use a shared store or a reverse proxy for multi-process deployments.
+`SessionStore` keeps thread-safe in-memory sessions keyed by a random 256-bit identifier (`BCryptGenRandom` on Windows, `RAND_bytes` on POSIX) carried in an `HttpOnly` cookie with a sliding expiry; `Open` creates a session and sets the cookie when absent, `Save` persists changes, `Destroy` deletes it and expires the cookie. Sessions live in process memory only - use a shared store or a reverse proxy for multi-process deployments. The internet-facing `SecurityPolicy` has its own pluggable `ISessionStore` seam (`InMemorySessionStore` by default) so an application can back sessions with Redis, SQLite or another shared store; see [Security policy and internet exposure](#security-policy-and-internet-exposure).
 
 ```cpp
 #include <jspronet/server/Session.h>
@@ -1296,6 +1303,8 @@ server->OnRequest([&sessions](transport::Server::Request const& request) {
 ### Built-in TLS (OpenSSL and Schannel)
 
 When OpenSSL with `libssl` is available (the default on Linux; auto-detected on Windows), `JSPRONET_TLS=ON` enables `OpenSslTlsEngine` and `OpenSslClientTlsEngine`. On Windows, `JSPRONET_SCHANNEL=ON` (the default) enables `SchannelTlsEngine` and `SchannelClientTlsEngine` backed by the native Windows Schannel provider, with no third-party TLS library to ship. `NullTlsEngine` stays the default, so nothing changes until you set `ServerConfig::tls_` / `HttpClientConfig::tls_`. The server engines require TLS 1.2+, load a certificate chain and key (PEM for OpenSSL, PKCS#12 for Schannel), and wrap each accepted connection into the same `ITransport` used by plain TCP, so HTTP/1.1 and WebSocket work over TLS unchanged. The client engines verify the certificate chain and hostname, send SNI, offer ALPN and return the negotiated protocol. The OpenSSL and Schannel server transports are driven by the readiness poller; completion-port decoration is not supported. Without the corresponding backend the classes exist as stubs that reject with `ErrorCode::UNSUPPORTED`.
+
+Both server engines accept a TLS policy and can be reloaded without dropping the listener: `OpenSslServerConfig` / `SchannelServerConfig` expose `min_version_`, `max_version_`, `cipher_list_` (TLS 1.2 and below), `ciphersuites_` (TLS 1.3, OpenSSL), `client_ca_file_` + `require_client_cert_` for mutual TLS, and `alpn_protocols_` (`{"http/1.1"}` by default; add `"h2"` for HTTP/2 over TLS). `ITlsEngine::Reload()` rebuilds the SSL context from the configured files while established connections keep their original context; `SecurityPolicy::ReloadTls()` forwards to it for certificate rotation. On POSIX the OpenSSL engine uses a custom socket BIO built on `SocketPlatform::Send` (`MSG_NOSIGNAL`), so a peer reset surfaces as a TLS write error instead of `SIGPIPE`. The OpenSSL integration tests generate self-signed certificates at run time and cover version policy, hot reload, mTLS and ALPN (`tests/TlsSecurityTest.cpp`).
 
 ```cpp
 #include <jspronet/server/OpenSslTls.h>
@@ -1330,6 +1339,41 @@ client_config.tls_ = transport::MakeSchannelClientTlsEngine(
   transport::SchannelClientConfig{.ca_file_ = "ca.crt"}   // empty uses the Windows system roots
 );
 ```
+
+## Security policy and internet exposure
+
+`transport::Secure(config, options)` turns a default `ServerConfig` into a hardened listener for one of three exposure profiles and installs a `SecurityPolicy` behind the server hooks. The policy is the single place where admission, browser-origin checks, rate limits, response hardening and access logging live, so a handler cannot forget them. The full operational guide - reverse-proxy templates (Caddy, nginx, Traefik), direct TLS exposure, secret rotation, certificate reload and penetration-test checklists - is in [`docs/SECURITY_DEPLOYMENT.md`](docs/SECURITY_DEPLOYMENT.md).
+
+```cpp
+#include <jspronet/server/Security.h>
+
+transport::ServerConfig config{};
+auto policy = transport::Secure(config, transport::SecurityOptions{
+   .exposure_      = transport::Exposure::REVERSE_PROXY,   // or DIRECT (TLS mandatory) / LOCAL
+   .port_          = 8080,
+   .allowed_hosts_ = {"vfrnav.example.com"},
+   .shared_secret_ = secret,                               // >= 16 characters
+});
+// config.request_guard_, config.response_filter_ and config.access_log_ are installed.
+// Keep `policy` alive to rotate secrets, revoke sessions or reload TLS certificates.
+```
+
+| Profile | Binding | Admission |
+| --- | --- | --- |
+| `Exposure::LOCAL` (default) | loopback only (`127.0.0.1` / `::1`) | Browser clients bootstrap a session cookie; originless native clients are admitted; `LocalToken()` is the ephemeral secret for native tools |
+| `Exposure::REVERSE_PROXY` | loopback behind a TLS-terminating proxy | Shared secret required on every request and upgrade (`X-JSProNet-Auth` from a trusted proxy, `Authorization: Bearer`, `?token=`) or a valid session cookie; `X-Forwarded-For` honoured only from trusted loopback peers |
+| `Exposure::DIRECT` | `0.0.0.0` by default | TLS mandatory (`Secure` refuses a non-`Secured()` engine), HSTS and `Secure` session cookies, forwarded headers never trusted, same shared-secret rules |
+
+What the policy provides:
+
+- **Authentication and sessions** - constant-time secret checks; `RotateSecret()` keeps the previous secret valid for rolling proxy/backend restarts; opaque 256-bit session identifiers with sliding TTL and an absolute cap; revoke one or all sessions; bootstrap cookies on successful local/secret-authenticated responses. Session storage goes through `ISessionStore`: the default `InMemorySessionStore` is bounded and process-local, while an application running several instances or needing sessions across restarts can supply a shared implementation (Redis, SQLite, ...) to `SecurityPolicy` / `Secure`.
+- **Admission controls** - strict `Host` allow-list, `Origin` checks for WebSocket upgrades (with an explicit opt-out for originless native clients), per-client token-bucket rate limiting with separate buckets for normal requests and upgrades, temporary and automatic bans (threshold/window/duration), and trusted-proxy hop counting for `X-Forwarded-For`.
+- **Response hardening** - `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, configurable `Content-Security-Policy`, `Permissions-Policy`, cross-origin isolation headers, `Cache-Control: no-store`, `Strict-Transport-Security` over TLS, per-request correlation IDs (`X-Request-Id`) and `WWW-Authenticate`/`Retry-After` on refusals.
+- **Access logging** - one JSON object per exchange (`LogAccess`) with tokens redacted from query strings; `SetAccessLogSink` accepts a custom sink, and `SecurityOptions::log_file_` installs a `RotatingLogSink` with size-based rotation and retention (`log_max_bytes_`, `log_max_files_`). Logging failures never throw into the request path.
+- **Hardened defaults** - `Secure` applies `HardenedLimits()` (8 KiB headers, 64 KiB bodies, 1 MiB WebSocket messages, 8 KiB read buffers), `HardenedTimeouts()` (5 s header, 10 s body/write stall, 30 s idle, 60 s request) and `HardenedPolicy()` (256 connections, 64 per peer, 64 pending refusals, 503 shedding).
+- **TLS lifecycle** - shared `OpenSslServerConfig` / `SchannelServerConfig` options for minimum/maximum TLS versions, cipher lists/cipher suites, client CA + mandatory client certificates (mTLS) and ALPN protocols (`h2` + `http/1.1` for HTTP/2 over TLS); `ReloadTls()` hot-reloads certificate/key material while keeping the listener and existing connections alive.
+
+On top of the policy the transport exposes two deployment controls: `ServerConfig::proxy_protocol_` accepts a HAProxy PROXY protocol v1 header (`PROXY TCP4/TCP6 ...` or `PROXY UNKNOWN`) from a load balancer and uses that source address for policy and logging, and `ServerConfig::max_in_flight_requests_` caps simultaneous handler executions across HTTP/1.1, HTTP/2, streaming and upgrades, answering excess work with `503 Service Unavailable` and `Retry-After: 1`. The hardened verification suite (`tests/SecurityTest.cpp`, `tests/SecurityCoverageTest.cpp`, `tests/TlsSecurityTest.cpp`, `scripts/security_probes_secure.py`, `scripts/security-scan.sh`, `scripts/security-stress.sh`, `FuzzSecurityParsers`) is exercised by the `Security` workflow on every push and pull request; failures open or update a `security-regression` issue.
 
 ### JSON
 
@@ -1561,117 +1605,78 @@ What it does not do: no `Upgrade: h2c` from an HTTP/1.1 request, no server push,
 
 ## Performance
 
-This library is fast where it matters, and the design is the reason: a request is validated in a single pass, a response is written with one allocation, a wait costs one promise and one poll registration, and nothing is copied that the caller already owns.
+JSProNet is designed so the hot paths do the minimum: a request is validated in one pass, a response is written with one allocation, writes are gathered, and waits go through one shared poller.
 
-Measured on both platforms, **Release**, 100 samples per benchmark, **seven runs on an otherwise idle machine** (i9-14900KS, 32 logical cores, Windows 11 with a WSL2 guest). The in-memory rows are the **minimum of the seven runs**: they are pure CPU loops that never block, so the minimum is the least contaminated estimator and they reproduce to a few percent. The socket rows are **medians of the seven runs**: a blocking call never reaches a floor, so its minimum is not an estimate of anything, and these rows still move by tens of percent with the scheduler - read them as what a quiet desktop delivers, not as a hardware limit.
+### Benchmark automation
 
-**Clock-independent measurement.** Absolute nanoseconds answer "how fast was this run", not "how fast is this code": turbo, power state and which core class the OS scheduled the thread on change them by a factor that is larger than many code changes. `transport_benchmark` therefore pins its measuring thread for the lifetime of the process - to a performance core on Windows (`GetLogicalProcessorInformationEx` classifies P-cores and E-cores, and the highest `EfficiencyClass` wins, avoiding CPU 0) and to the CPU with the highest `sysfs` `cpu_capacity` on Linux - and calibrates the effective clock in-process before every `[cpu]` row. The calibration is a chain of dependent multiply-adds whose latency is a fixed number of cycles (4 per step on x86-64, 3 on AArch64): timing it for 20 ms after a warm-up gives the GHz the core is actually running at, including turbo. The `[cpu]` table prints that clock and a `cycles` column (`wall ns x measured GHz`) next to the nanoseconds, so a row can be compared across CPUs by its cycles, and the log records which logical CPU produced it:
+The numbers in this section are **not hand-maintained**. On every push to `master` the [Benchmark workflow](.github/workflows/benchmark.yml) builds `transport_benchmark` in Release on `ubuntu-24.04` with GCC 14, runs five independent passes, takes the median of every metric and rewrites the block between the markers below via [`scripts/update_benchmark_readme.py`](scripts/update_benchmark_readme.py). The same run refreshes [`benchmarks/baseline.json`](benchmarks/baseline.json). When a metric slows beyond tolerance (20 % for CPU-bound rows, 35 % for socket/syscall rows), the workflow opens or updates a `performance-regression` issue with the before/after table; the commit carrying the refreshed README is tagged `[skip ci]` so it does not retrigger the workflow.
 
-```
-measurement thread pinned to logical CPU 14, clock 5.54 GHz (cycles = wall ns x clock)
-benchmark                                      wall ns      cpu ns  cpu/wall   thread ns      cycles    ops/core-s
-HttpRequestParser::Feed, 2 KiB request          1641.8      2113.8      1.29      2113.8      9099.1        473088
-HttpRequestParser::Feed, 64 B chunks            2348.5      2754.8      1.17      2754.8     13131.4        363008
-...
-memcpy, 4 KiB (bandwidth reference)               16.7        19.5      1.17        19.5        93.1      51309568
-Serialize is 17.36x a plain memcpy of the same 4 KiB (memcpy at 229.0 GiB/s; Serialize at 13.2 GiB/s)
-```
+<!-- benchmark:start -->
+<!-- Generated by scripts/update_benchmark_readme.py; refreshed by the Benchmark workflow. -->
+_Measured on local validation run (WSL2 Ubuntu 24.04, GCC 14, Release) at commit `local` (2026-12-20 18:31 UTC). Values are medians across the workflow's passes._
 
-That `memcpy` row is the roofline reference: serializing a 4 KiB body is an allocation, the same 4 KiB copy and a few dozen bytes of header, so the plain copy of the same bytes in the same process bounds how fast the `Serialize` row can be on this machine whatever its memory bandwidth. On the same machine the measured ratio is **17.4x on Windows and 13.6x on Linux**; unlike nanoseconds or GiB/s, that ratio is a property of the code rather than of the CPU, and it is what to watch when the serialization path changes. A cycle count still contains the microarchitecture (IPC, cache and memory hierarchy) and nothing removes the kernel from the syscall rows, which is why the ratios between rows in one run are what generalise there. Hardware cycle counters would not help: `rdtsc` counts at the invariant base frequency and ignores turbo, and `perf_event_open` is unavailable or restricted in many CI and WSL environments.
+| Benchmark | Wall | CPU | Cycles | Ops/core-s |
+| --- | ---: | ---: | ---: | ---: |
+| `HttpRequestParser::Feed, 2 KiB request` | 1.51 us | 1.51 us | 8,531 | 662,913 |
+| `HttpRequestParser::Feed, 64 B chunks` | 3.02 us | 3.02 us | 17,285 | 331,391 |
+| `WebSocketHandshake::Accept` | 668.4 ns | 668.3 ns | 3,714 | 1,496,331 |
+| `WebSocketProtocol::Feed, 1 KiB frame` | 1.77 us | 1.77 us | 10,100 | 565,326 |
+| `WebSocketProtocol::QueueText, 1 KiB` | 306.9 ns | 306.9 ns | 1,779 | 3,258,750 |
+| `HttpResponse::Serialize, 4 KiB body` | 261.1 ns | 261.0 ns | 1,482 | 3,830,921 |
+| `memcpy, 4 KiB (bandwidth reference)` | 23.60 ns | 23.60 ns | 131 | 42,431,003 |
+| `Compress 100 KiB HTML, gzip` | 147.76 us | 147.75 us | 860,934 | 6,768 |
+| `AsyncSocket round trip, 64 B echo` | 12.77 us | 12.77 us | 73,973 | 78,296 |
+| `AsyncSocket round trip, 16 KiB echo` | 16.38 us | 16.38 us | 94,619 | 61,050 |
+| `Send, 16 parts one call each` | 6.99 us | 6.99 us | 39,948 | 143,056 |
+| `SendVectored, 16 parts one call` | 2.65 us | 2.65 us | 15,109 | 377,582 |
+| `AsyncSocket read, data already buffered` | 5.22 us | 5.22 us | 30,285 | 191,684 |
+| `AsyncSocket read, poller wake` | 16.29 us | 16.29 us | 93,533 | 61,378 |
+| `SocketReadiness batch, 64 sockets` | 5.78 us | 5.78 us | 33,227 | 172,986 |
 
-| Benchmark | Windows 11 / MSVC 19.52 / `poll` | Linux 6.18 / GCC 14.2 / `epoll` |
-| --- | --- | --- |
-| `HttpRequestParser::Feed`, 2232 B request, one call | 1.54 us (1.4 GiB/s) | **1.36 us** (1.5 GiB/s) |
-| `HttpRequestParser::Feed`, same request in 64 B chunks | **2.12 us** | 2.69 us |
-| `WebSocketHandshake::Accept`, SHA-1 + Base64 | 0.67 us | **0.50 us** |
-| `WebSocketProtocol::Feed`, 1 KiB text frame | 1.97 us | **1.67 us** |
-| `WebSocketProtocol::QueueText`, 1 KiB payload (masked) | 0.37 us | **0.24 us** |
-| `HttpResponse::Serialize`, 4 KiB body | 0.27 us (13.9 GiB/s) | **0.25 us** (15.5 GiB/s) |
-| `AsyncSocket` round trip, 64 B echo | 16.10 us | **11.12 us** |
-| `AsyncSocket` round trip, 16 KiB echo | 21.57 us | **14.26 us** |
-| `AsyncSocket` read, data already buffered | 7.20 us | **4.74 us** |
-| `AsyncSocket` read, socket **not** ready | **29.10 us** | 50.88 us |
-| `SocketReadiness`, 64 sockets ready at once, per socket | 9.25 us | **6.34 us** |
-| `Send`, 16 small parts one call each, 1 KiB total | 73.59 us | **6.87 us** |
-| `SendVectored`, the same 16 parts in one call | 5.12 us | **2.61 us** |
+| Promise operation | Wall | CPU | Cycles | Allocs | Bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `Create + resolve, no waiter` | 523.2 ns | 523.2 ns | 2,988 | 5 | 568 |
+| `Promise<int>::Resolve(41)` | 589.1 ns | 589.1 ns | 3,360 | 6 | 572 |
+| `Create + co_await + resolve (one wait)` | 1.49 us | 1.49 us | 8,520 | 14 | 1,432 |
+| `co_await a pre-resolved promise` | 978.5 ns | 978.3 ns | 5,728 | 16 | 1,396 |
+| `Then hop on a pre-resolved promise` | 721.6 ns | 721.5 ns | 4,151 | 6 | 572 |
+| `Promise copy of a pre-resolved promise` | 80.80 ns | 80.80 ns | 458 | 0 | 0 |
 
-The same test suite runs on both (`iocp_transport_test` only exists on Windows and the Windows `socket_fault_test` is a single skip case, so the totals match), and the CPU column from `transport_benchmark "[cpu]"` shows `cpu/wall` of 1.00 for every in-memory row on Linux and between 1.00 and 1.09 on Windows.
+`Serialize` is 11.06x a plain `memcpy` of the same 4 KiB in this run. CPU time is process-wide; `cpu/wall` is close to 1.0 for CPU-bound rows and above 1.0 when a completion wakes another thread.
+<!-- benchmark:end -->
 
-Three things the cross-platform numbers say, which a single-machine table could not:
+The harness measures both wall time and the CPU time the operating system charges the process, and calibrates the effective core frequency in-process with a dependent multiply-add chain. `cycles` is `wall ns x measured GHz`, which makes CPU-bound rows comparable across turbo states and runner types. The `[cpu]` tables use pinned measurement threads (a performance core on Windows, the highest-`cpu_capacity` CPU on Linux); the promise table records heap allocations and bytes per operation through replaced global allocation operators and validates the counter before reporting. Socket rows include loopback, poller wake-up and cross-thread completion costs, so they are noisier than the in-memory rows - the baseline tolerance is wider for them for that reason.
 
-- **GCC 14 wins every in-memory row except the chunked parser.** `Serialize` 0.25 against 0.27 us, `QueueText` 0.24 against 0.37 us, `WebSocketProtocol::Feed` 1.67 against 1.97 us, handshake 0.50 against 0.67 us, and the single-call parser 1.36 against 1.54 us - 1.1-1.5x. MSVC wins the 64 B-chunked variant clearly, 2.12 against 2.69 us. Nothing in the code is platform-specific, so this is code generation, not design.
-- **A send syscall is ~10.7x cheaper on Linux than on Windows**, and that is the whole reason coalescing matters: 16 parts one call each cost 73.6 us on Windows and 6.9 us on Linux, while one gathered call costs 5.1 us and 2.6 us. Gathering is **~14x faster on Windows and ~2.6x on Linux** for the same 1 KiB, purely because `WSASend` with a vector costs one trip into the kernel instead of sixteen.
-- **Polling differs, but not in one direction.** `epoll` wins the 16 KiB round trip by 1.5x (14.3 against 21.6 us), the 64 B round trip by 1.45x (11.1 against 16.1 us), the buffered read by 1.5x (4.7 against 7.2 us) and the 64-socket batch by 1.5x (6.3 against 9.3 us per socket), which is the `WSAPoll` linear scan showing up once the batch is large or the payload is big. It loses the blocking read by 1.75x (50.9 against 29.1 us), and that row is dominated by thread wake-up cost rather than by the scan, so cheaper syscalls do not help there. The [I/O backends](#io-backends) seam exists so a Linux deployment does not pay for the scan at all; on Windows the completion-port backend is the answer where it matters.
-
-**CPU is measured, not assumed.** The benchmark reports the CPU time the operating system charges the process (`GetProcessTimes` / `CLOCK_PROCESS_CPUTIME_ID`) alongside wall-clock, so each row states how much CPU one operation actually consumes, and "per core" is the throughput a single fully busy core sustains (`1 / cpu`). Two things follow from the numbers:
-
-- **For the in-memory operations, CPU per operation equals wall time per operation** (`cpu/wall` of 1.00 on Linux - 0.99 to 1.09 at the extremes - and up to 1.09 on Windows for the 2 KiB parse, because the measurement spans a process-wide counter and a background pool thread; the parsing rows scatter between 1.02 and 1.28 across runs for that reason). Parsing, serializing and framing cost what they measure - no hidden second thread, no allocator storm.
-- **For the asynchronous path the ratio separates the two cases, and that is the honest cost of the design.** A wait that can be satisfied immediately never leaves the calling thread: `cpu/wall` is 1.14 on Windows (6.7 us of wall, 7.7 us of CPU) and 1.00 on Linux (4.7 us of each), and the operation costs only the syscall. A wait that actually blocks shows the hand-off: on Windows the blocking read is 25.0 us of wall against 40.7 us of CPU (`cpu/wall` 1.63), because the poller thread wakes, returns from `poll`, and dispatches the completion to a pool worker, which wakes a second thread. On Linux the same row is 49.1 us of wall against 47.1 us of CPU (0.96): the wake is a futex rather than a queued completion and does not show up as a second thread's worth of CPU, but it is still ~45 us of wall for one event. (These are the `[cpu]` pass's own wall times, which run a little lower than the socket rows above because the measurement loop differs.) That hand-off, not the protocol code, is what an event costs.
-
-The "64 sockets at once" row is the throughput figure that matters for a server: **6.3 us of wall and ~10 us of CPU per readiness event on Linux, 9.2 us of wall and ~15 us of CPU on Windows** (`cpu/wall` 1.60 and 1.65, because one poll cycle is served with help from other threads). That is roughly **65 000 events per second per fully busy core on Windows and 99 000 on Linux**; the wall-clock ceiling of the batch, one divided by the wall time, is 108 000 and 158 000. That is still the library’s weakest dimension, and it is worth being explicit about why: the promise design deliberately runs every continuation on the pool rather than inline on the poller, which keeps application code free of locking and makes shutdown deterministic, but it pays a cross-thread hand-off for every completion. A loop that invokes callbacks inline on its own thread avoids that hand-off and will beat this on pure event throughput; it will not give you `co_await` without a strand.
-
-The CPU column is validated by the benchmark itself: before reporting, it asserts that a 50 ms sleep charges no CPU and a 50 ms spin charges CPU, so a change that breaks the accounting fails instead of quietly printing zeros. The async rows are also the noisiest in the table (`cpu/wall` for the Windows poller wake ranged from 1.27 to 2.04 across the seven runs, and the Linux batch from 1.54 to 1.69), because a completion burst that lasts tens of microseconds is close to the operating system's CPU-accounting granularity - treat those as orders of magnitude, not precise figures.
-
-In context:
-
-- **HTTP parsing at 1.4-1.5 GiB/s and response serialization at 13.9-15.5 GiB/s put this library in the same class as the fastest C/C++ HTTP parsers** (picohttpparser and llhttp measure around 1-2 GB/s), and several times ahead of general-purpose C++ frameworks whose HTTP layer allocates per header and copies the body through intermediate strings. Both numbers are essentially memory bandwidth: the parser never copies the request, and `Serialize()` performs a single, exactly-sized allocation, so its throughput is `memcpy` speed.
-- **A WebSocket handshake costs 0.50-0.67 us, of which the SHA-1 is a hard floor**: it is one block of hashing plus a 20-byte Base64. That is fast enough that connection setup is invisible next to the TCP round trip that precedes it.
-- **`QueueText` at 2.6-3.9 GiB/s** is what lets one thread fan out to many sockets: queueing a frame is a single masked copy, with no intermediate buffer.
-- **A full asynchronous round trip costs 11-16 us over loopback** when the data is buffered, and consumes the same CPU. Read that number for what it is: the write and the read resolve inline, so the measured path is the promise + coroutine resume + two syscalls, with **no poller wake and no thread hand-off**. A round trip that genuinely has to wait for readiness costs 29 us on Windows and 51 us on Linux, of which the extra ~22 us on Windows and ~46 us on Linux is the cross-thread completion hand-off. Within those scopes the numbers are comparable to the event loops this library is meant to replace (libuv-class loops measure 10-20 us on loopback including the loop wake); the difference is that here the continuation is an ordinary coroutine rather than a chain of callbacks, and the trade is the wake described above.
-- **`WebSocketProtocol::Feed` at 0.48-0.57 GiB/s is the one moderate number**, and it is bounded by the underlying `wslay` decoder, which unmasks frames byte by byte. Replacing it would mean re-implementing close, ping and continuation handling, so it is documented rather than worked around. It is still far ahead of what a browser sends to a local add-on, and it costs ~2 us of CPU per 1 KiB frame.
-
-Several of these figures come from optimisations that are easy to overlook, and each was found by measuring. The before/after pairs below were recorded when each change landed, on the machine it was made on; they are not re-derived from the table above, whose absolute numbers drift with the host (see the note at the end of this section). Read them as ratios, which is what they establish:
-- The `Date` header (RFC 9110 6.6.1) was being built into a temporary `std::string` per response, which cost two allocations plus a copy - about a third of the time a 4 KiB response took to serialize. It is now counted in the reservation and appended straight from the cached view, and `Content-Length` is formatted into a stack buffer instead of a `std::to_string`. **0.70 us -> 0.27 us for a 4 KiB body on Windows and 0.37 us -> 0.25 us on Linux**, with one heap allocation per response instead of five - better than the 0.33/0.22 us recorded before the header existed.
-- `HttpResponse::Serialize` used to append without reserving, so a large body made the result string grow by doubling, copying everything already written; it now sizes the response first. **452 ns -> 294 ns** for a 4 KiB body.
-- `WebSocketHandshake::Digest` used to open and close a BCrypt algorithm provider on every handshake - several times the cost of hashing 24 bytes; it now hashes with the predefined SHA-1 handle and without copying the key into a temporary vector. **1.21 us -> 0.72 us**.
-- The poller now wakes itself only when it is actually parked in `poll`. A registration that happens while it is running is picked up by the next snapshot anyway, so waiting on N sockets costs one wake instead of N. Measured on 64 sockets becoming ready together: **716 us -> 624 us per batch**.
-- Completions found in the same poll cycle are dispatched as one task instead of one task each, so a busy cycle costs one queue push and one worker wake rather than one of each per socket. Measured on 64 sockets becoming ready together: **14.8 us -> 6.4 us per socket on Linux (2.3x)**, and on Windows wall time is 9.2 us per socket while the batch spends less CPU on its own dispatch; the platform difference is that a futex wake per dispatch is expensive and a Windows completion-queue push is not. The batching is not opportunistically applied either - a batch completes a whole `epoll_wait` or `WSAPoll` return, and the test suite asserts that every waiter in one batch gets its own socket result and its own error.
-- Writes are gathered rather than concatenated. `ITransport::WriteMany` takes the parts as they already are and `PlainTransport` sends them with `writev`/`WSASend`, so a header and a body cost one syscall and no copy, and a `WebSocketStream` retires up to 16 queued frames per send instead of one. Measured for 16 parts totalling 1 KiB: **73.6 us -> 5.1 us on Windows and 6.9 us -> 2.6 us on Linux**, both re-measured in the current run. The progress bookkeeping is the delicate part: a gathered send can stall anywhere, so the resume point is a (part, offset) pair, and the test suite drives 512 KiB through it with an empty part in the middle to prove the resume lands mid-part.
-
-How to reproduce: `transport_benchmark` is built with the tests but deliberately not registered with CTest, so it never lengthens a normal run.
+How to reproduce locally (the benchmark target is built with the tests but deliberately not registered with CTest, so it never lengthens a normal run):
 
 ```powershell
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DJSPRONET_BUILD_TESTS=ON
-cmake --build build --target transport_benchmark --config Release
-./build/transport_benchmark --benchmark-samples 100 --benchmark-resamples 300000   # wall clock
-./build/transport_benchmark "[cpu]"                                               # CPU time, cycles, memcpy reference
-./build/transport_benchmark "[promise]"                                           # promise layer
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DJSPRONET_BUILD_TESTS=ON -DJSPRONET_COMPRESSION=zlib
+cmake --build build --target transport_benchmark
+./build/transport_benchmark --benchmark-samples 10 --benchmark-resamples 100   # all tables
+./build/transport_benchmark "[cpu]"                                            # CPU time, cycles, memcpy reference
+./build/transport_benchmark "[promise]"                                        # promise layer and allocations
 ```
 
-### What the promise layer costs
+### What the numbers mean
 
-The library is built on [JSProCpp](https://github.com/alx-home/JSProCpp) promises, so their cost is part of the story. The benchmark replaces the global allocation operators to count heap traffic, and verifies the counter with a self-check before reporting. The figures are medians of the same seven runs, per platform; where the allocation count or size differs between MSVC and glibc both are shown:
-
-| Operation | Wall (Win) | CPU (Win) | Wall (Linux) | CPU (Linux) | Allocations | Bytes (Win / Linux) |
-| --- | --- | --- | --- | --- | --- | --- |
-| `Promise<void>` create + resolve, no waiter | 0.29 us | 0.33 us | 0.49 us | 0.49 us | **5** | 568 B / 520 B |
-| `Promise<int>::Resolve(41)` | 0.32 us | 0.32 us | 0.53 us | 0.53 us | **6** | 572 B / 524 B |
-| `co_await` a pre-resolved promise | 0.50 us | 0.50 us | 0.83 us | 0.84 us | **15 / 16** | 1.4 KB / 1.3 KB |
-| Create, `co_await`, resolve: one full wait | 0.76 us | 0.76 us | 1.31 us | 1.31 us | **13 / 14** | 1.5 KB / 1.3 KB |
-| One `Then` hop on a resolved promise | 0.36 us | 0.36 us | 0.61 us | 0.61 us | **6** | 572 B / 524 B |
-| Copy a promise handle | **0.03 us** | 0.03 us | **0.06 us** | 0.06 us | **0** | 0 B |
-
-Read against the transport numbers above:
-
-- **A full wait costs 0.76 us on Windows and 1.31 us on Linux, which is 5-7 % and 8-12 % of a buffered 11-16 us round trip and under 3 % of a 29-51 us blocking one.** The socket, the syscalls and the cross-thread dispatch dominate by an order of magnitude; the promise layer is not where the time goes. The Linux numbers are roughly 1.7x the Windows ones even though both allocate the same number of blocks - the difference is allocator cost per block, not the promise code.
-- **Copying a handle is free**: 30 ns on Windows and 57 ns on Linux, zero allocations, because `Promise` is a shared handle over the promise state. Passing promises around - into a pool, into a completion, out of a `Then` - costs a refcount, not a heap block.
-- **The cost is allocations, not logic.** An allocation costs roughly 60 ns on Windows and 50-100 ns on Linux, so 5-16 of them explain most of the measured time. A `co_await` on an already-resolved promise still allocates its coroutine frame and resolver state (15 allocations on Windows, 16 on Linux), which is the one number in this table worth improving: pooling coroutine frames or merging the resolver's `shared_ptr`s would remove it. It is invisible at socket latencies and would matter only if the transport were driven in-memory.
-
-One usage note that cost real debugging time: **destroying a `Promise` that was never resolved blocks in `~Promise()`**, which waits for the promise to complete. Create a promise, decide not to use it, and the destructor hangs. Store it, resolve it, or `Detach()` it - this is what the `[[nodiscard("Either store this promise or call Detach()")]]` on `Then`/`Catch`/`Finally` is warning about.
-
-The loopback rows are sensitive to the host, the scheduler and virtualisation, and vary by tens of percent between runs; the in-memory rows are stable to a few percent. The Linux figures come from a Release build of the same commit in WSL2 on the same machine, and the build used for them disables the profiling flags (`-pg`) so the numbers are comparable to MSVC's `/O2`. WSL2 is not a bare-metal Linux host: it runs a real Linux kernel (6.18) as a Hyper-V guest. The syscalls are genuine - `epoll`, `eventfd` and futex all go through that kernel, so the Linux backend is exercised for real - but the vCPUs are threads the Windows scheduler can deschedule, the clock is virtualised, and a wake-up can sit behind the host's own work. That biases the loopback and wake rows rather than the in-memory ones, so read the two columns as "two builds measured on one machine", not as a hardware-matched Windows-versus-Linux verdict. The CPU counters are quantised by the operating system (about 15 ms on Windows), which is why each measurement runs until a fixed amount of CPU has accumulated instead of timing a single call. Both are measured in Release: never compare against a sanitizer or Debug run. When the environment forbids loopback connections (many CI sandboxes do) the loopback rows report a skip rather than a failure, so the in-memory numbers stay available everywhere.
+- **In-memory rows** (`HttpRequestParser::Feed`, `WebSocketHandshake::Accept`, `WebSocketProtocol::Feed`/`QueueText`, `HttpResponse::Serialize`, `memcpy`) are pure CPU loops; `wall` and `CPU` should be nearly equal. HTTP parsing and response serialization are essentially memory-bound: the parser never copies the request, and `Serialize()` performs a single exactly-sized allocation. The `Serialize` line compares it with a plain `memcpy` of the same 4 KiB in the same process, which is the roofline reference that generalises across machines.
+- **WebSocket rows** are bounded on the receive path by `wslay` unmasking frames byte by byte; `QueueText` is a single masked copy and is the number that matters for fan-out.
+- **Socket rows** (`AsyncSocket round trip`, `AsyncSocket read`, `SocketReadiness batch`, `Send`/`SendVectored`) include kernel and scheduler costs. A read of already-buffered data resolves inline (one syscall and one coroutine resume); a read that has to wait includes the poller wake and the completion hand-off to a worker thread, which is why the polling-wake row is several times slower and shows `cpu/wall` above 1 when a second thread runs. The 64-socket batch row is divided per socket: one poll cycle serves all 64.
+- **Gathered sends** (`SendVectored`) send 16 small parts in one syscall instead of 16; the same 1 KiB on the wire shows the cost of syscall batching rather than of copying.
+- **The promise layer** reports per-operation wall/CPU time, cycles, allocation count and bytes. Creating/resolving a promise costs a few allocations; copying a handle costs none, and a full `co_await` costs one coroutine frame plus resolver state. At socket latencies the promise layer is a small fraction of a round trip.
+- **Tolerance and notifications.** The workflow compares medians with `benchmarks/baseline.json`; CPU-bound metrics allow 20 % slower before being flagged, socket/syscall metrics 35 % because they move with the runner scheduler. Regressed metrics keep their previous baseline until performance recovers, so the issue remains actionable. The issue body and the step summary contain the exact before/after values and the workflow run link.
 
 ## Testing and coverage
 
-The tests use Catch2 v3 through CTest: `socket_readiness_test`, `http_request_parser_test`, `http_request_reader_test`, `http_response_test`, `websocket_protocol_test` and `transport_integration_test`. On Linux, `socket_fault_test` also checks error handling using linker-wrapped socket and WebSocket library calls. The socket tests use real loopback TCP connections. Run them as shown in [Quick start](#quick-start). Benchmarks live in `transport_benchmark` and are described in [Performance](#performance).
+The tests use Catch2 v3 through CTest. The core transport suites are `socket_readiness_test`, `http_request_parser_test`, `http_request_reader_test`, `http_response_test`, `http_response_parser_test`, `websocket_protocol_test`, `websocket_client_test`, `transport_integration_test`, `http_client_test`, `http2_test`, `http2_client_test`, `compression_test`, `static_files_test`, `features_test` and `client_unit_test`. Security-specific coverage lives in `security_test` (profiles, sessions, rotations, bans, header/request-ID hardening, proxy headers, PROXY protocol, in-flight budget and browser bootstrap), `security_coverage_test` (helper edge cases, option validation, rotating logs, session-store failure containment, rate-limit eviction) and `tls_security_test` (OpenSSL/Schannel HTTPS, TLS version policy, certificate hot reload, mTLS, ALPN HTTP/2 and the custom socket BIO). On Linux, `socket_fault_test` and `coverage_fault_test` exercise error paths with linker-wrapped socket, WebSocket and OpenSSL calls; `coverage_fault_test` also covers zlib/brotli failures. `deep_coverage_test` and `gap_test` cover the remaining client, streaming and parser branches. The socket tests use real loopback TCP connections. Run them as shown in [Quick start](#quick-start). Benchmarks live in `transport_benchmark` and are described in [Performance](#performance).
 
-Two further harnesses exist because their failures only appear over time or at scale, and neither is registered with CTest:
+Three further harnesses exist because their failures only appear over time, at scale or against hostile input, and none is registered with CTest:
 
 ### Fuzzing
 
 ```powershell
 cmake -S . -B build-fuzz -DJSPRONET_BUILD_FUZZERS=ON -DCMAKE_CXX_COMPILER=clang++
-cmake --build build-fuzz --target FuzzHttpRequestParser FuzzWebSocketHandshake FuzzWebSocketProtocol
+cmake --build build-fuzz --target FuzzHttpRequestParser FuzzWebSocketHandshake FuzzWebSocketProtocol FuzzSecurityParsers
 .\build-fuzz\FuzzHttpRequestParser -max_total_time=120 fuzz\corpus
 ```
 
@@ -1680,8 +1685,9 @@ cmake --build build-fuzz --target FuzzHttpRequestParser FuzzWebSocketHandshake F
 - **`FuzzHttpRequestParser`** covers this library's glue rather than llhttp, which is fuzzed upstream: limit accounting, the `Expect: 100-continue` window, the retained body, and the header getters. The first input byte selects whether the payload arrives in one read, in fixed chunks, or a byte at a time.
 - **`FuzzWebSocketHandshake`** asserts protocol invariants, not just absence of faults: an accepted handshake always carries exactly one `Sec-WebSocket-Accept`, that value is always 28 Base64 characters (a 20-byte SHA-1 digest), and hashing the same request twice gives the same answer.
 - **`FuzzWebSocketProtocol`** checks both directions: the decoder never produces more message bytes than it was fed, and queueing a text message always yields at least a two-byte header plus the payload.
+- **`FuzzSecurityParsers`** exercises the parsers introduced for internet-facing hardening: percent-decoding/query/cookie extraction, `Host`/`Origin` validation, PROXY protocol v1 headers, client-key normalization and `SecurityPolicy` admission decisions, checking invariants rather than only crash freedom.
 
-`fuzz/corpus` holds seed inputs - well-formed requests, handshakes and frames - so mutations start from a valid parse. The `stress.yml` workflow runs all three daily for five minutes each and weekly for 5 h 50 min each, in parallel, and caches the work directories between runs so inputs discovered by one run are starting mutations for the next.
+`fuzz/corpus` holds seed inputs - well-formed requests, handshakes and frames - so mutations start from a valid parse. The `stress.yml` workflow runs all four targets daily for five minutes each and weekly for 5 h 50 min each, in parallel, and caches the work directories between runs so inputs discovered by one run are starting mutations for the next.
 
 ### Load and soak
 
@@ -1743,11 +1749,17 @@ The script writes `report.md`, the raw output of every tool and the server log t
 
 `h2spec` passes 145 of 146 cases. The exception is deliberate: it sends the bytes `INVALID CONNECTION PREFACE` and expects `GOAWAY` or a bare close, but the server serves HTTP/1.1 and h2c on the same port and cannot know which protocol a malformed byte string was meant to be, so it answers the malformed HTTP/1.1 request with `400 Bad Request` and closes - conformant HTTP/1.1, and not a protocol error. The harness allow-lists exactly that case and fails on any other. `nikto` completes with no error findings; its informational header notes (for example a missing `X-Frame-Options`, which a transport library deliberately leaves to the application) are copied into the report for triage rather than gating the build.
 
+The hardened policy target `tests/SecurityServerSecure.cpp` (`security_server_secure`) is built on `transport::Secure` and exposes the `REVERSE_PROXY` profile, the TLS `DIRECT` profile (OpenSSL or Schannel) and the TLS/PFX/secret/rate options used by the probes. `scripts/security_probes_secure.py` sends raw HTTP/WebSocket/TLS probes (authentication, headers, CSP/HSTS, origin checks, rate limiting, ban behaviour, TLS version/cipher policy, oversized inputs and liveness), with `--tls` and `--tls-ca` for the TLS edition. `scripts/security-scan.sh` runs the external scanner pass (TLS configuration, `nmap` NSE scripts, `nuclei`, `httpx`, and optional `sslscan`/`testssl.sh`/`nikto`) against the hardened target. The [Security workflow](.github/workflows/security.yml) runs the external stress suite (h2spec/h2load/slowhttptest/websocat/nikto/nmap plus the hardened probes) on every pull request, push and schedule, and a weekly `external-scanners` job on `master`; any failure opens or updates a `security-regression` issue. Dependabot keeps the pinned Actions and dependencies current. The full deployment and verification runbook, including free-tool and independent penetration-test checklists, is [`docs/SECURITY_DEPLOYMENT.md`](docs/SECURITY_DEPLOYMENT.md).
+
+The benchmark table in [Performance](#performance) is itself automated: the [Benchmark workflow](.github/workflows/benchmark.yml) runs `transport_benchmark` in Release on every push to `master`, updates the generated README block and `benchmarks/baseline.json`, and files a `performance-regression` issue when a metric slows beyond tolerance (see [Benchmark automation](#benchmark-automation)).
+
 Coverage runs in GitHub Actions on Ubuntu, with GCC 14, `--coverage` and gcovr:
 
 - `build.yml` runs on pushes to `master`, on tags and on demand. It builds and tests with coverage, uploads the report to [Codecov](https://codecov.io/gh/alx-home/JSProNet) and [SonarQube](https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d), and builds Release libraries with GCC 14, Clang 20, clang-cl and MSVC.
-- `pr-tests.yml` runs on pull requests to `master` and on demand: the same tests and Release builds, and a check that fails below 90 % line or 55 % branch coverage. For pull requests from this repository (not from forks), it also uploads to Codecov and publishes an HTML coverage report to GitHub Pages, linked in a pull request comment.
-- `stress.yml` runs daily at 03:17 UTC as a quick regression pass (five minutes per fuzz target and per soak profile, about fifteen minutes in total), and weekly on Saturday at 04:17 UTC as the long run of about six hours: the three fuzz targets for 5 h 50 min each under libFuzzer with ASan and UBSan (corpus cached between runs), and soaks for up to 5 h 45 min in parallel jobs - HTTP/1.1 at 1000 connections, WebSocket at 500, HTTP/2 at 500, 64 KiB responses and connection churn at 200, each as its own job so it fits under GitHub's six-hour limit. Windows IOCP (HTTP and WebSocket) and ASan + UBSan soaks run alongside at reduced fleet sizes at both cadences. A manual dispatch chooses a `profile` - `quick` (default), `long`, or `custom` with your own `fuzz_seconds` and `soak_seconds`. Fuzz reproducers are uploaded as per-target artifacts.
+- `pr-tests.yml` runs on pull requests to `master` and on demand: the same tests and Release builds, and enforces the coverage floors (95 % line and 55 % branch in the workflow's environment). For pull requests from this repository (not from forks), it also uploads to Codecov and publishes an HTML coverage report to GitHub Pages, linked in a pull request comment.
+- `stress.yml` runs daily at 03:17 UTC as a quick regression pass (five minutes per fuzz target and per soak profile), and weekly on Saturday at 04:17 UTC as the long run of about six hours: the four fuzz targets (`FuzzHttpRequestParser`, `FuzzWebSocketHandshake`, `FuzzWebSocketProtocol`, `FuzzSecurityParsers`) for 5 h 50 min each under libFuzzer with ASan and UBSan (corpus cached between runs), and soaks for up to 5 h 45 min in parallel jobs - HTTP/1.1 at 1000 connections, WebSocket at 500, HTTP/2 at 500, 64 KiB responses and connection churn at 200, each as its own job so it fits under GitHub's six-hour limit. Windows IOCP (HTTP and WebSocket) and ASan + UBSan soaks run alongside at reduced fleet sizes at both cadences. A manual dispatch chooses a `profile` - `quick` (default), `long`, or `custom` with your own `fuzz_seconds` and `soak_seconds`. Fuzz reproducers are uploaded as per-target artifacts.
+- `security.yml` runs the hardened unit, TLS (OpenSSL self-signed certificate integration: version policy, certificate hot reload, mTLS, ALPN HTTP/2 and the `SIGPIPE`-free socket BIO), coverage and integration suites, the external stress tools against `security_server` and `security_server_secure`, the hardened TLS probes, and the external scanners; failures open or update a `security-regression` issue.
+- `benchmark.yml` runs `transport_benchmark` in Release on every push to `master`, refreshes the generated [Performance](#performance) tables and `benchmarks/baseline.json`, and opens or updates a `performance-regression` issue on a real degradation; the refreshed commit uses `[skip ci]`.
 
 The Linux jobs also run locally with [act](https://github.com/nektos/act) and Docker. For example, the pull request tests and the coverage check:
 

@@ -40,6 +40,16 @@ SOFTWARE.
 #   include <string_view>
 #   include <vector>
 
+/**
+ * @brief Create an OpenSSL BIO bound to an existing non-blocking socket.
+ *
+ * Unlike `BIO_new_socket`, every write goes through `SocketPlatform::Send`, which passes
+ * `MSG_NOSIGNAL` on POSIX. A peer that resets the connection therefore surfaces as a write
+ * error (and an OpenSSL `WANT_READ`/`WANT_WRITE` retry) instead of killing the process with
+ * `SIGPIPE`. The BIO never closes the descriptor; its owner does.
+ */
+extern "C" BIO* jspronet_openssl_socket_bio(transport::NativeSocket socket);
+
 namespace transport::detail {
 
 /** @brief Describe the last OpenSSL error on this thread. */
@@ -70,12 +80,12 @@ public:
    OpenSslTransport(OpenSslTransport const&)            = delete;
    OpenSslTransport& operator=(OpenSslTransport const&) = delete;
 
-   Promise<std::size_t> Read(std::span<char> buffer) noexcept(false) override;
-   Promise<std::string> ReadString() noexcept(false) override;
-   Promise<void>        Write(std::span<char const> data) noexcept(false) override;
-   void                 SetReadDeadline(Duration budget) noexcept override;
-   void                 Stop() noexcept override;
-   [[nodiscard]] bool   Stopped() const noexcept override { return stopped_.load(); }
+   Promise<std::size_t>           Read(std::span<char> buffer) noexcept(false) override;
+   Promise<std::string>           ReadString() noexcept(false) override;
+   Promise<void>                  Write(std::span<char const> data) noexcept(false) override;
+   void                           SetReadDeadline(Duration budget) noexcept override;
+   void                           Stop() noexcept override;
+   [[nodiscard]] bool             Stopped() const noexcept override { return stopped_.load(); }
    [[nodiscard]] std::string_view NegotiatedProtocol() const noexcept override;
 
 private:

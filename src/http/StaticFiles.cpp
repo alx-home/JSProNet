@@ -25,6 +25,7 @@ SOFTWARE.
 #include <jspronet/http/StaticFiles.h>
 
 #include <algorithm>
+#include <array>
 #include <string>
 #include <utility>
 
@@ -64,15 +65,23 @@ Serve(std::string_view path, std::string_view body, StaticFilesConfig const& con
    return response;
 }
 
-/** @brief Lowercase `value`, so extension and type comparisons are case-insensitive. */
-std::string
-Lowered(std::string_view value) {
-   std::string result{value};
-   std::ranges::transform(result, result.begin(), [](char character) {
-      return static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
-   });
+/** @brief Case-insensitive comparison without allocating; `lower` is already lowercase. */
+bool
+EqualsLowerAscii(std::string_view value, std::string_view lower) noexcept {
+   if (value.size() != lower.size()) {
+      return false;
+   }
 
-   return result;
+   for (std::size_t i = 0; i < value.size(); ++i) {
+      auto const character = static_cast<unsigned char>(value.at(i));
+      auto const lowered   = static_cast<char>(std::tolower(character));
+
+      if (lowered != lower.at(i)) {
+         return false;
+      }
+   }
+
+   return true;
 }
 
 /**
@@ -93,7 +102,7 @@ struct MimeEntry {
  * designates; a stylesheet served as `text/html` is refused by the browser, which is the failure
  * this whole handler exists to prevent.
  */
-constexpr MimeEntry MIME_TABLE[] = {
+constexpr auto MIME_TABLE = std::to_array<MimeEntry>({
   {.extension_ = "html", .type_ = "text/html; charset=utf-8"},
   {.extension_ = "htm", .type_ = "text/html; charset=utf-8"},
   {.extension_ = "js", .type_ = "text/javascript; charset=utf-8"},
@@ -119,7 +128,7 @@ constexpr MimeEntry MIME_TABLE[] = {
   {.extension_ = "wasm", .type_ = "application/wasm"},
   {.extension_ = "pdf", .type_ = "application/pdf"},
   {.extension_ = "webmanifest", .type_ = "application/manifest+json"},
-};
+});
 
 }  // namespace
 
@@ -130,9 +139,8 @@ MimeType(std::string_view path) noexcept {
       return "application/octet-stream";
    }
 
-   auto const lowered = Lowered(extension);
    for (auto const& entry : MIME_TABLE) {
-      if (lowered == entry.extension_) {
+      if (EqualsLowerAscii(extension, entry.extension_)) {
          return entry.type_;
       }
    }
@@ -168,7 +176,7 @@ KeyOf(std::string_view target, std::string_view mount, std::string_view index) {
       if (target == mount) {
          target = "/";
       } else if (
-        target.size() > mount.size() && target.starts_with(mount) && target[mount.size()] == '/'
+        target.size() > mount.size() && target.starts_with(mount) && target.at(mount.size()) == '/'
       ) {
          target.remove_prefix(mount.size());
       } else {
@@ -261,10 +269,25 @@ std::function<HttpResponse(HttpRequest const&)>
 StaticFiles(ResourceLookup resources, StaticFilesConfig config) {
    config = Normalise(std::move(config));
 
-   return [resources = std::move(resources),
-           config    = std::move(config)](HttpRequest const& request) -> HttpResponse {
-      return ServeRequest(resources, config, request);
+   struct Handler {
+      ResourceLookup     resources_;
+      StaticFilesConfig  config_;
+
+      /**
+       * @brief Answer one request from the captured resource set.
+       *
+       * @param request Incoming request.
+       *
+       * @return The response, copied from the resource bytes.
+       *
+       * @throws std::bad_alloc if the response body cannot be allocated.
+       */
+      HttpResponse operator()(HttpRequest const& request) const noexcept(false) {
+         return ServeRequest(resources_, config_, request);
+      }
    };
+
+   return Handler{.resources_ = std::move(resources), .config_ = std::move(config)};
 }
 
 std::function<HttpResponse(HttpRequest const&)>

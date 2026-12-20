@@ -44,6 +44,12 @@ SOFTWARE.
 namespace transport {
 
 struct OpenSslTlsEngine::Impl {
+   Impl()                       = default;
+   Impl(Impl const&)            = delete;
+   Impl& operator=(Impl const&) = delete;
+   Impl(Impl&&)                 = delete;
+   Impl& operator=(Impl&&)      = delete;
+
    OpenSslServerConfig        config_{};
    std::vector<unsigned char> alpn_wire_{};
    mutable std::mutex         mutex_{};
@@ -57,6 +63,8 @@ struct OpenSslTlsEngine::Impl {
 
 #   if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
 namespace {
+
+constexpr std::size_t MAX_ALPN_NAME_LENGTH = 255;
 
 [[noreturn]] void
 Fail(SSL_CTX* ctx, std::string const& action) {
@@ -93,7 +101,7 @@ std::vector<unsigned char>
 BuildAlpnWire(std::vector<std::string> const& protocols) {
    std::vector<unsigned char> wire{};
    for (auto const& protocol : protocols) {
-      if (protocol.empty() || protocol.size() > 255) {
+      if (protocol.empty() || protocol.size() > MAX_ALPN_NAME_LENGTH) {
          throw TransportError{ErrorCode::TLS, "Invalid ALPN protocol name"};
       }
 
@@ -120,7 +128,7 @@ AlpnSelect(
 
    if (
      SSL_select_next_proto(
-       const_cast<unsigned char**>(out),
+       const_cast<unsigned char**>(out),  // NOLINT(cppcoreguidelines-pro-type-const-cast)
        outlen,
        wire->data(),
        static_cast<unsigned int>(wire->size()),
@@ -210,6 +218,50 @@ BuildContext(OpenSslServerConfig const& config, std::vector<unsigned char>& alpn
    return ctx;
 }
 
+/** @brief Accept a TLS connection, run the handshake and return the encrypting transport. */
+Promise<std::shared_ptr<ITransport>>
+AcceptOpenSslConnection(
+  SSL_CTX*                  ctx,
+  SocketReadiness::Retained readiness,
+  NativeSocket              socket,
+  Limits                    limits,
+  Timeouts                  timeouts
+) {
+   SocketPlatform::Nonblocking(socket);
+
+   SSL* ssl = SSL_new(ctx);
+   SSL_CTX_free(ctx);
+   if (ssl == nullptr) {
+      throw TransportError{
+        ErrorCode::TLS, "Unable to create TLS server session: " + detail::OpenSslError()
+      };
+   }
+
+   BIO* bio = jspronet_openssl_socket_bio(socket);
+   if (bio == nullptr) {
+      SSL_free(ssl);
+      throw TransportError{ErrorCode::TLS, "Unable to create TLS BIO: " + detail::OpenSslError()};
+   }
+
+   SSL_set_bio(ssl, bio, bio);
+   SSL_set_accept_state(ssl);
+
+   try {
+      co_await detail::Handshake(ssl, readiness, socket, timeouts);
+   } catch (...) {
+      SSL_free(ssl);
+      // Retire the poller's view of the socket before the caller closes the raw handle: a
+      // readiness wait may have completed while the poller still has to drop its kernel
+      // registration for that descriptor.
+      readiness.Cancel(socket);
+      throw;
+   }
+
+   co_return std::make_shared<detail::OpenSslTransport>(
+     ssl, std::move(readiness), socket, std::shared_ptr<ITransport>{}, limits, timeouts
+   );
+}
+
 }  // namespace
 #   endif
 
@@ -279,48 +331,8 @@ OpenSslTlsEngine::Wrap(
 
    auto retained = readiness.Retain();
    return Promise<std::shared_ptr<ITransport>>{
-     [ctx, readiness = std::move(retained), socket, limits, timeouts]() mutable
-       -> Promise<std::shared_ptr<ITransport>> {
-        SocketPlatform::Nonblocking(socket);
-
-        SSL* ssl = SSL_new(ctx);
-        SSL_CTX_free(ctx);
-        if (ssl == nullptr) {
-           throw TransportError{
-             ErrorCode::TLS, "Unable to create TLS server session: " + detail::OpenSslError()
-           };
-        }
-
-        BIO* bio = BIO_new_socket(static_cast<int>(socket), BIO_NOCLOSE);
-        if (bio == nullptr) {
-           SSL_free(ssl);
-           throw TransportError{
-             ErrorCode::TLS, "Unable to create TLS BIO: " + detail::OpenSslError()
-           };
-        }
-
-        SSL_set_bio(ssl, bio, bio);
-        SSL_set_accept_state(ssl);
-
-        try {
-           co_await detail::Handshake(ssl, readiness, socket, timeouts);
-        } catch (...) {
-           SSL_free(ssl);
-           // Retire the poller's view of the socket before the caller closes the raw handle: a
-           // readiness wait may have completed while the poller still has to drop its kernel
-           // registration for that descriptor.
-           readiness.Cancel(socket);
-           throw;
-        }
-
-        co_return std::make_shared<detail::OpenSslTransport>(
-          ssl,
-          std::move(readiness),
-          socket,
-          std::shared_ptr<ITransport>{},
-          std::move(limits),
-          timeouts
-        );
+     [ctx, readiness = std::move(retained), socket, limits, timeouts]() mutable {
+        return AcceptOpenSslConnection(ctx, std::move(readiness), socket, limits, timeouts);
      }
    };
 #   else

@@ -78,8 +78,6 @@ SOFTWARE.
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <filesystem>
-#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -101,9 +99,36 @@ using namespace std::string_literals;
 
 using Clock = std::chrono::steady_clock;
 
+constexpr std::chrono::milliseconds DEFAULT_PROMISE_BUDGET{5000};
+constexpr int                       SOCKET_TIMEOUT_MS = 5000;
+constexpr std::size_t               IO_CHUNK_BYTES    = 4096;
+constexpr std::size_t               SMALL_IO_BYTES    = 64;
+constexpr std::chrono::milliseconds DIAL_BUDGET{2000};
+constexpr int                       SHORT_SOCKET_TIMEOUT_MS = 2000;
+constexpr std::chrono::milliseconds HEADER_BUDGET{30};
+constexpr std::chrono::milliseconds BODY_READ_BUDGET{100};
+constexpr std::chrono::milliseconds PAUSE_20MS{20};
+constexpr std::chrono::milliseconds PAUSE_10MS{10};
+constexpr std::chrono::milliseconds PAUSE_250MS{250};
+constexpr std::chrono::milliseconds PAUSE_80MS{80};
+constexpr std::chrono::seconds      WAIT_BUDGET{5};
+constexpr std::size_t               KIB_BYTES            = 1024;
+constexpr std::size_t               MIB_BYTES            = KIB_BYTES * 1024;
+constexpr std::size_t               HUGE_MESSAGE_BYTES   = 17 * MIB_BYTES;
+constexpr std::size_t               THREE_MIB_BYTES      = 3 * MIB_BYTES;
+constexpr std::size_t               BINARY_PAYLOAD_BYTES = 11;
+constexpr int                       HTTP_CONTINUE        = 100;
+constexpr int                       HTTP_SWITCHING       = 101;
+constexpr int                       UNSUPPORTED_MINOR    = 9;
+constexpr int                       UNKNOWN_METHOD_VALUE = 999;
+constexpr int                       UNKNOWN_SAME_SITE    = 9;
+constexpr std::size_t               WORKER_POOL_SMALL    = 8;
+constexpr std::size_t               WORKER_POOL_LARGE    = 16;
+constexpr int                       COALESCE_MESSAGES    = 21;
+
 template <typename T>
 T
-ValueOf(Promise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
+ValueOf(Promise<T>& promise, std::chrono::milliseconds budget = DEFAULT_PROMISE_BUDGET) {
    auto const deadline = Clock::now() + budget;
    while (!promise.Done() && Clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
@@ -121,7 +146,7 @@ ValueOf(Promise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
 
 template <typename T>
 transport::TransportError
-ErrorOf(Promise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
+ErrorOf(Promise<T>& promise, std::chrono::milliseconds budget = DEFAULT_PROMISE_BUDGET) {
    auto const deadline = Clock::now() + budget;
    while (!promise.Done() && Clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
@@ -137,7 +162,7 @@ ErrorOf(Promise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
 
 template <typename T>
 std::string
-RejectionText(Promise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
+RejectionText(Promise<T>& promise, std::chrono::milliseconds budget = DEFAULT_PROMISE_BUDGET) {
    auto const deadline = Clock::now() + budget;
    while (!promise.Done() && Clock::now() < deadline) {
       std::this_thread::sleep_for(1ms);
@@ -156,9 +181,15 @@ RejectionText(Promise<T>& promise, std::chrono::milliseconds budget = 5000ms) {
 void
 SetSocketTimeout(transport::NativeSocket socket, int milliseconds) {
 #ifdef _WIN32
-   DWORD timeout = static_cast<DWORD>(milliseconds);
+   auto timeout = static_cast<DWORD>(milliseconds);
    setsockopt(
-     socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char const*>(&timeout), sizeof(timeout)
+     socket,
+     SOL_SOCKET,
+     SO_RCVTIMEO,
+     reinterpret_cast<char const*>(  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+       &timeout
+     ),
+     sizeof(timeout)
    );
 #else
    timeval timeout{};
@@ -171,8 +202,8 @@ SetSocketTimeout(transport::NativeSocket socket, int milliseconds) {
 /** @brief Connected loopback TCP socket pair. */
 class Pair {
 public:
-   Pair() {
-      listener_ = transport::SocketPlatform::Listen(0);
+   Pair()
+      : listener_{transport::SocketPlatform::Listen(0)} {
       REQUIRE(transport::SocketPlatform::Valid(listener_));
 
       sockaddr_in address{};
@@ -181,12 +212,30 @@ public:
 #else
       socklen_t length = sizeof(address);
 #endif
-      REQUIRE(getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+      REQUIRE(
+        getsockname(
+          listener_,
+          reinterpret_cast<sockaddr*>(  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+            &address
+          ),
+          &length
+        )
+        == 0
+      );
       address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
       client_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(client_));
-      REQUIRE(connect(client_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(
+        connect(
+          client_,
+          reinterpret_cast<sockaddr*>(  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+            &address
+          ),
+          sizeof(address)
+        )
+        == 0
+      );
       server_ = transport::SocketPlatform::Accept(listener_);
       REQUIRE(transport::SocketPlatform::Valid(server_));
    }
@@ -201,6 +250,8 @@ public:
 
    Pair(Pair const&)            = delete;
    Pair& operator=(Pair const&) = delete;
+   Pair(Pair&&)                 = delete;
+   Pair& operator=(Pair&&)      = delete;
 
    transport::NativeSocket listener_{transport::SocketPlatform::INVALID};
    transport::NativeSocket client_{transport::SocketPlatform::INVALID};
@@ -216,7 +267,16 @@ public:
       address.sin_family      = AF_INET;
       address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       address.sin_port        = htons(port);
-      REQUIRE(connect(socket_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      REQUIRE(
+        connect(
+          socket_,
+          reinterpret_cast<sockaddr*>(  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+            &address
+          ),
+          sizeof(address)
+        )
+        == 0
+      );
    }
 
    ~RawConnection() {
@@ -227,6 +287,8 @@ public:
 
    RawConnection(RawConnection const&)            = delete;
    RawConnection& operator=(RawConnection const&) = delete;
+   RawConnection(RawConnection&&)                 = delete;
+   RawConnection& operator=(RawConnection&&)      = delete;
 
    void Send(std::string_view data) {
       while (!data.empty()) {
@@ -307,12 +369,12 @@ private:
       auto const handle = ::socket(family, SOCK_STREAM, IPPROTO_TCP);
       REQUIRE(transport::SocketPlatform::Valid(handle));
       socket_ = handle;
-      SetSocketTimeout(socket_, 5000);
+      SetSocketTimeout(socket_, SOCKET_TIMEOUT_MS);
    }
 
    void Fill() {
-      std::array<char, 4096> chunk{};
-      auto const             count = recv(socket_, chunk.data(), static_cast<int>(chunk.size()), 0);
+      std::array<char, IO_CHUNK_BYTES> chunk{};
+      auto const count = recv(socket_, chunk.data(), static_cast<int>(chunk.size()), 0);
       REQUIRE(count > 0);
       buffer_.append(chunk.data(), static_cast<std::size_t>(count));
    }
@@ -321,14 +383,107 @@ private:
    std::string             buffer_{};
 };
 
+/** @brief Stops a running test server when the guard goes out of scope. */
 struct ServerGuard {
-   transport::Server&   server_;
-   Promise<void> const& running_;
-   ~ServerGuard() {
-      server_.Stop();
-      running_.WaitDone();
+   transport::Server*   server_{};
+   Promise<void> const* running_{};
+
+   ServerGuard(transport::Server& server, Promise<void> const& running) noexcept
+      : server_{&server}
+      , running_{&running} {}
+
+   ServerGuard(ServerGuard const&)            = delete;
+   ServerGuard& operator=(ServerGuard const&) = delete;
+   ServerGuard(ServerGuard&&)                 = delete;
+   ServerGuard& operator=(ServerGuard&&)      = delete;
+
+   ~ServerGuard() noexcept {
+      try {
+         server_->Stop();
+         running_->WaitDone();
+      } catch (...) {
+         static_cast<void>(0);  // A failing wait must not terminate the test process.
+      }
    }
 };
+
+/** @brief Echo every WebSocket message received after the upgrade handshake. */
+Promise<void>
+EchoUpgrade(std::shared_ptr<transport::AsyncSocket> socket, transport::HttpRequest raw) {
+   auto stream = co_await transport::WebSocketStream::Accept(std::move(socket), std::move(raw));
+   while (auto message = co_await stream->Read()) {
+      co_await stream->WriteText(*message);
+   }
+}
+
+/** @brief Echo every WebSocket message preserving its text or binary frame type. */
+Promise<void>
+EchoTypedUpgrade(std::shared_ptr<transport::AsyncSocket> socket, transport::HttpRequest raw) {
+   auto stream = co_await transport::WebSocketStream::Accept(std::move(socket), std::move(raw));
+   while (auto message = co_await stream->Read()) {
+      if (stream->LastMessageWasBinary()) {
+         co_await stream->WriteBinary(*message);
+      } else {
+         co_await stream->WriteText(*message);
+      }
+   }
+}
+
+/** @brief Accept an upgrade, wait for the gate, then stop the stream. */
+Promise<void>
+StopUpgradeAfterGate(
+  std::shared_ptr<transport::AsyncSocket> socket,
+  transport::HttpRequest                  raw,
+  std::shared_ptr<CVPromise>              gate
+) {
+   auto stream = co_await transport::WebSocketStream::Accept(std::move(socket), std::move(raw));
+   co_await gate->Wait();
+   stream->Stop();
+}
+
+/** @brief Accept an upgrade, wait for the gate, then read up to `max_messages` messages. */
+Promise<void>
+DrainUpgradeAfterGate(
+  std::shared_ptr<transport::AsyncSocket> socket,
+  transport::HttpRequest                  raw,
+  std::shared_ptr<CVPromise>              gate,
+  int                                     max_messages
+) {
+   auto stream = co_await transport::WebSocketStream::Accept(std::move(socket), std::move(raw));
+
+   co_await gate->Wait();
+
+   for (int i = 0; i < max_messages; ++i) {
+      auto message = co_await stream->Read();
+      if (!message) {
+         break;
+      }
+   }
+
+   stream->Stop();
+}
+
+/** @brief Accept an upgrade, send a malformed compressed frame, wait for the gate and stop. */
+Promise<void>
+SendMalformedFrameAfterGate(
+  std::shared_ptr<transport::AsyncSocket> socket,
+  transport::HttpRequest                  raw,
+  std::shared_ptr<CVPromise>              gate
+) {
+   auto stream = co_await transport::WebSocketStream::Accept(socket, std::move(raw));
+   // Malformed compressed message: RSV1 set and invalid DEFLATE payload.
+   constexpr std::size_t BAD_FRAME_BYTES = 4;
+   co_await socket->Write(std::string("\xc1\x02\xff\xff", BAD_FRAME_BYTES));
+   co_await gate->Wait();
+   stream->Stop();
+}
+
+/** @brief Upgraded socket handler that simply stops the socket. */
+Promise<void>
+StopUpgradedSocket(std::shared_ptr<transport::AsyncSocket> socket) {
+   socket->Stop();
+   co_return;
+}
 
 [[maybe_unused]] std::string
 HeaderValue(std::string_view response, std::string_view name) {
@@ -378,6 +533,11 @@ Ok(std::string body = "ok") {
 }  // namespace
 
 #if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
+#   include "../src/tls/OpenSslTransport.h"
+
+#   include <filesystem>
+#   include <fstream>
+
 namespace {
 
 constexpr char const* TEST_CERT1 = R"PEM(-----BEGIN CERTIFICATE-----
@@ -713,7 +873,7 @@ TEST_CASE("An idle connection is answered with a timeout response", "[coverage][
    config.port_                = 0;
    config.require_same_origin_ = false;
    config.timeouts_.idle_      = 0ms;
-   config.timeouts_.header_    = 30ms;
+   config.timeouts_.header_    = HEADER_BUDGET;
    config.timeouts_.body_      = 0ms;
    config.timeouts_.request_   = 0ms;
 #if JSPRONET_HAS_HTTP2
@@ -768,7 +928,7 @@ TEST_CASE("ReadStream applies request and body budgets", "[coverage][streaming]"
       pair.server_ = transport::SocketPlatform::INVALID;
       transport::Timeouts timeouts{};
       timeouts.body_    = 0ms;
-      timeouts.request_ = 100ms;
+      timeouts.request_ = BODY_READ_BUDGET;
       auto reading      = transport::HttpRequestReader::ReadStream(
         socket,
         {},
@@ -826,7 +986,7 @@ TEST_CASE("ReadStream applies request and body budgets", "[coverage][streaming]"
         timeouts
       );
       auto stream = ValueOf(reading);
-      std::this_thread::sleep_for(20ms);
+      std::this_thread::sleep_for(PAUSE_20MS);
       auto pending = stream->Read();
       REQUIRE(ErrorOf(pending).Code() == transport::ErrorCode::TIMEOUT);
    }
@@ -839,7 +999,7 @@ TEST_CASE("ReadStream answers Expect with proceed, refusal and ignore", "[covera
    // Refusal: the interim 417 is written and the read rejects.
    {
       Pair pair;
-      SetSocketTimeout(pair.client_, 2000);
+      SetSocketTimeout(pair.client_, SHORT_SOCKET_TIMEOUT_MS);
       auto socket  = transport::AsyncSocket::Adopt(readiness, pair.server_);
       pair.server_ = transport::SocketPlatform::INVALID;
       bool asked   = false;
@@ -855,7 +1015,7 @@ TEST_CASE("ReadStream answers Expect with proceed, refusal and ignore", "[covera
       );
       REQUIRE(ErrorOf(reading).Code() == transport::ErrorCode::INVALID_HTTP);
       REQUIRE(asked);
-      std::array<char, 64> buffer{};
+      std::array<char, SMALL_IO_BYTES> buffer{};
       auto const count = recv(pair.client_, buffer.data(), static_cast<int>(buffer.size()), 0);
       REQUIRE(count > 0);
       REQUIRE(
@@ -866,7 +1026,7 @@ TEST_CASE("ReadStream answers Expect with proceed, refusal and ignore", "[covera
    // Acceptance with an explicit callback answers 100 Continue and returns the stream.
    {
       Pair pair;
-      SetSocketTimeout(pair.client_, 2000);
+      SetSocketTimeout(pair.client_, SHORT_SOCKET_TIMEOUT_MS);
       auto socket  = transport::AsyncSocket::Adopt(readiness, pair.server_);
       pair.server_ = transport::SocketPlatform::INVALID;
       bool asked   = false;
@@ -883,7 +1043,7 @@ TEST_CASE("ReadStream answers Expect with proceed, refusal and ignore", "[covera
       auto stream = ValueOf(reading);
       REQUIRE(stream);
       REQUIRE(asked);
-      std::array<char, 64> buffer{};
+      std::array<char, SMALL_IO_BYTES> buffer{};
       auto const count = recv(pair.client_, buffer.data(), static_cast<int>(buffer.size()), 0);
       REQUIRE(count > 0);
       REQUIRE(
@@ -896,7 +1056,7 @@ TEST_CASE("ReadStream answers Expect with proceed, refusal and ignore", "[covera
    // The automatic response with no callback follows the same path.
    {
       Pair pair;
-      SetSocketTimeout(pair.client_, 2000);
+      SetSocketTimeout(pair.client_, SHORT_SOCKET_TIMEOUT_MS);
       auto socket  = transport::AsyncSocket::Adopt(readiness, pair.server_);
       pair.server_ = transport::SocketPlatform::INVALID;
       auto reading = transport::HttpRequestReader::ReadStream(
@@ -908,7 +1068,7 @@ TEST_CASE("ReadStream answers Expect with proceed, refusal and ignore", "[covera
       );
       auto stream = ValueOf(reading);
       REQUIRE(stream);
-      std::array<char, 64> buffer{};
+      std::array<char, SMALL_IO_BYTES> buffer{};
       auto const count = recv(pair.client_, buffer.data(), static_cast<int>(buffer.size()), 0);
       REQUIRE(count > 0);
    }
@@ -1013,12 +1173,7 @@ TEST_CASE("A streaming handler hands upgrades to the upgrade handler", "[coverag
    });
    server->OnUpgrade(
      [](transport::Server::Request const& request, std::shared_ptr<transport::AsyncSocket> socket) {
-        return Promise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
-           auto stream = co_await transport::WebSocketStream::Accept(socket, raw);
-           while (auto message = co_await stream->Read()) {
-              co_await stream->WriteText(*message);
-           }
-        }};
+        return EchoUpgrade(std::move(socket), request.Raw());
      }
    );
    auto const        running = server->Run();
@@ -1053,8 +1208,9 @@ TEST_CASE(
       static_cast<void>(transport::NegotiateEncoding(accept));
    }
 
-   std::string big{};
-   for (int i = 0; i < 4000; ++i) {
+   constexpr int COMPRESSION_ROUNDS = 4000;
+   std::string   big{};
+   for (int i = 0; i < COMPRESSION_ROUNDS; ++i) {
       big.append("the quick brown fox jumps over the lazy dog ");
    }
 
@@ -1111,9 +1267,12 @@ TEST_CASE("WebSocket deflate handles context takeover and large messages", "[cov
    server.EnableDeflate(config);
    client.EnableDeflate(config);
 
-   std::mt19937                       rng{12345};
+   constexpr std::size_t              LARGE_TEXT_BYTES   = 60000;
+   constexpr std::size_t              LARGE_BINARY_BYTES = 20000;
+   constexpr std::uint32_t            BYTE_MASK          = 0xFF;
+   std::mt19937                       rng{std::random_device{}()};
    std::uniform_int_distribution<int> letters{'a', 'z'};
-   std::string                        large(60'000, '\0');
+   std::string                        large(LARGE_TEXT_BYTES, '\0');
    for (char& character : large) {
       character = static_cast<char>(letters(rng));
    }
@@ -1125,21 +1284,21 @@ TEST_CASE("WebSocket deflate handles context takeover and large messages", "[cov
       auto const frame = client.TakeOutput();
       auto const got   = server.Feed(std::span<char const>{frame});
       REQUIRE(got.size() == 1);
-      REQUIRE(got[0] == text);
+      REQUIRE(got.at(0) == text);
    }
 
    // A big binary message goes both ways with the same context settings.
-   std::string binary(20'000, '\0');
+   std::string binary(LARGE_BINARY_BYTES, '\0');
    for (char& character : binary) {
-      character = static_cast<char>(rng() & 0xFF);
+      character = static_cast<char>(rng() & BYTE_MASK);
    }
    server.QueueBinary(binary);
    auto const out = server.TakeOutput();
    auto const got = client.Feed(std::span<char const>{out});
    REQUIRE(got.size() == 1);
-   REQUIRE(got[0] == binary);
+   REQUIRE(got.at(0) == binary);
    REQUIRE(client.MessageTypes().size() == 1);
-   REQUIRE(client.MessageTypes()[0]);
+   REQUIRE(client.MessageTypes().at(0));
 }
 
 TEST_CASE("WebSocket deflate accepts a finished raw deflate stream", "[coverage][deflate]") {
@@ -1150,7 +1309,7 @@ TEST_CASE("WebSocket deflate accepts a finished raw deflate stream", "[coverage]
    std::string const frame = "\xc1\x87\x01\x02\x03\x04\xca\x4a\xce\xcd\xc8\x05\x03"s;
    auto const        got   = server.Feed(std::span<char const>{frame});
    REQUIRE(got.size() == 1);
-   REQUIRE(got[0] == "hello");
+   REQUIRE(got.at(0) == "hello");
 }
 
 TEST_CASE(
@@ -1167,7 +1326,7 @@ TEST_CASE(
    server.EnableDeflate(config);
    client.EnableDeflate(config);
 
-   std::string const huge(17 * 1024 * 1024, 'a');
+   std::string const huge(HUGE_MESSAGE_BYTES, 'a');
    client.QueueText(huge);
    auto const frame = client.TakeOutput();
    REQUIRE(frame.size() < huge.size());
@@ -1182,16 +1341,7 @@ TEST_CASE("WebSocketStream::Connect honours custom extension headers", "[coverag
    auto server                 = transport::Server::Create(config);
    server->OnUpgrade(
      [](transport::Server::Request const& request, std::shared_ptr<transport::AsyncSocket> socket) {
-        return Promise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
-           auto stream = co_await transport::WebSocketStream::Accept(socket, raw);
-           while (auto message = co_await stream->Read()) {
-              if (stream->LastMessageWasBinary()) {
-                 co_await stream->WriteBinary(*message);
-              } else {
-                 co_await stream->WriteText(*message);
-              }
-           }
-        }};
+        return EchoTypedUpgrade(std::move(socket), request.Raw());
      }
    );
    auto const        running = server->Run();
@@ -1199,7 +1349,8 @@ TEST_CASE("WebSocketStream::Connect honours custom extension headers", "[coverag
 
    Pool<true, 2>              pool{"gap ws connect"};
    transport::SocketReadiness readiness{pool};
-   auto dial = transport::TcpConnector::Connect(readiness, "127.0.0.1", server->Port(), 2000ms);
+   auto                       dial =
+     transport::TcpConnector::Connect(readiness, "127.0.0.1", server->Port(), DIAL_BUDGET);
    auto const handle     = ValueOf(dial);
    auto       socket     = transport::AsyncSocket::Adopt(readiness, handle);
    auto       connecting = transport::WebSocketStream::Connect(
@@ -1217,7 +1368,7 @@ TEST_CASE("WebSocketStream::Connect honours custom extension headers", "[coverag
    REQUIRE(stream);
 
    auto first  = stream->WriteText("hello");
-   auto second = stream->WriteBinary(std::string{"binary\0data", 11});
+   auto second = stream->WriteBinary(std::string{"binary\0data", BINARY_PAYLOAD_BYTES});
    ValueOf(first);
    ValueOf(second);
 
@@ -1229,7 +1380,7 @@ TEST_CASE("WebSocketStream::Connect honours custom extension headers", "[coverag
    auto read_second = stream->Read();
    auto binary      = ValueOf(read_second);
    REQUIRE(binary.has_value());
-   REQUIRE(binary->size() == 11);
+   REQUIRE(binary.value_or(std::string{}).size() == BINARY_PAYLOAD_BYTES);
    REQUIRE(stream->LastMessageWasBinary());
 
    stream->Stop();
@@ -1249,23 +1400,26 @@ TEST_CASE(
                        transport::Server::Request const&       request,
                        std::shared_ptr<transport::AsyncSocket> socket
                      ) {
-      return Promise<void>{[raw = request.Raw(), socket, gate]() -> Promise<void> {
-         auto stream = co_await transport::WebSocketStream::Accept(socket, raw);
-         co_await gate->Wait();
-         stream->Stop();
-      }};
+      return StopUpgradeAfterGate(std::move(socket), request.Raw(), std::move(gate));
    });
    auto const        running = server->Run();
    ServerGuard const guard{*server, running};
 
    Pool<true, 2>              pool{"gap ws stop"};
    transport::SocketReadiness readiness{pool};
-   auto dial = transport::TcpConnector::Connect(readiness, "127.0.0.1", server->Port(), 2000ms);
+   auto                       dial =
+     transport::TcpConnector::Connect(readiness, "127.0.0.1", server->Port(), DIAL_BUDGET);
    auto const handle = ValueOf(dial);
 #ifdef _WIN32
    int const small_send = 4096;
    setsockopt(
-     handle, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<char const*>(&small_send), sizeof(small_send)
+     handle,
+     SOL_SOCKET,
+     SO_SNDBUF,
+     reinterpret_cast<char const*>(  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+       &small_send
+     ),
+     sizeof(small_send)
    );
 #else
    int const small_send = 4096;
@@ -1284,7 +1438,7 @@ TEST_CASE(
    auto stream = ValueOf(connecting);
    REQUIRE(stream);
 
-   auto oversized = stream->WriteText(std::string(3 * 1024 * 1024, 'x'));
+   auto oversized = stream->WriteText(std::string(THREE_MIB_BYTES, 'x'));
    REQUIRE(RejectionText(oversized) == "WebSocket output queue limit exceeded");
 
 #ifdef _WIN32
@@ -1349,7 +1503,7 @@ ExerciseWorkerPool() {
          std::this_thread::sleep_for(1ms);
       }
       REQUIRE(joined.load());
-      std::this_thread::sleep_for(10ms);
+      std::this_thread::sleep_for(PAUSE_10MS);
    }
 }
 
@@ -1359,8 +1513,8 @@ TEST_CASE("WorkerPool covers every instantiation, stop and self-join", "[coverag
    ExerciseWorkerPool<1>();
    ExerciseWorkerPool<2>();
    ExerciseWorkerPool<4>();
-   ExerciseWorkerPool<8>();
-   ExerciseWorkerPool<16>();
+   ExerciseWorkerPool<WORKER_POOL_SMALL>();
+   ExerciseWorkerPool<WORKER_POOL_LARGE>();
 }
 
 TEST_CASE("SocketPlatform covers moves, vectored no-ops and listen addresses", "[coverage][core]") {
@@ -1621,11 +1775,16 @@ TEST_CASE(
   "Utilities cover unknown SameSite values and leading-slash index names",
   "[coverage][misc]"
 ) {
-   REQUIRE(std::string{transport::SameSiteName(static_cast<transport::SameSite>(9))} == "Lax");
+   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): testing an unknown value.
+   REQUIRE(
+     std::string{transport::SameSiteName(static_cast<transport::SameSite>(UNKNOWN_SAME_SITE))}
+     == "Lax"
+   );
    transport::Cookie cookie{};
-   cookie.name_      = "n";
-   cookie.value_     = "v";
-   cookie.same_site_ = static_cast<transport::SameSite>(9);
+   cookie.name_  = "n";
+   cookie.value_ = "v";
+   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): testing an unknown value.
+   cookie.same_site_ = static_cast<transport::SameSite>(UNKNOWN_SAME_SITE);
    REQUIRE(cookie.Serialize().find("SameSite=Lax") != std::string::npos);
 
    std::map<std::string, std::string, std::less<>> files{{"index.html", "<html>"}};
@@ -1717,9 +1876,18 @@ TEST_CASE("TcpConnector connects to IPv6 loopback literals", "[coverage][client]
 #else
    socklen_t length = sizeof(address);
 #endif
-   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+   REQUIRE(
+     getsockname(
+       listener,
+       reinterpret_cast<sockaddr*>(  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+         &address
+       ),
+       &length
+     )
+     == 0
+   );
    auto const port   = ntohs(address.sin6_port);
-   auto       dial   = transport::TcpConnector::Connect(readiness, "::1", port, 2000ms);
+   auto       dial   = transport::TcpConnector::Connect(readiness, "::1", port, DIAL_BUDGET);
    auto const handle = ValueOf(dial);
    REQUIRE(transport::SocketPlatform::Valid(handle));
    transport::SocketPlatform::Close(handle);
@@ -1765,7 +1933,7 @@ TEST_CASE("WebSocket handshake validates client targets and responses", "[covera
 
    auto response = [&] {
       transport::HttpResponseMessage message{};
-      message.status_code_ = 101;
+      message.status_code_ = HTTP_SWITCHING;
       message.headers_     = {
         {"Upgrade", "websocket"},
         {"Connection", "keep-alive, Upgrade"},
@@ -1777,8 +1945,8 @@ TEST_CASE("WebSocket handshake validates client targets and responses", "[covera
 
    auto const valid_accept = transport::WebSocketHandshake::ExpectedAccept(request.key_);
    {
-      auto padded               = response();
-      padded.headers_[2].second = " \t" + valid_accept + " \t";
+      auto padded                  = response();
+      padded.headers_.at(2).second = " \t" + valid_accept + " \t";
       REQUIRE_NOTHROW(WebSocketHandshake::ValidateClientResponse(padded, request.key_));
    }
    auto expect_invalid = [&](transport::HttpResponseMessage message) {
@@ -1788,7 +1956,7 @@ TEST_CASE("WebSocket handshake validates client targets and responses", "[covera
    };
    {
       auto message         = response();
-      message.status_code_ = 100;
+      message.status_code_ = HTTP_CONTINUE;
       expect_invalid(message);
    }
    {
@@ -1797,13 +1965,13 @@ TEST_CASE("WebSocket handshake validates client targets and responses", "[covera
       expect_invalid(message);
    }
    {
-      auto message               = response();
-      message.headers_[0].second = "h2c";
+      auto message                  = response();
+      message.headers_.at(0).second = "h2c";
       expect_invalid(message);
    }
    {
-      auto message               = response();
-      message.headers_[0].second = "   ";
+      auto message                  = response();
+      message.headers_.at(0).second = "   ";
       expect_invalid(message);
    }
    {
@@ -1812,8 +1980,8 @@ TEST_CASE("WebSocket handshake validates client targets and responses", "[covera
       expect_invalid(message);
    }
    {
-      auto message               = response();
-      message.headers_[1].second = "keep-alive";
+      auto message                  = response();
+      message.headers_.at(1).second = "keep-alive";
       expect_invalid(message);
    }
    {
@@ -1822,8 +1990,8 @@ TEST_CASE("WebSocket handshake validates client targets and responses", "[covera
       expect_invalid(message);
    }
    {
-      auto message               = response();
-      message.headers_[2].second = "wrong";
+      auto message                  = response();
+      message.headers_.at(2).second = "wrong";
       expect_invalid(message);
    }
 }
@@ -1899,12 +2067,12 @@ TEST_CASE(
       auto const frame = client.TakeOutput();
       auto const got   = server.Feed(std::span<char const>{frame});
       REQUIRE(got.size() == 1);
-      REQUIRE(got[0] == small);
+      REQUIRE(got.at(0) == small);
       server.QueueText(small);
       auto const reply = server.TakeOutput();
       auto const back  = client.Feed(std::span<char const>{reply});
       REQUIRE(back.size() == 1);
-      REQUIRE(back[0] == small);
+      REQUIRE(back.at(0) == small);
    }
 }
 #endif
@@ -2061,11 +2229,11 @@ public:
          return 0;
       }
       if (mode_ == Mode::DRAIN_FAIL) {
-         descriptors[0].revents = POLLIN;
+         descriptors.front().revents = POLLIN;
          return 1;
       }
       if (descriptors.size() > 1) {
-         descriptors[1].revents = mode_ == Mode::INVALID ? POLLNVAL : POLLIN;
+         descriptors.subspan(1).front().revents = mode_ == Mode::INVALID ? POLLNVAL : POLLIN;
          return 1;
       }
       std::this_thread::sleep_for(1ms);
@@ -2209,9 +2377,9 @@ TEST_CASE("The epoll backend can be driven directly", "[coverage][core]") {
    REQUIRE(std::string{backend->Name()} == "epoll");
 
    std::array<transport::SocketPlatform::PollDescriptor, 1> descriptors{};
-   descriptors[0].fd      = backend->WakeSocket();
-   descriptors[0].events  = POLLIN;
-   descriptors[0].revents = 0;
+   descriptors.at(0).fd      = backend->WakeSocket();
+   descriptors.at(0).events  = POLLIN;
+   descriptors.at(0).revents = 0;
 
    // Without Prepare the backend synchronises its registrations inside Wait.
    REQUIRE(backend->Wait(descriptors, 0ms) >= 0);
@@ -2343,21 +2511,22 @@ TEST_CASE(
 }
 
 TEST_CASE("Query and cookie helpers cover every character class", "[coverage][misc]") {
-   auto hex = [](char value) {
+   constexpr unsigned LETTER_OFFSET = 10;
+   auto               hex           = [](char value) {
       if (value >= '0' && value <= '9') {
          return static_cast<unsigned>(value - '0');
       }
       if (value >= 'a' && value <= 'f') {
-         return static_cast<unsigned>(value - 'a' + 10);
+         return static_cast<unsigned>(value - 'a' + LETTER_OFFSET);
       }
-      return static_cast<unsigned>(value - 'A' + 10);
+      return static_cast<unsigned>(value - 'A' + LETTER_OFFSET);
    };
    for (char high : std::string_view{"0123456789abcdefABCDEF"}) {
       for (char low : std::string_view{"0123456789abcdefABCDEF"}) {
          std::string const encoded{'%', high, low};
          auto const        decoded = transport::PercentDecode(encoded, false);
          REQUIRE(decoded.size() == 1);
-         REQUIRE(static_cast<unsigned char>(decoded[0]) == ((hex(high) << 4) | hex(low)));
+         REQUIRE(static_cast<unsigned char>(decoded.at(0)) == ((hex(high) << 4) | hex(low)));
       }
    }
    REQUIRE(transport::PercentDecode("a+b%2Bc", true) == "a b+c");
@@ -2370,7 +2539,8 @@ TEST_CASE("Query and cookie helpers cover every character class", "[coverage][mi
       INFO(header);
       static_cast<void>(transport::ParseCookies(header));
    }
-   for (int code = 0; code < 256; ++code) {
+   constexpr int BYTE_VALUES = 256;
+   for (int code = 0; code < BYTE_VALUES; ++code) {
       transport::Cookie cookie{};
       cookie.name_  = "n";
       cookie.value_ = std::string(1, static_cast<char>(code));
@@ -2379,6 +2549,7 @@ TEST_CASE("Query and cookie helpers cover every character class", "[coverage][mi
          static_cast<void>(cookie.Serialize());
          valid = true;
       } catch (std::invalid_argument const&) {
+         static_cast<void>(0);  // Rejection is expected for characters outside the token set.
       }
       bool const expected =
         code >= 0x21 && code <= 0x7E && code != '"' && code != ',' && code != ';' && code != '\\';
@@ -2592,21 +2763,24 @@ TEST_CASE("WriteMany handles empty and oversized part lists", "[coverage][core]"
    auto write_empty = transport->WriteMany(parts);
    ValueOf(write_empty);
 
-   std::array<char, 64> received{};
-   auto const           count = recv(pair.client_, received.data(), 64, 0);
+   std::array<char, SMALL_IO_BYTES> received{};
+   auto const                       count = recv(pair.client_, received.data(), 64, 0);
    REQUIRE(count == 3);
    REQUIRE(std::string{received.data(), 3} == "abc");
 
    // More parts than one gathered write can carry.
-   std::array<std::string, 80>           storage{};
-   std::array<std::span<char const>, 80> many{};
+   constexpr std::size_t                         PART_COUNT    = 80;
+   constexpr std::size_t                         PART_BYTES    = 16;
+   constexpr std::size_t                         ALPHABET_SIZE = 26;
+   std::array<std::string, PART_COUNT>           storage{};
+   std::array<std::span<char const>, PART_COUNT> many{};
    for (std::size_t i = 0; i < storage.size(); ++i) {
-      storage[i] = std::string(16, static_cast<char>('a' + (i % 26)));
-      many[i]    = storage[i];
+      storage.at(i) = std::string(PART_BYTES, static_cast<char>('a' + (i % ALPHABET_SIZE)));
+      many.at(i)    = storage.at(i);
    }
    auto        write_many = transport->WriteMany(many);
    std::size_t total      = 0;
-   while (total < 80 * 16) {
+   while (total < PART_COUNT * PART_BYTES) {
       auto const got = recv(pair.client_, received.data(), static_cast<int>(received.size()), 0);
       REQUIRE(got > 0);
       total += static_cast<std::size_t>(got);
@@ -2617,8 +2791,9 @@ TEST_CASE("WriteMany handles empty and oversized part lists", "[coverage][core]"
 }
 
 TEST_CASE("SocketPlatform drains a filled wake queue", "[coverage][core]") {
+   constexpr int             WAKE_BURST = 600;
    transport::SocketPlatform platform;
-   for (int i = 0; i < 600; ++i) {
+   for (int i = 0; i < WAKE_BURST; ++i) {
       platform.Wake();
    }
    REQUIRE_NOTHROW(platform.DrainWake());
@@ -2640,7 +2815,7 @@ TEST_CASE("HttpClient closes excess idle connections per origin", "[coverage][cl
       std::unique_lock lock{mutex};
       ++arrived;
       cv.notify_all();
-      cv.wait_for(lock, std::chrono::seconds(5), [&] {
+      cv.wait_for(lock, WAIT_BUDGET, [&] {
          return arrived >= 2;
       });
       return transport::HttpResponse::Text(transport::Status::OK, "ok");
@@ -2656,11 +2831,12 @@ TEST_CASE("HttpClient closes excess idle connections per origin", "[coverage][cl
    auto const            url =
      transport::Url::Parse("http://127.0.0.1:" + std::to_string(server->Port()) + "/");
 
-   std::string        bodies[2];
-   std::exception_ptr errors[2];
-   std::thread        workers[2];
-   for (int i = 0; i < 2; ++i) {
-      workers[i] = std::thread{[&, i] {
+   constexpr std::size_t                        WORKER_COUNT = 2;
+   std::array<std::string, WORKER_COUNT>        bodies{};
+   std::array<std::exception_ptr, WORKER_COUNT> errors{};
+   std::array<std::thread, WORKER_COUNT>        workers{};
+   for (std::size_t i = 0; i < WORKER_COUNT; ++i) {
+      workers.at(i) = std::thread{[&, i] {
          // Catch assertions are not thread-safe, so the worker only waits on the promise.
          auto       response = client.Get(url);
          auto const deadline = std::chrono::steady_clock::now() + 5s;
@@ -2669,11 +2845,11 @@ TEST_CASE("HttpClient closes excess idle connections per origin", "[coverage][cl
          }
 
          if (!response.Done()) {
-            errors[i] = std::make_exception_ptr(std::runtime_error("request timed out"));
+            errors.at(i) = std::make_exception_ptr(std::runtime_error("request timed out"));
          } else if (response.Rejected()) {
-            errors[i] = response.Exception();
+            errors.at(i) = response.Exception();
          } else {
-            bodies[i] = response.Value().body_;
+            bodies.at(i) = response.Value().body_;
          }
       }};
    }
@@ -2685,8 +2861,8 @@ TEST_CASE("HttpClient closes excess idle connections per origin", "[coverage][cl
          std::rethrow_exception(error);
       }
    }
-   REQUIRE(bodies[0] == "ok");
-   REQUIRE(bodies[1] == "ok");
+   REQUIRE(bodies.at(0) == "ok");
+   REQUIRE(bodies.at(1) == "ok");
    client.Stop();
 }
 
@@ -2710,7 +2886,8 @@ TEST_CASE("ReadStream completes upgrade requests from the head alone", "[coverag
 }
 
 TEST_CASE("Query decoding classifies every ASCII character", "[coverage][misc]") {
-   for (int code = 0; code < 128; ++code) {
+   constexpr int ASCII_CODE_COUNT = 128;
+   for (int code = 0; code < ASCII_CODE_COUNT; ++code) {
       auto const character = static_cast<char>(code);
       static_cast<void>(transport::PercentDecode(std::string{'%', character, '0'}, false));
       static_cast<void>(transport::PercentDecode(std::string{'%', '0', character}, false));
@@ -2747,7 +2924,7 @@ TEST_CASE("Compression inspects unrelated headers before content type", "[covera
    }
    transport::HttpResponse response{};
    response.status_ = transport::Status::OK;
-   response.body_   = std::string(4096, 'x');
+   response.body_   = std::string(IO_CHUNK_BYTES, 'x');
    response.SetHeader("X-Custom", "value");
    auto const applied =
      transport::ApplyCompression(response, "gzip, br", transport::CompressionPolicy::Default());
@@ -2811,7 +2988,7 @@ TEST_CASE("Keep-alive defaults cover non-HTTP/1.x version numbers", "[coverage][
    response.minor_ = 0;
    REQUIRE(response.WantsKeepAlive());
    response.major_ = 0;
-   response.minor_ = 9;
+   response.minor_ = UNSUPPORTED_MINOR;
    REQUIRE_FALSE(response.WantsKeepAlive());
 
    transport::HttpRequest request{};
@@ -2819,11 +2996,12 @@ TEST_CASE("Keep-alive defaults cover non-HTTP/1.x version numbers", "[coverage][
    request.minor_ = 0;
    REQUIRE(request.WantsKeepAlive());
    request.major_ = 0;
-   request.minor_ = 9;
+   request.minor_ = UNSUPPORTED_MINOR;
    REQUIRE_FALSE(request.WantsKeepAlive());
 
    transport::HttpRequest unknown_numeric{};
-   unknown_numeric.method_ = static_cast<transport::Method>(999);
+   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): testing an unknown value.
+   unknown_numeric.method_ = static_cast<transport::Method>(UNKNOWN_METHOD_VALUE);
    unknown_numeric.target_ = "/";
    REQUIRE_THROWS_AS(transport::SerializeHttpRequest(unknown_numeric), std::invalid_argument);
 }
@@ -2846,7 +3024,7 @@ TEST_CASE(
       REQUIRE_THROWS_AS(parser.Feed(std::span<char const>{wire}), transport::TransportError);
    }
    {
-      limits.header_bytes_ = 1024;
+      limits.header_bytes_ = KIB_BYTES;
       limits.body_bytes_   = 4;
       transport::HttpResponseParser parser{limits, false};
       auto const wire = std::string{"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabcdefghijklmnop"};
@@ -2873,7 +3051,7 @@ TEST_CASE(
       REQUIRE_THROWS_AS(parser.Feed(std::span<char const>{wire}), transport::TransportError);
    }
    {
-      limits.header_bytes_ = 1024;
+      limits.header_bytes_ = KIB_BYTES;
       limits.body_bytes_   = 4;
       transport::HttpRequestParser parser{limits};
       auto const                   wire =
@@ -2889,6 +3067,7 @@ TEST_CASE("OpenSSL transport wraps raw peers and ignores repeated stops", "[cove
      transport::OpenSslServerConfig{
        .certificate_chain_file_ = files.cert1_.string(),
        .private_key_file_       = files.key1_.string(),
+       .alpn_protocols_         = {"http/1.1"},
      }
    );
    auto const client_engine =
@@ -2936,7 +3115,13 @@ TEST_CASE("OpenSSL transport wraps raw peers and ignores repeated stops", "[cove
    std::exception_ptr                     client_error{};
    try {
       auto wrapping = client_engine->Wrap(
-        transport::ClientTlsParams{.server_name_ = "localhost"}, inner, limits, timeouts
+        transport::ClientTlsParams{
+          .server_name_    = "localhost",
+          .alpn_protocols_ = {"http/1.1"},
+        },
+        inner,
+        limits,
+        timeouts
       );
       auto secured     = ValueOf(wrapping);
       client_transport = std::move(secured.transport_);
@@ -2952,6 +3137,8 @@ TEST_CASE("OpenSSL transport wraps raw peers and ignores repeated stops", "[cove
    }
    REQUIRE(server_transport);
    REQUIRE(client_transport);
+   REQUIRE(server_transport->NegotiatedProtocol() == "http/1.1");
+   REQUIRE(client_transport->NegotiatedProtocol() == "http/1.1");
 
    auto const send_text =
      [](std::shared_ptr<transport::ITransport> const& transport, std::string_view text) {
@@ -3011,3 +3198,265 @@ TEST_CASE("StaticFiles accepts an empty index and the lookup overload", "[covera
    request.target_         = "/index.html";
    REQUIRE(serve_lookup(request).body_ == "<html>");
 }
+TEST_CASE(
+  "WebSocketStream enforces per-message limits on both frame types",
+  "[coverage][websocket]"
+) {
+   auto const              gate = std::make_shared<CVPromise>();
+   transport::ServerConfig config{};
+   config.port_                = 0;
+   config.require_same_origin_ = false;
+   auto server                 = transport::Server::Create(config);
+   server->OnUpgrade([gate](
+                       transport::Server::Request const&       request,
+                       std::shared_ptr<transport::AsyncSocket> socket
+                     ) {
+      return StopUpgradeAfterGate(std::move(socket), request.Raw(), std::move(gate));
+   });
+   auto const        running = server->Run();
+   ServerGuard const guard{*server, running};
+
+   Pool<true, 2>              pool{"ws message limits"};
+   transport::SocketReadiness readiness{pool};
+   auto                       dial =
+     transport::TcpConnector::Connect(readiness, "127.0.0.1", server->Port(), DIAL_BUDGET);
+   auto const handle = ValueOf(dial);
+   auto       socket = transport::AsyncSocket::Adopt(readiness, handle);
+
+   auto limits              = transport::Limits::Default();
+   limits.ws_message_bytes_ = 4;
+   auto connecting          = transport::WebSocketStream::Connect(
+     socket, "127.0.0.1", "/ws", {}, limits, transport::Timeouts::Default(), false
+   );
+   auto stream = ValueOf(connecting);
+   REQUIRE(stream);
+
+   auto oversized_text = stream->WriteText("12345");
+   REQUIRE(RejectionText(oversized_text) == "WebSocket message exceeds limit");
+   auto oversized_binary = stream->WriteBinary("12345");
+   REQUIRE(RejectionText(oversized_binary) == "WebSocket message exceeds limit");
+
+   auto at_limit_text = stream->WriteText("1234");
+   ValueOf(at_limit_text);
+   auto at_limit_binary = stream->WriteBinary("1234");
+   ValueOf(at_limit_binary);
+
+   stream->Stop();
+   gate->Notify();
+}
+
+TEST_CASE("WebSocketStream treats zero limits as defaults", "[coverage][websocket]") {
+   auto const              gate = std::make_shared<CVPromise>();
+   transport::ServerConfig config{};
+   config.port_                = 0;
+   config.require_same_origin_ = false;
+   auto server                 = transport::Server::Create(config);
+   server->OnUpgrade([gate](
+                       transport::Server::Request const&       request,
+                       std::shared_ptr<transport::AsyncSocket> socket
+                     ) {
+      return StopUpgradeAfterGate(std::move(socket), request.Raw(), std::move(gate));
+   });
+   auto const        running = server->Run();
+   ServerGuard const guard{*server, running};
+
+   Pool<true, 2>              pool{"ws zero limits"};
+   transport::SocketReadiness readiness{pool};
+   auto                       dial =
+     transport::TcpConnector::Connect(readiness, "127.0.0.1", server->Port(), DIAL_BUDGET);
+   auto const handle        = ValueOf(dial);
+   auto       socket        = transport::AsyncSocket::Adopt(readiness, handle);
+   auto       limits        = transport::Limits::Default();
+   limits.ws_message_bytes_ = 0;
+   limits.ws_output_bytes_  = 0;
+   auto connecting          = transport::WebSocketStream::Connect(
+     socket, "127.0.0.1", "/ws", {}, limits, transport::Timeouts::Default(), false
+   );
+   auto stream = ValueOf(connecting);
+   REQUIRE(stream);
+
+   auto text = stream->WriteText("1234");
+   ValueOf(text);
+   auto binary = stream->WriteBinary("1234");
+   ValueOf(binary);
+
+   stream->Stop();
+   gate->Notify();
+}
+
+TEST_CASE("WebSocketStream coalesces queued output frames", "[coverage][websocket]") {
+   auto const              gate = std::make_shared<CVPromise>();
+   transport::ServerConfig config{};
+   config.port_                = 0;
+   config.require_same_origin_ = false;
+   auto server                 = transport::Server::Create(config);
+   server->OnUpgrade([gate](
+                       transport::Server::Request const&       request,
+                       std::shared_ptr<transport::AsyncSocket> socket
+                     ) {
+      return DrainUpgradeAfterGate(
+        std::move(socket), request.Raw(), std::move(gate), COALESCE_MESSAGES
+      );
+   });
+   auto const        running = server->Run();
+   ServerGuard const guard{*server, running};
+
+   Pool<true, 2>              pool{"ws coalesce"};
+   transport::SocketReadiness readiness{pool};
+   auto                       dial =
+     transport::TcpConnector::Connect(readiness, "127.0.0.1", server->Port(), DIAL_BUDGET);
+   auto const handle = ValueOf(dial);
+#ifdef _WIN32
+   int const small_send = 4096;
+   setsockopt(
+     handle,
+     SOL_SOCKET,
+     SO_SNDBUF,
+     reinterpret_cast<char const*>(  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+       &small_send
+     ),
+     sizeof(small_send)
+   );
+#else
+   int const small_send = 4096;
+   setsockopt(handle, SOL_SOCKET, SO_SNDBUF, &small_send, sizeof(small_send));
+#endif
+   auto socket     = transport::AsyncSocket::Adopt(readiness, handle);
+   auto connecting = transport::WebSocketStream::Connect(
+     socket,
+     "127.0.0.1",
+     "/ws",
+     {},
+     transport::Limits::Default(),
+     transport::Timeouts::Default(),
+     false
+   );
+   auto stream = ValueOf(connecting);
+   REQUIRE(stream);
+
+   std::vector<Promise<void>> writes{};
+   writes.reserve(COALESCE_MESSAGES);
+   constexpr std::size_t COALESCE_LARGE_BYTES = 200000;
+   writes.push_back(stream->WriteText(std::string(COALESCE_LARGE_BYTES, 'a')));
+   for (int i = 0; i < COALESCE_MESSAGES - 1; ++i) {
+      writes.push_back(stream->WriteText("m" + std::to_string(i)));
+   }
+   gate->Notify();
+   for (auto& write : writes) {
+      ValueOf(write);
+   }
+   stream->Stop();
+}
+
+TEST_CASE(
+  "WebSocketStream surfaces protocol callback failures on read and write",
+  "[coverage][websocket]"
+) {
+   auto const              gate = std::make_shared<CVPromise>();
+   transport::ServerConfig config{};
+   config.port_                = 0;
+   config.require_same_origin_ = false;
+   auto server                 = transport::Server::Create(config);
+   server->OnUpgrade([gate](
+                       transport::Server::Request const&       request,
+                       std::shared_ptr<transport::AsyncSocket> socket
+                     ) {
+      return SendMalformedFrameAfterGate(std::move(socket), request.Raw(), std::move(gate));
+   });
+   auto const        running = server->Run();
+   ServerGuard const guard{*server, running};
+
+   Pool<true, 2>              pool{"ws callback failure"};
+   transport::SocketReadiness readiness{pool};
+   auto                       dial =
+     transport::TcpConnector::Connect(readiness, "127.0.0.1", server->Port(), DIAL_BUDGET);
+   auto const handle     = ValueOf(dial);
+   auto       socket     = transport::AsyncSocket::Adopt(readiness, handle);
+   auto       connecting = transport::WebSocketStream::Connect(
+     socket,
+     "127.0.0.1",
+     "/ws",
+     {},
+     transport::Limits::Default(),
+     transport::Timeouts::Default(),
+     true
+   );
+   auto stream = ValueOf(connecting);
+   REQUIRE(stream);
+
+   auto read = stream->Read();
+   REQUIRE(RejectionText(read).find("Invalid compressed") != std::string::npos);
+
+   auto write_text = stream->WriteText("hello");
+   REQUIRE_FALSE(RejectionText(write_text).empty());
+   auto write_binary = stream->WriteBinary("hello");
+   REQUIRE_FALSE(RejectionText(write_binary).empty());
+
+   stream->Stop();
+   gate->Notify();
+}
+
+TEST_CASE(
+  "Streaming upgrade is shed when the in-flight budget is exhausted",
+  "[coverage][streaming]"
+) {
+   transport::ServerConfig config{};
+   config.port_                   = 0;
+   config.allowed_hosts_          = {"localhost"};
+   config.require_same_origin_    = false;
+   config.max_in_flight_requests_ = 1;
+   auto server                    = transport::Server::Create(config);
+   server->OnRequest([](transport::Server::Request const&, transport::RequestStream&) {
+      std::this_thread::sleep_for(PAUSE_250MS);
+      return Promise<transport::HttpResponse>::Resolve(
+        transport::HttpResponse::Text(transport::Status::OK, "stream")
+      );
+   });
+   server->OnUpgrade(
+     [](transport::Server::Request const&, std::shared_ptr<transport::AsyncSocket> socket) {
+        return StopUpgradedSocket(std::move(socket));
+     }
+   );
+   auto const        running = server->Run();
+   ServerGuard const guard{*server, running};
+
+   RawConnection first{server->Port()};
+   first.Send(
+     "GET /slow HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+   );
+   std::this_thread::sleep_for(PAUSE_80MS);
+
+   RawConnection upgrade{server->Port()};
+   upgrade.Send(
+     "GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+     "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+   );
+   auto const busy = upgrade.ReadResponse();
+   REQUIRE(busy.starts_with("HTTP/1.1 503"));
+   REQUIRE(busy.find("Retry-After: 1") != std::string::npos);
+
+   auto const slow = first.ReadResponse();
+   REQUIRE(slow.starts_with("HTTP/1.1 200"));
+}
+
+#if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
+TEST_CASE("OpenSSL transport without session reports no ALPN protocol", "[coverage][tls]") {
+   Pool<true, 2>              pool{"gap raw tls null"};
+   transport::SocketReadiness readiness{pool};
+   Pair                       pair;
+   auto const                 limits   = transport::Limits::Default();
+   auto                       timeouts = transport::Timeouts::Default();
+   timeouts.header_                    = transport::Duration::zero();
+
+   auto inner     = transport::PlainTransport::Adopt(readiness, pair.client_, limits, timeouts);
+   pair.client_   = transport::SocketPlatform::INVALID;
+   auto transport = std::make_shared<transport::detail::OpenSslTransport>(
+     nullptr, inner->RetainReadiness(), inner->Handle(), inner, limits, timeouts
+   );
+   REQUIRE(transport->NegotiatedProtocol().empty());
+   transport->Stop();
+   transport->Stop();
+   REQUIRE(transport->Stopped());
+   transport.reset();
+}
+#endif

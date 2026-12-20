@@ -34,13 +34,146 @@ SOFTWARE.
 
 #   include <algorithm>
 #   include <array>
+#   include <bit>
 #   include <cerrno>
 #   include <chrono>
 #   include <climits>
+#   include <cstdint>
 #   include <cstdio>
 #   include <cstring>
 #   include <system_error>
 #   include <utility>
+
+namespace {
+
+constexpr std::size_t OPENSSL_ERROR_BUFFER_SIZE = 256;
+
+transport::NativeSocket
+BioSocket(BIO* bio) {
+   return static_cast<transport::NativeSocket>(std::bit_cast<std::uintptr_t>(BIO_get_data(bio)));
+}
+
+int
+BioRead(BIO* bio, char* out, int out_length) {
+   if (out == nullptr || out_length <= 0) {
+      return 0;
+   }
+
+   BIO_clear_retry_flags(bio);
+   auto const received = transport::SocketPlatform::Receive(
+     BioSocket(bio), std::span<char>{out, static_cast<std::size_t>(out_length)}
+   );
+   if (received >= 0) {
+      return received;
+   }
+
+   int const error = transport::SocketPlatform::LastError();
+   if (transport::SocketPlatform::WouldBlock(error)) {
+      BIO_set_retry_read(bio);
+   }
+
+   return -1;
+}
+
+int
+BioWrite(BIO* bio, char const* data, int length) {
+   if (data == nullptr || length <= 0) {
+      return 0;
+   }
+
+   BIO_clear_retry_flags(bio);
+   auto const sent = transport::SocketPlatform::Send(
+     BioSocket(bio), std::span<char const>{data, static_cast<std::size_t>(length)}
+   );
+   if (sent >= 0) {
+      return sent;
+   }
+
+   int const error = transport::SocketPlatform::LastError();
+   if (transport::SocketPlatform::WouldBlock(error)) {
+      BIO_set_retry_write(bio);
+   }
+
+   return -1;
+}
+
+long
+BioCtrl(BIO* /*bio*/, int command, long /*number*/, void* /*pointer*/) {
+   switch (command) {
+      case BIO_CTRL_FLUSH:
+      case BIO_CTRL_DUP:
+         return 1;
+      case BIO_CTRL_GET_CLOSE:
+      case BIO_CTRL_SET_CLOSE:
+      default:
+         return BIO_NOCLOSE;
+   }
+}
+
+int
+BioCreate(BIO* bio) {
+   BIO_set_init(bio, 1);
+   BIO_set_data(bio, nullptr);
+   BIO_set_shutdown(bio, BIO_NOCLOSE);
+   return 1;
+}
+
+int
+BioDestroy(BIO* bio) {
+   if (bio != nullptr) {
+      BIO_set_init(bio, 0);
+   }
+
+   return 1;
+}
+
+BIO_METHOD*
+SocketBioMethod() {
+   static BIO_METHOD* const METHOD = []() -> BIO_METHOD* {
+      int const index = BIO_get_new_index();
+      if (index < 0) {
+         return nullptr;
+      }
+
+      BIO_METHOD* created = BIO_meth_new(index | BIO_TYPE_SOURCE_SINK, "jspronet socket");
+      if (created == nullptr) {
+         return nullptr;
+      }
+
+      if (
+        BIO_meth_set_write(created, BioWrite) != 1 || BIO_meth_set_read(created, BioRead) != 1
+        || BIO_meth_set_ctrl(created, BioCtrl) != 1 || BIO_meth_set_create(created, BioCreate) != 1
+        || BIO_meth_set_destroy(created, BioDestroy) != 1
+      ) {
+         BIO_meth_free(created);
+         return nullptr;
+      }
+
+      return created;
+   }();
+
+   return METHOD;
+}
+
+}  // namespace
+
+extern "C" BIO*
+jspronet_openssl_socket_bio(transport::NativeSocket socket) {
+   BIO_METHOD* method = SocketBioMethod();
+   if (method == nullptr) {
+      return nullptr;
+   }
+
+   BIO* bio = BIO_new(method);
+   if (bio == nullptr) {
+      return nullptr;
+   }
+
+   BIO_set_data(bio, std::bit_cast<void*>(static_cast<std::uintptr_t>(socket)));
+   BIO_set_init(bio, 1);
+   BIO_set_shutdown(bio, BIO_NOCLOSE);
+   return bio;
+}
 
 namespace transport::detail {
 namespace {
@@ -80,7 +213,7 @@ OpenSslError() {
       return "no OpenSSL error detail";
    }
 
-   std::array<char, 256> buffer{};
+   std::array<char, OPENSSL_ERROR_BUFFER_SIZE> buffer{};
    ERR_error_string_n(code, buffer.data(), buffer.size());
    return buffer.data();
 }
@@ -159,7 +292,7 @@ OpenSslTransport::~OpenSslTransport() {
    // With an inner transport the descriptor belongs to it and is closed when `inner_` is released;
    // otherwise this transport owns the accepted socket.
    if (!inner_) {
-      SocketPlatform::Close(socket_);
+      transport::SocketPlatform::Close(socket_);
    }
 }
 
@@ -176,7 +309,8 @@ OpenSslTransport::NegotiatedProtocol() const noexcept {
       return {};
    }
 
-   return std::string_view{reinterpret_cast<char const*>(data), length};
+   auto const address = std::bit_cast<std::uintptr_t>(data);
+   return std::string_view{std::bit_cast<char const*>(address), length};
 }
 
 void
@@ -241,11 +375,12 @@ OpenSslTransport::ReadImpl(std::shared_ptr<OpenSslTransport> self, std::span<cha
             throw TransportError{ErrorCode::STOPPED, "Socket is stopped"};
          }
 
-         if (self->read_deadline_ && self->readiness_.Now() >= *self->read_deadline_) {
+         auto const read_deadline = self->read_deadline_;
+         if (read_deadline.has_value() && self->readiness_.Now() >= read_deadline.value()) {
             throw TransportError{ErrorCode::TIMEOUT, "Read exceeded its deadline"};
          }
 
-         deadline = WaitDeadline(self->readiness_, self->read_deadline_, self->timeouts_.header_);
+         deadline = WaitDeadline(self->readiness_, read_deadline, self->timeouts_.header_);
 
          ERR_clear_error();
 
@@ -263,10 +398,9 @@ OpenSslTransport::ReadImpl(std::shared_ptr<OpenSslTransport> self, std::span<cha
             want_read = true;
          } else if (error == SSL_ERROR_WANT_WRITE) {
             want_write = true;
-         } else if (error == SSL_ERROR_ZERO_RETURN) {
+         } else if (error == SSL_ERROR_ZERO_RETURN || (error == SSL_ERROR_SYSCALL && result == 0)) {
+            // Clean close_notify or peer closed the transport without one.
             eof = true;
-         } else if (error == SSL_ERROR_SYSCALL && result == 0) {
-            eof = true;  // peer closed the transport without close_notify
          } else {
             ThrowSslError(error, "TLS read failed");
          }
@@ -310,7 +444,8 @@ OpenSslTransport::WriteImpl(std::shared_ptr<OpenSslTransport> self, std::string 
            std::min<std::size_t>(data.size() - offset, static_cast<std::size_t>(INT_MAX))
          );
 
-         int const result = SSL_write(self->ssl_, data.data() + offset, remaining);
+         int const result =
+           SSL_write(self->ssl_, std::span<char const>{data}.subspan(offset).data(), remaining);
          if (result > 0) {
             offset += static_cast<std::size_t>(result);
             continue;

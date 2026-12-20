@@ -135,6 +135,8 @@ public:
    HttpRequestParser(HttpRequestParser const&) = delete;
    /** @brief Parsers cannot be copy-assigned. */
    HttpRequestParser& operator=(HttpRequestParser const&) = delete;
+   HttpRequestParser(HttpRequestParser&&)                 = delete;
+   HttpRequestParser& operator=(HttpRequestParser&&)      = delete;
 
    /**
     * @brief Parse input until the request is complete or the input is exhausted.

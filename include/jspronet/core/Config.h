@@ -32,6 +32,48 @@ namespace transport {
 /** @brief Wall-clock duration used by every timeout in the library. */
 using Duration = std::chrono::milliseconds;
 
+/** @brief Named sizes and deadlines used by the default connection settings. */
+namespace config_defaults {
+
+constexpr std::size_t KIB = 1024;
+constexpr std::size_t MIB = KIB * 1024;
+
+constexpr std::size_t HEADER_LIMIT_BYTES     = 8 * KIB;
+constexpr std::size_t BODY_LIMIT_BYTES       = MIB;
+constexpr std::size_t TRAILER_LIMIT_BYTES    = 8 * KIB;
+constexpr std::size_t WS_MESSAGE_LIMIT_BYTES = 16 * MIB;
+constexpr std::size_t WS_OUTPUT_LIMIT_BYTES  = 2 * MIB;
+constexpr std::size_t READ_BUFFER_BYTES      = 16 * KIB;
+
+constexpr std::size_t LOCAL_BODY_LIMIT_BYTES       = 256 * KIB;
+constexpr std::size_t LOCAL_TRAILER_LIMIT_BYTES    = 4 * KIB;
+constexpr std::size_t LOCAL_WS_MESSAGE_LIMIT_BYTES = 4 * MIB;
+constexpr std::size_t LOCAL_WS_OUTPUT_LIMIT_BYTES  = MIB;
+constexpr std::size_t LOCAL_READ_BUFFER_BYTES      = 8 * KIB;
+
+constexpr Duration HEADER_TIMEOUT{10'000};
+constexpr Duration BODY_TIMEOUT{30'000};
+constexpr Duration WRITE_STALL_TIMEOUT{30'000};
+constexpr Duration IDLE_TIMEOUT{60'000};
+constexpr Duration REQUEST_TIMEOUT{120'000};
+
+constexpr Duration RELAXED_HEADER_TIMEOUT{100'000};
+constexpr Duration RELAXED_BODY_TIMEOUT{300'000};
+constexpr Duration RELAXED_WRITE_STALL_TIMEOUT{300'000};
+constexpr Duration RELAXED_IDLE_TIMEOUT{600'000};
+constexpr Duration RELAXED_REQUEST_TIMEOUT{1'200'000};
+
+constexpr std::size_t MAX_CONNECTIONS          = 10'000;
+constexpr std::size_t MAX_CONNECTIONS_PER_PEER = 100;
+constexpr Duration    ACCEPT_BACKOFF_CEILING{1'000};
+constexpr Duration    ACCEPT_BACKOFF_INITIAL{5};
+constexpr std::size_t MAX_PENDING_REFUSALS = 256;
+
+}  // namespace config_defaults
+
+/** @brief Default budget for one TCP connect attempt. */
+inline constexpr Duration DEFAULT_CONNECT_TIMEOUT{30'000};
+
 /**
  * @brief Size limits applied to one connection.
  *
@@ -40,17 +82,17 @@ using Duration = std::chrono::milliseconds;
  */
 struct Limits {
    /** @brief Largest request line plus header block, in bytes. */
-   std::size_t header_bytes_{8 * 1024};
+   std::size_t header_bytes_{config_defaults::HEADER_LIMIT_BYTES};
    /** @brief Largest request body, in bytes. Bodies beyond this are rejected, not truncated. */
-   std::size_t body_bytes_{1024 * 1024};
+   std::size_t body_bytes_{config_defaults::BODY_LIMIT_BYTES};
    /** @brief Largest trailer block, in bytes. */
-   std::size_t trailer_bytes_{8 * 1024};
+   std::size_t trailer_bytes_{config_defaults::TRAILER_LIMIT_BYTES};
    /** @brief Largest incoming WebSocket message, in bytes. */
-   std::size_t ws_message_bytes_{16 * 1024 * 1024};
+   std::size_t ws_message_bytes_{config_defaults::WS_MESSAGE_LIMIT_BYTES};
    /** @brief Largest amount of queued plus in-flight WebSocket output, in bytes. */
-   std::size_t ws_output_bytes_{2 * 1024 * 1024};
+   std::size_t ws_output_bytes_{config_defaults::WS_OUTPUT_LIMIT_BYTES};
    /** @brief Capacity of the buffer handed to each socket read, in bytes. */
-   std::size_t read_buffer_bytes_{16 * 1024};
+   std::size_t read_buffer_bytes_{config_defaults::READ_BUFFER_BYTES};
 
    /**
     * @brief The limits this library shipped with before they became configurable.
@@ -66,12 +108,12 @@ struct Limits {
     */
    [[nodiscard]] static constexpr Limits Local() noexcept {
       return Limits{
-        .header_bytes_      = 8 * 1024,
-        .body_bytes_        = 256 * 1024,
-        .trailer_bytes_     = 4 * 1024,
-        .ws_message_bytes_  = 4 * 1024 * 1024,
-        .ws_output_bytes_   = 1024 * 1024,
-        .read_buffer_bytes_ = 8 * 1024,
+        .header_bytes_      = config_defaults::HEADER_LIMIT_BYTES,
+        .body_bytes_        = config_defaults::LOCAL_BODY_LIMIT_BYTES,
+        .trailer_bytes_     = config_defaults::LOCAL_TRAILER_LIMIT_BYTES,
+        .ws_message_bytes_  = config_defaults::LOCAL_WS_MESSAGE_LIMIT_BYTES,
+        .ws_output_bytes_   = config_defaults::LOCAL_WS_OUTPUT_LIMIT_BYTES,
+        .read_buffer_bytes_ = config_defaults::LOCAL_READ_BUFFER_BYTES,
       };
    }
 };
@@ -84,15 +126,15 @@ struct Limits {
  */
 struct Timeouts {
    /** @brief Deadline for the request line and header block, per request. */
-   Duration header_{10'000};
+   Duration header_{config_defaults::HEADER_TIMEOUT};
    /** @brief Deadline for reading a request body once its headers arrived. */
-   Duration body_{30'000};
+   Duration body_{config_defaults::BODY_TIMEOUT};
    /** @brief Deadline for a write that makes no progress. */
-   Duration write_stall_{30'000};
+   Duration write_stall_{config_defaults::WRITE_STALL_TIMEOUT};
    /** @brief How long an idle keep-alive connection may stay open between requests. */
-   Duration idle_{60'000};
+   Duration idle_{config_defaults::IDLE_TIMEOUT};
    /** @brief Overall deadline for one request/response exchange. */
-   Duration request_{120'000};
+   Duration request_{config_defaults::REQUEST_TIMEOUT};
 
    /**
     * @brief The defaults.
@@ -108,11 +150,11 @@ struct Timeouts {
     */
    [[nodiscard]] static constexpr Timeouts Relaxed() noexcept {
       return Timeouts{
-        .header_      = Duration{100'000},
-        .body_        = Duration{300'000},
-        .write_stall_ = Duration{300'000},
-        .idle_        = Duration{600'000},
-        .request_     = Duration{1'200'000},
+        .header_      = config_defaults::RELAXED_HEADER_TIMEOUT,
+        .body_        = config_defaults::RELAXED_BODY_TIMEOUT,
+        .write_stall_ = config_defaults::RELAXED_WRITE_STALL_TIMEOUT,
+        .idle_        = config_defaults::RELAXED_IDLE_TIMEOUT,
+        .request_     = config_defaults::RELAXED_REQUEST_TIMEOUT,
       };
    }
 };
@@ -122,13 +164,13 @@ struct Timeouts {
  */
 struct ConnectionPolicy {
    /** @brief Maximum simultaneous connections; further accepts are closed or answered with 503. */
-   std::size_t max_connections_{10'000};
+   std::size_t max_connections_{config_defaults::MAX_CONNECTIONS};
    /** @brief Maximum simultaneous connections from one peer address. */
-   std::size_t max_per_peer_{100};
+   std::size_t max_per_peer_{config_defaults::MAX_CONNECTIONS_PER_PEER};
    /** @brief Longest back-off after the listener reports `EMFILE`/`ENFILE`; must be positive. */
-   Duration accept_backoff_{1'000};
+   Duration accept_backoff_{config_defaults::ACCEPT_BACKOFF_CEILING};
    /** @brief First back-off after the listener reports exhaustion; doubles up to the ceiling. */
-   Duration accept_backoff_initial_{5};
+   Duration accept_backoff_initial_{config_defaults::ACCEPT_BACKOFF_INITIAL};
    /** @brief Answer an over-limit connection with 503 instead of closing it immediately. */
    bool shed_with_503_{true};
    /**
@@ -138,7 +180,7 @@ struct ConnectionPolicy {
     * sessions alive outside `max_connections_`. Beyond this many, excess connections are closed
     * without a response. Zero means unlimited.
     */
-   std::size_t max_pending_refusals_{256};
+   std::size_t max_pending_refusals_{config_defaults::MAX_PENDING_REFUSALS};
    /** @brief Reuse a connection for the next request when the peer allows it. */
    bool keep_alive_{true};
 

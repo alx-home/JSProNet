@@ -27,9 +27,15 @@ SOFTWARE.
 #include <algorithm>
 #include <stdexcept>
 #include <string_view>
+#include <cstddef>
 
 namespace transport {
 namespace {
+
+constexpr unsigned char SPACE_CHAR         = 0x20;
+constexpr unsigned char DELETE_CHAR        = 0x7f;
+constexpr std::size_t   HTTP_LINE_OVERHEAD = 8;
+constexpr std::size_t   CRLF_BYTES         = 2;
 
 bool
 BodyMethod(Method method) noexcept {
@@ -79,7 +85,7 @@ RequireValidTarget(std::string_view target) {
    }
 
    for (char const value : target) {
-      if (static_cast<unsigned char>(value) <= 0x20 || value == 0x7f) {
+      if (static_cast<unsigned char>(value) <= SPACE_CHAR || value == DELETE_CHAR) {
          throw std::invalid_argument("Invalid HTTP request target");
       }
    }
@@ -118,7 +124,8 @@ SerializeHttpRequest(HttpRequest const& request, bool include_content_length) no
    auto const method = MethodToken(request);
    RequireValidTarget(request.target_);
 
-   std::size_t size = method.size() + 1 + request.target_.size() + 1 + 8 + 2;
+   std::size_t size =
+     method.size() + 1 + request.target_.size() + 1 + HTTP_LINE_OVERHEAD + CRLF_BYTES;
    size += HeaderSize(request);
 
    auto const add_length  = NeedsContentLength(request, include_content_length);

@@ -53,6 +53,8 @@ public:
 
    IIoBackend(IIoBackend const&)            = delete;
    IIoBackend& operator=(IIoBackend const&) = delete;
+   IIoBackend(IIoBackend&&)                 = delete;
+   IIoBackend& operator=(IIoBackend&&)      = delete;
 
 protected:
    /**
@@ -141,9 +143,6 @@ public:
  * @throws std::system_error if `epoll_create1`, `epoll_ctl` or the wake socket fails.
  */
 [[nodiscard]] std::shared_ptr<IIoBackend> MakeEpollBackend() noexcept(false);
-#   define JSPRONET_HAS_EPOLL 1
-#else
-#   define JSPRONET_HAS_EPOLL 0
 #endif
 
 /**

@@ -39,6 +39,11 @@ SOFTWARE.
 namespace transport {
 
 struct SchannelClientTlsEngine::Impl {
+   Impl()                                                         = default;
+   Impl(Impl const&)                                              = delete;
+   Impl& operator=(Impl const&)                                   = delete;
+   Impl(Impl&&)                                                   = delete;
+   Impl&                                        operator=(Impl&&) = delete;
    std::shared_ptr<detail::SchannelCredentials> credentials_{};
    HCERTSTORE                                   trusted_roots_{nullptr};
    bool                                         verify_peer_{true};

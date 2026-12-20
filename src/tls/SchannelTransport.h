@@ -62,6 +62,8 @@ struct SchannelCredentials {
    SchannelCredentials()                                      = default;
    SchannelCredentials(SchannelCredentials const&)            = delete;
    SchannelCredentials& operator=(SchannelCredentials const&) = delete;
+   SchannelCredentials(SchannelCredentials&&)                 = delete;
+   SchannelCredentials& operator=(SchannelCredentials&&)      = delete;
    ~SchannelCredentials();
 
    /*
@@ -139,6 +141,8 @@ public:
    SchannelContext()                                  = default;
    SchannelContext(SchannelContext const&)            = delete;
    SchannelContext& operator=(SchannelContext const&) = delete;
+   SchannelContext(SchannelContext&&)                 = delete;
+   SchannelContext& operator=(SchannelContext&&)      = delete;
    ~SchannelContext();
 
    CtxtHandle                handle_{};
@@ -165,6 +169,8 @@ public:
 
    SchannelTransport(SchannelTransport const&)            = delete;
    SchannelTransport& operator=(SchannelTransport const&) = delete;
+   SchannelTransport(SchannelTransport&&)                 = delete;
+   SchannelTransport& operator=(SchannelTransport&&)      = delete;
 
    Promise<std::size_t>           Read(std::span<char> buffer) noexcept(false) override;
    Promise<std::string>           ReadString() noexcept(false) override;

@@ -31,10 +31,18 @@ SOFTWARE.
 #include <llhttp.h>
 #include <stdexcept>
 #include <utility>
+#include <utility>
 
 namespace transport {
 
 namespace {
+
+constexpr std::uint16_t HTTP_STATUS_CONTINUE_MIN = 100;
+constexpr std::uint16_t HTTP_STATUS_SWITCHING    = 101;
+constexpr std::uint16_t HTTP_STATUS_SUCCESS_MIN  = 200;
+constexpr std::uint16_t HTTP_STATUS_NO_CONTENT   = 204;
+constexpr std::uint16_t HTTP_STATUS_NOT_MODIFIED = 304;
+constexpr std::uint16_t HTTP_STATUS_MAX          = 999;
 
 /** @brief Mutable state shared by the llhttp callbacks of one response parser. */
 struct ParserState {
@@ -63,7 +71,7 @@ int
 Guarded(llhttp_t* parser, ACTION&& action) noexcept {
    auto& state = *static_cast<ParserState*>(parser->data);
    try {
-      return action(state);
+      return std::forward<ACTION>(action)(state);
    } catch (...) {
       state.callback_error_ = std::current_exception();
       return -1;
@@ -140,7 +148,8 @@ HeaderComplete(llhttp_t* parser) noexcept {
 
 bool
 BodylessResponse(ParserState const& state, std::uint16_t code) noexcept {
-   return state.head_request_ || code == 204 || code == 304 || code < 200;
+   return state.head_request_ || code == HTTP_STATUS_NO_CONTENT || code == HTTP_STATUS_NOT_MODIFIED
+          || code < HTTP_STATUS_SUCCESS_MIN;
 }
 
 void
@@ -159,14 +168,14 @@ StoreStatus(ParserState& state, llhttp_t const& parser, std::uint16_t code) {
    state.response_.status_      = FromCode(code);
    state.response_.major_       = parser.http_major;
    state.response_.minor_       = parser.http_minor;
-   state.response_.upgrade_     = parser.upgrade != 0 || code == 101;
+   state.response_.upgrade_     = parser.upgrade != 0 || code == HTTP_STATUS_SWITCHING;
 }
 
 int
 HeadersComplete(llhttp_t* parser) noexcept {
    return Guarded(parser, [parser](ParserState& state) {
       auto const code = static_cast<std::uint16_t>(parser->status_code);
-      if (code < 100 || code > 999) {
+      if (code < HTTP_STATUS_CONTINUE_MIN || code > HTTP_STATUS_MAX) {
          throw TransportError{ErrorCode::INVALID_HTTP, "Invalid HTTP status code"};
       }
 
@@ -174,7 +183,7 @@ HeadersComplete(llhttp_t* parser) noexcept {
       RequireBodyWithinLimit(state, *parser, code);
 
       state.headers_complete_ = true;
-      if (code == 101) {
+      if (code == HTTP_STATUS_SWITCHING) {
          return 2;
       }
 
@@ -199,7 +208,10 @@ int
 MessageComplete(llhttp_t* parser) noexcept {
    return Guarded(parser, [](ParserState& state) {
       auto const code = state.response_.status_code_;
-      if (code >= 100 && code < 200 && code != 101) {
+      if (
+        code >= HTTP_STATUS_CONTINUE_MIN && code < HTTP_STATUS_SUCCESS_MIN
+        && code != HTTP_STATUS_SWITCHING
+      ) {
          state.response_ = HttpResponseMessage{};
          state.field_.clear();
          state.value_.clear();
@@ -277,11 +289,20 @@ public:
 
    void Finish() { FinishResponse(state_); }
 
-   bool Complete() const { return state_.complete_; }
+   [[nodiscard]] bool Complete() const noexcept { return state_.complete_; }
 
-   bool HeaderBlockComplete() const { return state_.headers_complete_ && !state_.complete_; }
+   [[nodiscard]] bool HeaderBlockComplete() const noexcept {
+      return state_.headers_complete_ && !state_.complete_;
+   }
 
-   HttpResponseMessage const& Headers() const {
+   /**
+    * @brief Parsed response metadata once the headers are complete.
+    *
+    * @return Headers and status line collected so far.
+    *
+    * @throws std::logic_error when the headers are not complete yet.
+    */
+   [[nodiscard]] HttpResponseMessage const& Headers() const noexcept(false) {
       if (!state_.headers_complete_) {
          throw std::logic_error("HTTP response headers are incomplete");
       }
@@ -289,7 +310,14 @@ public:
       return state_.response_;
    }
 
-   HttpResponseMessage const& Response() const {
+   /**
+    * @brief Complete response.
+    *
+    * @return The parsed response.
+    *
+    * @throws std::logic_error when the response is not complete yet.
+    */
+   [[nodiscard]] HttpResponseMessage const& Response() const noexcept(false) {
       if (!state_.complete_) {
          throw std::logic_error("HTTP response is incomplete");
       }

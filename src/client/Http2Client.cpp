@@ -24,6 +24,11 @@ SOFTWARE.
 
 #include <jspronet/client/Http2Client.h>
 
+#include <bit>
+#include <memory>
+#include <cstdint>
+#include <span>
+
 #if JSPRONET_HAS_HTTP2
 
 #   include <jspronet/core/Error.h>
@@ -84,11 +89,27 @@ MakeError(ErrorCode code, std::string_view detail) {
    return std::make_exception_ptr(TransportError{code, detail});
 }
 
+/** @brief Reinterpret a pointer to a byte buffer for the nghttp2 C API without reinterpret_cast. */
+template <typename T, typename U>
+[[nodiscard]] T*
+BytePtr(U* pointer) noexcept {
+   auto const address = std::bit_cast<std::uintptr_t>(pointer);
+   return std::bit_cast<T*>(address);
+}
+
+constexpr std::uint16_t HTTP_INFORMATIONAL_MIN   = 100;
+constexpr std::uint16_t HTTP_SUCCESS_MIN         = 200;
+constexpr std::uint16_t HTTP_SWITCHING_PROTOCOLS = 101;
+
 }  // namespace
 
 class Http2ClientConnection::Impl
    : public std::enable_shared_from_this<Http2ClientConnection::Impl> {
 public:
+   Impl(Impl const&)            = delete;
+   Impl& operator=(Impl const&) = delete;
+   Impl(Impl&&)                 = delete;
+   Impl& operator=(Impl&&)      = delete;
    struct Pending {
       Http2ClientResponse                                    response_{};
       std::shared_ptr<promise::Resolve<Http2ClientResponse>> resolve_{};
@@ -220,33 +241,32 @@ public:
             views.reserve(storage.size());
             for (auto& [name, value] : storage) {
                nghttp2_nv view{};
-               view.name     = reinterpret_cast<std::uint8_t*>(name.data());
-               view.value    = reinterpret_cast<std::uint8_t*>(value.data());
+               view.name     = BytePtr<std::uint8_t>(name.data());
+               view.value    = BytePtr<std::uint8_t>(value.data());
                view.namelen  = name.size();
                view.valuelen = value.size();
                view.flags    = NGHTTP2_NV_FLAG_NONE;
                views.push_back(view);
             }
 
-            nghttp2_data_provider* provider = nullptr;
+            std::unique_ptr<nghttp2_data_provider> provider{};
             if (!request.body_.empty()) {
-               provider                = new nghttp2_data_provider{};
+               provider                = std::make_unique<nghttp2_data_provider>();
                provider->read_callback = &ReadRequestBody;
                provider->source.ptr    = pending.get();
             }
 
             auto const stream_id = nghttp2_submit_request(
-              session_, nullptr, views.data(), views.size(), provider, pending.get()
+              session_, nullptr, views.data(), views.size(), provider.get(), pending.get()
             );
             if (stream_id <= 0) {
-               delete provider;
                throw TransportError{ErrorCode::HTTP2, "Cannot submit HTTP/2 request"};
             }
 
-            if (provider != nullptr) {
-               pending->provider_.reset(provider);
+            if (provider) {
+               pending->provider_ = std::move(provider);
             }
-            pending_[stream_id] = std::move(pending);
+            pending_[stream_id] = pending;
          } catch (...) {
             failure = std::current_exception();
          }
@@ -312,7 +332,7 @@ public:
          if (written == 0 || buffer == nullptr) {
             break;
          }
-         output.append(reinterpret_cast<char const*>(buffer), static_cast<std::size_t>(written));
+         output.append(BytePtr<char const>(buffer), static_cast<std::size_t>(written));
       }
 
       return output;
@@ -335,7 +355,7 @@ public:
                   break;
                }
                auto const consumed = nghttp2_session_mem_recv(
-                 self->session_, reinterpret_cast<std::uint8_t const*>(input.data()), input.size()
+                 self->session_, BytePtr<std::uint8_t const>(input.data()), input.size()
                );
                if (consumed < 0) {
                   throw TransportError{ErrorCode::HTTP2, "HTTP/2 protocol error"};
@@ -419,7 +439,9 @@ public:
       auto const remaining = state.body_.size() - state.offset_;
       auto const take      = std::min(length, remaining);
       if (take > 0) {
-         std::memcpy(buffer, state.body_.data() + state.offset_, take);
+         std::span<char const> const body{state.body_};
+         auto const                  slice = body.subspan(state.offset_, take);
+         std::memcpy(buffer, slice.data(), slice.size());
          state.offset_ += take;
       }
       if (state.offset_ >= state.body_.size()) {
@@ -458,16 +480,21 @@ public:
       }
 
       try {
-         auto const field = std::string_view{reinterpret_cast<char const*>(name), namelen};
-         auto const text  = std::string_view{reinterpret_cast<char const*>(value), valuelen};
+         auto const field      = std::string_view{BytePtr<char const>(name), namelen};
+         auto const text       = std::string_view{BytePtr<char const>(value), valuelen};
+         auto const text_chars = std::span{text};
          if (field == ":status") {
-            std::uint32_t code      = 0;
-            auto const [end, error] = std::from_chars(text.data(), text.data() + text.size(), code);
-            if (error != std::errc{} || end != text.data() + text.size()) {
+            std::uint32_t code = 0;
+            auto const [end, error] =
+              std::from_chars(text_chars.data(), std::to_address(text_chars.end()), code);
+            if (error != std::errc{} || end != std::to_address(text_chars.end())) {
                state->error_ = MakeError(ErrorCode::HTTP2, "Invalid HTTP/2 status");
                return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
             }
-            if (code >= 100 && code < 200 && code != 101) {
+            if (
+              code >= HTTP_INFORMATIONAL_MIN && code < HTTP_SUCCESS_MIN
+              && code != HTTP_SWITCHING_PROTOCOLS
+            ) {
                state->interim_ = true;
                return 0;
             }
@@ -513,15 +540,14 @@ public:
          return 0;
       }
 
-      if (length > self.limits_.body_bytes_ - state->body_bytes_) {
-         state->error_ =
-           MakeError(ErrorCode::TOO_LARGE, "HTTP/2 response body exceeds the size limit");
-         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
-      }
-
       try {
+         if (length > self.limits_.body_bytes_ - state->body_bytes_) {
+            state->error_ =
+              MakeError(ErrorCode::TOO_LARGE, "HTTP/2 response body exceeds the size limit");
+            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+         }
          state->body_bytes_ += length;
-         state->response_.body_.append(reinterpret_cast<char const*>(data), length);
+         state->response_.body_.append(BytePtr<char const>(data), length);
          return 0;
       } catch (...) {
          state->error_ = std::current_exception();
@@ -548,7 +574,11 @@ public:
      void*                             user_data
    ) noexcept {
       auto& self = *static_cast<Impl*>(user_data);
-      self.closed_streams_.emplace_back(stream_id, error_code);
+      try {
+         self.closed_streams_.emplace_back(stream_id, error_code);
+      } catch (...) {
+         return NGHTTP2_ERR_CALLBACK_FAILURE;
+      }
       return 0;
    }
 

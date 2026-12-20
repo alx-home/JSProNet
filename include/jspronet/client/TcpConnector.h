@@ -59,7 +59,7 @@ public:
      SocketReadiness& readiness,
      std::string      host,
      std::uint16_t    port,
-     Duration         timeout = Duration{30'000}
+     Duration         timeout = DEFAULT_CONNECT_TIMEOUT
    );
 
 private:

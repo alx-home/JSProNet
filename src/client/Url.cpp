@@ -28,9 +28,14 @@ SOFTWARE.
 
 #include <algorithm>
 #include <charconv>
+#include <memory>
+#include <span>
 
 namespace transport {
 namespace {
+
+constexpr unsigned char SPACE_CHAR  = 0x20;
+constexpr unsigned char DELETE_CHAR = 0x7f;
 
 char
 Lower(char value) noexcept {
@@ -44,7 +49,7 @@ EqualNoCase(std::string_view left, std::string_view right) noexcept {
    }
 
    for (std::size_t i = 0; i < left.size(); ++i) {
-      if (Lower(left[i]) != Lower(right[i])) {
+      if (Lower(left.at(i)) != Lower(right.at(i))) {
          return false;
       }
    }
@@ -173,12 +178,11 @@ AuthorityPort(Url& result, std::string_view authority) {
 
 std::uint16_t
 ParsePort(std::string_view port_text) {
-   std::uint32_t port = 0;
-   auto const [end, error] =
-     std::from_chars(port_text.data(), port_text.data() + port_text.size(), port);
-   if (
-     error != std::errc{} || end != port_text.data() + port_text.size() || port == 0 || port > 65535
-   ) {
+   constexpr std::uint32_t MAX_PORT = 65535;
+   std::uint32_t           port     = 0;
+   auto const              text     = std::span{port_text};
+   auto const [end, error] = std::from_chars(text.data(), std::to_address(text.end()), port);
+   if (error != std::errc{} || end != std::to_address(text.end()) || port == 0 || port > MAX_PORT) {
       Invalid("URL port is invalid");
    }
 
@@ -199,7 +203,7 @@ ParseTarget(std::string_view text, std::size_t authority_end) {
    }
 
    for (char const value : result) {
-      if (static_cast<unsigned char>(value) <= 0x20 || value == 0x7f) {
+      if (static_cast<unsigned char>(value) <= SPACE_CHAR || value == DELETE_CHAR) {
          Invalid("URL target contains control or space characters");
       }
    }

@@ -25,6 +25,8 @@ SOFTWARE.
 #include <jspronet/http/HttpResponse.h>
 
 #include <array>
+#include <memory>
+#include <span>
 #include <algorithm>
 #include <charconv>
 #include <ctime>
@@ -45,11 +47,17 @@ constexpr std::string_view DATE_PREFIX{"Date: "};
 /** @brief Prefix of the generated `Content-Length` header line. */
 constexpr std::string_view LENGTH_PREFIX{"Content-Length: "};
 
+/** @brief Decimal digits needed for the largest `std::size_t` value. */
+constexpr std::size_t MAX_SIZE_T_DIGITS = 20;
+/** @brief Size of the buffer holding the formatted `Date` header value. */
+constexpr std::size_t DATE_BUFFER_BYTES = 32;
+
 /** @brief Format the status code into a caller-provided buffer, avoiding an allocation. */
 std::string_view
 FormatCode(std::uint16_t code, std::array<char, 3>& buffer) noexcept {
-   auto const result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), code);
-   return std::string_view{buffer.data(), static_cast<std::size_t>(result.ptr - buffer.data())};
+   auto const view   = std::span{buffer};
+   auto const result = std::to_chars(view.data(), std::to_address(view.end()), code);
+   return std::string_view{view.data(), static_cast<std::size_t>(result.ptr - view.data())};
 }
 
 /**
@@ -98,8 +106,8 @@ HasDateHeader(std::vector<std::pair<std::string, std::string>> const& headers) n
 std::string_view
 FormatContentLength(std::size_t length, std::span<char> buffer) noexcept {
    std::ranges::copy(LENGTH_PREFIX, buffer.begin());
-   auto const digits =
-     std::to_chars(buffer.data() + LENGTH_PREFIX.size(), buffer.data() + buffer.size(), length);
+   auto const tail   = buffer.subspan(LENGTH_PREFIX.size());
+   auto const digits = std::to_chars(tail.data(), std::to_address(tail.end()), length);
 
    return std::string_view{buffer.data(), static_cast<std::size_t>(digits.ptr - buffer.data())};
 }
@@ -145,31 +153,44 @@ HttpDate() noexcept {
    // Formatted at most once per second and shared: the value only changes on a second boundary, so
    // doing the `gmtime`/`strftime` work per response would be waste on the hot path. The cache is
    // guarded because responses are serialized from handler threads.
-   static std::mutex  s__mutex{};
-   static std::string s__cached{};
-   static std::time_t s__second{0};
+   struct Cache {
+      std::mutex  mutex_{};
+      std::string value_{};
+      std::time_t second_{0};
+   };
 
-   auto const now = std::time(nullptr);
+   try {
+      static std::shared_ptr<Cache> const CACHE = std::make_shared<Cache>();
 
-   std::scoped_lock lock{s__mutex};
-   if (now != s__second || s__cached.empty()) {
-      std::tm utc{};
+      auto const now = std::time(nullptr);
+
+      std::scoped_lock lock{CACHE->mutex_};
+      if (now != CACHE->second_ || CACHE->value_.empty()) {
+         std::tm utc{};
 #ifdef _WIN32
-      gmtime_s(&utc, &now);
+         if (gmtime_s(&utc, &now) != 0) {
+            return CACHE->value_;
+         }
 #else
-      gmtime_r(&now, &utc);
+         if (gmtime_r(&now, &utc) == nullptr) {
+            return CACHE->value_;
+         }
 #endif
-      // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT". `strftime` with a fixed locale-independent
-      // format is safe here because every field is numeric except the day and month names, which
-      // are mandated to be English abbreviations.
-      std::array<char, 32> buffer{};
-      auto const           written =
-        std::strftime(buffer.data(), buffer.size(), "%a, %d %b %Y %H:%M:%S GMT", &utc);
-      s__cached.assign(buffer.data(), written);
-      s__second = now;
-   }
+         // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT". `strftime` with a fixed locale-independent
+         // format is safe here because every field is numeric except the day and month names, which
+         // are mandated to be English abbreviations.
+         std::array<char, DATE_BUFFER_BYTES> buffer{};
+         auto const                          written =
+           std::strftime(buffer.data(), buffer.size(), "%a, %d %b %Y %H:%M:%S GMT", &utc);
+         CACHE->value_.assign(buffer.data(), written);
+         CACHE->second_ = now;
+      }
 
-   return s__cached;
+      return CACHE->value_;
+   } catch (...) {
+      // A missing Date header is better than terminating a handler: formatting is best-effort.
+      return {};
+   }
 }
 
 std::string
@@ -189,7 +210,7 @@ HttpResponse::Serialize() const noexcept(false) {
    // returns a `std::string`, which allocates once per response for at most twenty characters. The
    // buffer is sized for the prefix plus the largest `size_t` decimal, so the write cannot
    // overflow.
-   std::array<char, LENGTH_PREFIX.size() + 20> length_buffer{};
+   std::array<char, LENGTH_PREFIX.size() + MAX_SIZE_T_DIGITS> length_buffer{};
    auto const length_view = include_content_length_
                               ? FormatContentLength(body_.size(), length_buffer)
                               : std::string_view{};

@@ -41,7 +41,7 @@ jobs:
           # with no coder compiled in, negotiation and application code is unreachable and the
           # SonarQube new-code coverage drops by about six points on those lines alone.
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build gcc-14 g++-14 libssl-dev zlib1g-dev
+          sudo apt-get install -y cmake ninja-build gcc-14 g++-14 libssl-dev zlib1g-dev clang-tidy
 
       - name: Configure Debug with coverage
         run: >-
@@ -53,6 +53,7 @@ jobs:
           -DCMAKE_CXX_COMPILER=g++-14
           -DCMAKE_BUILD_TYPE=Debug
           -DJSPRONET_BUILD_TESTS=ON
+          -DJSPRONET_CLANG_TIDY=ON
           -DJSPRONET_COMPRESSION=zlib
           -DJSPRONET_BROTLI=ON
           -DCMAKE_CXX_FLAGS="-O0 --coverage -fprofile-arcs -ftest-coverage"

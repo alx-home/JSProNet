@@ -83,6 +83,8 @@ public:
 
    WorkerPool(WorkerPool const&)            = delete;
    WorkerPool& operator=(WorkerPool const&) = delete;
+   WorkerPool(WorkerPool&&)                 = delete;
+   WorkerPool& operator=(WorkerPool&&)      = delete;
 
    /**
     * @brief Queue a completion for a worker thread.

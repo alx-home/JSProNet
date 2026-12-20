@@ -1,6 +1,54 @@
 cmake_minimum_required(VERSION 3.20)
 project(JSProNet VERSION 2.0.0 LANGUAGES C CXX)
 
+# --- clang-tidy integration -------------------------------------------------------------------
+#
+# `JSPRONET_CLANG_TIDY` runs clang-tidy on every JSProNet translation unit as part of the normal
+# compilation through the `CXX_CLANG_TIDY` target property, using the repository's `.clang-tidy`.
+# The dependencies fetched below are not linted: the property is only applied to JSProNet targets.
+#
+# clang-tidy findings are build errors: `.clang-tidy` sets `WarningsAsErrors: "*"` and no override is
+# passed, so a single diagnostic fails the compilation of the file that produced it.
+# `JSPRONET_CLANG_TIDY_STRICT=OFF` exists only as an escape hatch for local experiments.
+option(JSPRONET_CLANG_TIDY "Run clang-tidy on JSProNet targets as part of compilation" ON)
+option(JSPRONET_CLANG_TIDY_STRICT "Treat clang-tidy diagnostics as build errors" ON)
+if(JSPRONET_CLANG_TIDY)
+    find_program(JSPRONET_CLANG_TIDY_EXECUTABLE
+        NAMES clang-tidy clang-tidy-22 clang-tidy-21 clang-tidy-20 clang-tidy-19 clang-tidy-18)
+    if(NOT JSPRONET_CLANG_TIDY_EXECUTABLE)
+        message(WARNING "JSPRONET_CLANG_TIDY=ON but clang-tidy was not found; disabling clang-tidy")
+        set(JSPRONET_CLANG_TIDY OFF)
+    else()
+        set(_jspronet_clang_tidy
+            "${JSPRONET_CLANG_TIDY_EXECUTABLE}"
+            "--config-file=${CMAKE_CURRENT_SOURCE_DIR}/.clang-tidy"
+            "--header-filter=^${CMAKE_CURRENT_SOURCE_DIR}[\\\\/](include|src)[\\\\/]")
+        if(MSVC)
+            # CMake runs clang-tidy in clang-cl mode for MSVC compile commands; spell out the
+            # exception model so headers using try/catch (JSProCpp promises) parse correctly.
+            list(APPEND _jspronet_clang_tidy "--extra-arg-before=/EHsc")
+            # Only main-file diagnostics are enforced (headers are checked through the files that
+            # include them); the default header filter already limits reporting to the main file.
+        else()
+            # Clang does not know every GCC-only warning flag (for example -Wno-changes-meaning in
+            # GCC 14); keep those driver warnings from failing an otherwise clean translation unit.
+            list(APPEND _jspronet_clang_tidy "--extra-arg=-Wno-error=unknown-warning-option")
+        endif()
+        if(NOT JSPRONET_CLANG_TIDY_STRICT)
+            # clang-tidy otherwise exits non-zero on the first finding, because .clang-tidy sets
+            # WarningsAsErrors; keep the build green while still reporting every finding.
+            list(APPEND _jspronet_clang_tidy "--warnings-as-errors=-*")
+        endif()
+        message(STATUS "JSProNet: clang-tidy enabled (${JSPRONET_CLANG_TIDY_EXECUTABLE}, strict=${JSPRONET_CLANG_TIDY_STRICT})")
+    endif()
+endif()
+function(jspronet_enable_clang_tidy target)
+    if(JSPRONET_CLANG_TIDY)
+        set_target_properties(${target} PROPERTIES CXX_CLANG_TIDY "${_jspronet_clang_tidy}")
+    endif()
+endfunction()
+
+
 include(FetchContent)
 if(NOT TARGET alx-home::jsprocpp)
     # Pinned to a commit so the sanitizer jobs see the same library as a release build. It has to
@@ -309,7 +357,14 @@ src/core/SocketReadiness.cpp
 src/core/Transport.cpp
 src/core/TransportIocp.cpp
 src/server/Server.cpp
+src/server/ServerRequest.cpp
+src/server/ServerSupport.cpp
 src/server/Security.cpp
+src/server/SecurityAuth.cpp
+src/server/SecurityLog.cpp
+src/server/SecurityRequest.cpp
+src/server/SecuritySession.cpp
+src/server/SecurityText.cpp
 src/server/Tls.cpp
 src/server/OpenSslTls.cpp
 src/client/OpenSslClientTls.cpp
@@ -340,6 +395,14 @@ src/client/TcpConnector.cpp
 src/client/Url.cpp
 src/client/WebSocketClient.cpp
 )
+jspronet_enable_clang_tidy(JSProNet)
+if(WIN32)
+    target_compile_definitions(JSProNet PUBLIC JSPRONET_HAS_IOCP=1 JSPRONET_HAS_EPOLL=0)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(JSProNet PUBLIC JSPRONET_HAS_IOCP=0 JSPRONET_HAS_EPOLL=1)
+else()
+    target_compile_definitions(JSProNet PUBLIC JSPRONET_HAS_IOCP=0 JSPRONET_HAS_EPOLL=0)
+endif()
 add_library(alx-home::jspronet ALIAS JSProNet)
 target_compile_features(JSProNet PUBLIC cxx_std_23)
 target_include_directories(JSProNet PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -442,6 +505,15 @@ if(JSPRONET_BUILD_TESTS)
     function(transport_test target source)
         add_executable(${target} tests/${source}.cpp)
         target_link_libraries(${target} PRIVATE JSProNet Catch2::Catch2WithMain)
+        # clang-tidy defines __clang_analyzer__, which makes Catch2 switch TEST_CASE to an
+        # experimental static-analysis macro whose DummyUse registration is flagged as throwing.
+        # Keep the normal noexcept AutoReg macro instead.
+        target_compile_definitions(${target} PRIVATE CATCH_CONFIG_NO_EXPERIMENTAL_STATIC_ANALYSIS_SUPPORT)
+        # clang-tidy defines __clang_analyzer__, which makes Catch2 switch TEST_CASE to an
+        # experimental static-analysis macro whose DummyUse registration is flagged as throwing.
+        # Keep the normal noexcept AutoReg macro instead.
+        target_compile_definitions(${target} PRIVATE CATCH_CONFIG_NO_EXPERIMENTAL_STATIC_ANALYSIS_SUPPORT)
+        jspronet_enable_clang_tidy(${target})
         if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 22)
             target_compile_definitions(${target} PRIVATE CATCH_CONFIG_NO_COUNTER)
         endif()
@@ -453,6 +525,7 @@ if(JSPRONET_BUILD_TESTS)
     transport_test(http_response_test HttpResponseTest)
     transport_test(types_test TypesTest)
     transport_test(security_test SecurityTest)
+    transport_test(security_coverage_test SecurityCoverageTest)
     transport_test(robustness_test RobustnessTest)
     transport_test(websocket_protocol_test WebSocketProtocolTest)
     transport_test(transport_integration_test TransportIntegrationTest)
@@ -492,12 +565,16 @@ if(JSPRONET_BUILD_TESTS)
     # Benchmarks are opt-in: built with the tests, never registered with CTest, so CI keeps its
     # runtime and the numbers are only produced when someone asks for them.
     add_executable(transport_benchmark tests/BenchmarkTest.cpp)
+    jspronet_enable_clang_tidy(transport_benchmark)
     target_link_libraries(transport_benchmark PRIVATE JSProNet Catch2::Catch2WithMain)
+    target_compile_definitions(transport_benchmark PRIVATE CATCH_CONFIG_NO_EXPERIMENTAL_STATIC_ANALYSIS_SUPPORT)
+    target_compile_definitions(transport_benchmark PRIVATE CATCH_CONFIG_NO_EXPERIMENTAL_STATIC_ANALYSIS_SUPPORT)
 
     # Load/soak harness. Also opt-in and never registered with CTest: it runs for seconds to
     # minutes by design, and asserts on resident memory and descriptor counts rather than on return
     # values, which is not something a unit-test runner should gate on.
     add_executable(transport_load tests/LoadTest.cpp)
+    jspronet_enable_clang_tidy(transport_load)
     target_link_libraries(transport_load PRIVATE JSProNet)
     if(JSPRONET_HTTP2)
         # The `--h2` mode drives a real nghttp2 client session, like `http2_test`; the library
@@ -514,10 +591,12 @@ if(JSPRONET_BUILD_TESTS)
     # h2spec, h2load, slowhttptest, websocat, nikto and raw probes point at it. Like the load
     # harness it is a long-running binary, not a Catch2 test, so CTest never runs it.
     add_executable(security_server tests/SecurityServer.cpp)
+    jspronet_enable_clang_tidy(security_server)
     target_link_libraries(security_server PRIVATE JSProNet)
     # Same external suite, but the target goes through `transport::Secure` so the hardened policy
     # layer (reverse-proxy profile) is what the probes exercise.
     add_executable(security_server_secure tests/SecurityServerSecure.cpp)
+    jspronet_enable_clang_tidy(security_server_secure)
     target_link_libraries(security_server_secure PRIVATE JSProNet)
     # Fault injection wraps libc symbols, which needs GNU ld's `--wrap`: the suite only does real
     # work on Linux. The target is still created everywhere so the source has a compile command in
@@ -545,7 +624,7 @@ if(JSPRONET_BUILD_TESTS)
             target_link_options(coverage_fault_test PRIVATE
                 -Wl,--wrap=SSL_CTX_new -Wl,--wrap=SSL_CTX_ctrl
                 -Wl,--wrap=SSL_CTX_set_default_verify_paths -Wl,--wrap=SSL_CTX_check_private_key
-                -Wl,--wrap=SSL_new -Wl,--wrap=BIO_new_socket)
+                -Wl,--wrap=SSL_new -Wl,--wrap=jspronet_openssl_socket_bio)
         endif()
         if(JSPRONET_COMPRESSION STREQUAL "zlib" OR JSPRONET_COMPRESSION STREQUAL "zlib-ng")
             target_compile_definitions(coverage_fault_test PRIVATE COVERAGE_FAULT_ZLIB=1)
@@ -584,6 +663,7 @@ if(JSPRONET_BUILD_FUZZERS)
         foreach(harness FuzzHttpRequestParser FuzzWebSocketHandshake FuzzWebSocketProtocol FuzzSecurityParsers)
             add_executable(${harness} fuzz/${harness}.cpp)
             target_link_libraries(${harness} PRIVATE JSProNet)
+            jspronet_enable_clang_tidy(${harness})
             target_compile_options(${harness} PRIVATE -fsanitize=fuzzer,address,undefined -g)
             target_link_options(${harness} PRIVATE -fsanitize=fuzzer,address,undefined)
         endforeach()

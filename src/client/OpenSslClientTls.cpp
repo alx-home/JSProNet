@@ -34,6 +34,8 @@ SOFTWARE.
 #   include <openssl/err.h>
 #   include <openssl/ssl.h>
 
+#   include <bit>
+#   include <cstdint>
 #   include <memory>
 #   include <string>
 #   include <utility>
@@ -42,6 +44,12 @@ SOFTWARE.
 namespace transport {
 
 struct OpenSslClientTlsEngine::Impl {
+   Impl()                       = default;
+   Impl(Impl const&)            = delete;
+   Impl& operator=(Impl const&) = delete;
+   Impl(Impl&&)                 = delete;
+   Impl& operator=(Impl&&)      = delete;
+
    SSL_CTX* ctx_{nullptr};
    bool     verify_peer_{true};
    ~Impl() {
@@ -54,6 +62,8 @@ struct OpenSslClientTlsEngine::Impl {
 #   if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
 namespace {
 
+constexpr std::size_t MAX_ALPN_NAME_LENGTH = 255;
+
 [[noreturn]] void
 Fail(SSL_CTX* ctx, std::string const& action) {
    auto const message = action + ": " + detail::OpenSslError();
@@ -61,6 +71,109 @@ Fail(SSL_CTX* ctx, std::string const& action) {
       SSL_CTX_free(ctx);
    }
    throw TransportError{ErrorCode::TLS, message};
+}
+
+/** @brief Run the client handshake over a plain transport and return the TLS transport. */
+Promise<ClientTlsResult>
+ConnectOpenSslClient(
+  SSL_CTX*                    ctx,
+  bool                        verify_peer,
+  std::shared_ptr<void>       keep_alive,
+  ClientTlsParams             params,
+  std::shared_ptr<ITransport> inner,
+  Limits                      limits,
+  Timeouts                    timeouts
+) {
+   static_cast<void>(keep_alive);
+
+   auto plain = std::dynamic_pointer_cast<PlainTransport>(inner);
+   if (!plain) {
+      if (inner) {
+         inner->Stop();
+      }
+
+      throw TransportError{
+        ErrorCode::TLS, "OpenSslClientTlsEngine requires a PlainTransport inner transport"
+      };
+   }
+
+   auto         readiness = plain->RetainReadiness();
+   NativeSocket socket    = plain->Handle();
+
+   SSL* ssl = SSL_new(ctx);
+   if (ssl == nullptr) {
+      throw TransportError{
+        ErrorCode::TLS, "Unable to create TLS client session: " + detail::OpenSslError()
+      };
+   }
+
+   BIO* bio = jspronet_openssl_socket_bio(socket);
+   if (bio == nullptr) {
+      SSL_free(ssl);
+      throw TransportError{ErrorCode::TLS, "Unable to create TLS BIO: " + detail::OpenSslError()};
+   }
+
+   SSL_set_bio(ssl, bio, bio);
+   SSL_set_connect_state(ssl);
+
+   if (!params.server_name_.empty()) {
+      static_cast<void>(SSL_set_tlsext_host_name(ssl, params.server_name_.c_str()));
+
+      if (verify_peer && SSL_set1_host(ssl, params.server_name_.c_str()) != 1) {
+         SSL_free(ssl);
+
+         throw TransportError{
+           ErrorCode::TLS, "Unable to configure certificate hostname verification"
+         };
+      }
+   }
+
+   if (!params.alpn_protocols_.empty()) {
+      std::vector<unsigned char> wire{};
+      for (auto const& protocol : params.alpn_protocols_) {
+         if (protocol.empty() || protocol.size() > MAX_ALPN_NAME_LENGTH) {
+            SSL_free(ssl);
+            throw TransportError{ErrorCode::TLS, "Invalid ALPN protocol name"};
+         }
+
+         wire.push_back(static_cast<unsigned char>(protocol.size()));
+         wire.insert(wire.end(), protocol.begin(), protocol.end());
+      }
+
+      if (SSL_set_alpn_protos(ssl, wire.data(), static_cast<unsigned int>(wire.size())) != 0) {
+         SSL_free(ssl);
+         throw TransportError{ErrorCode::TLS, "Unable to configure ALPN"};
+      }
+   }
+
+   try {
+      co_await detail::Handshake(ssl, readiness, socket, timeouts);
+   } catch (...) {
+      SSL_free(ssl);
+      readiness.Cancel(socket);
+
+      if (inner) {
+         inner->Stop();
+      }
+
+      throw;
+   }
+
+   unsigned char const* alpn_data = nullptr;
+   unsigned int         alpn_len  = 0;
+   SSL_get0_alpn_selected(ssl, &alpn_data, &alpn_len);
+
+   ClientTlsResult result{};
+   if (alpn_data != nullptr && alpn_len > 0) {
+      auto const address = std::bit_cast<std::uintptr_t>(alpn_data);
+      result.negotiated_alpn_.assign(std::bit_cast<char const*>(address), alpn_len);
+   }
+
+   result.transport_ = std::make_shared<detail::OpenSslTransport>(
+     ssl, std::move(readiness), socket, std::move(inner), limits, timeouts
+   );
+
+   co_return result;
 }
 
 }  // namespace
@@ -151,90 +264,16 @@ OpenSslClientTlsEngine::Wrap(
 
    auto impl = impl_;
    return Promise<ClientTlsResult>{
-     [impl, params = std::move(params), inner = std::move(inner), limits, timeouts]() mutable
-       -> Promise<ClientTlsResult> {
-        auto plain = std::dynamic_pointer_cast<PlainTransport>(inner);
-        if (!plain) {
-           if (inner) {
-              inner->Stop();
-           }
-           throw TransportError{
-             ErrorCode::TLS, "OpenSslClientTlsEngine requires a PlainTransport inner transport"
-           };
-        }
-
-        auto         readiness = plain->RetainReadiness();
-        NativeSocket socket    = plain->Handle();
-
-        SSL* ssl = SSL_new(impl->ctx_);
-        if (ssl == nullptr) {
-           throw TransportError{
-             ErrorCode::TLS, "Unable to create TLS client session: " + detail::OpenSslError()
-           };
-        }
-
-        BIO* bio = BIO_new_socket(static_cast<int>(socket), BIO_NOCLOSE);
-        if (bio == nullptr) {
-           SSL_free(ssl);
-           throw TransportError{
-             ErrorCode::TLS, "Unable to create TLS BIO: " + detail::OpenSslError()
-           };
-        }
-        SSL_set_bio(ssl, bio, bio);
-        SSL_set_connect_state(ssl);
-
-        if (!params.server_name_.empty()) {
-           static_cast<void>(SSL_set_tlsext_host_name(ssl, params.server_name_.c_str()));
-           if (impl->verify_peer_ && SSL_set1_host(ssl, params.server_name_.c_str()) != 1) {
-              SSL_free(ssl);
-              throw TransportError{
-                ErrorCode::TLS, "Unable to configure certificate hostname verification"
-              };
-           }
-        }
-
-        if (!params.alpn_protocols_.empty()) {
-           std::vector<unsigned char> wire{};
-           for (auto const& protocol : params.alpn_protocols_) {
-              if (protocol.empty() || protocol.size() > 255) {
-                 SSL_free(ssl);
-                 throw TransportError{ErrorCode::TLS, "Invalid ALPN protocol name"};
-              }
-
-              wire.push_back(static_cast<unsigned char>(protocol.size()));
-              wire.insert(wire.end(), protocol.begin(), protocol.end());
-           }
-           if (SSL_set_alpn_protos(ssl, wire.data(), static_cast<unsigned int>(wire.size())) != 0) {
-              SSL_free(ssl);
-              throw TransportError{ErrorCode::TLS, "Unable to configure ALPN"};
-           }
-        }
-
-        try {
-           co_await detail::Handshake(ssl, readiness, socket, timeouts);
-        } catch (...) {
-           SSL_free(ssl);
-           readiness.Cancel(socket);
-           if (inner) {
-              inner->Stop();
-           }
-           throw;
-        }
-
-        unsigned char const* alpn_data = nullptr;
-        unsigned int         alpn_len  = 0;
-        SSL_get0_alpn_selected(ssl, &alpn_data, &alpn_len);
-
-        ClientTlsResult result{};
-        if (alpn_data != nullptr && alpn_len > 0) {
-           result.negotiated_alpn_.assign(reinterpret_cast<char const*>(alpn_data), alpn_len);
-        }
-
-        result.transport_ = std::make_shared<detail::OpenSslTransport>(
-          ssl, std::move(readiness), socket, std::move(inner), std::move(limits), timeouts
+     [impl, params = std::move(params), inner = std::move(inner), limits, timeouts]() mutable {
+        return ConnectOpenSslClient(
+          impl->ctx_,
+          impl->verify_peer_,
+          std::static_pointer_cast<void>(impl),
+          std::move(params),
+          std::move(inner),
+          limits,
+          timeouts
         );
-
-        co_return result;
      }
    };
 #   else

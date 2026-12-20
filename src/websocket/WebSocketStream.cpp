@@ -51,7 +51,7 @@ SameHeaderName(std::string_view left, std::string_view right) {
          return value >= 'A' && value <= 'Z' ? static_cast<char>(value + ('a' - 'A')) : value;
       };
 
-      if (lower(left[i]) != lower(right[i])) {
+      if (lower(left.at(i)) != lower(right.at(i))) {
          return false;
       }
    }
@@ -214,6 +214,61 @@ WebSocketStream::Read() {
    }};
 }
 
+void
+WebSocketStream::DrainProtocol(
+  std::span<char const> input,
+  std::string&          control,
+  std::exception_ptr&   failure
+) {
+   std::scoped_lock lock{protocol_mutex_};
+   try {
+      auto messages = protocol_.Feed(input);
+      // The frame type travels with the message: a relay has to forward a binary payload
+      // as a binary frame, and the bytes alone cannot tell it that.
+      auto const types = protocol_.MessageTypes();
+      for (std::size_t i = 0; i < messages.size(); ++i) {
+         received_.push_back(
+           IncomingMessage{
+             .data_   = std::move(messages.at(i)),
+             .binary_ = i < types.size() && types.at(i),
+           }
+         );
+      }
+   } catch (...) {
+      failure = std::current_exception();
+   }
+
+   // Even when feeding failed (oversized message, protocol error) wslay queues the close
+   // frame the peer is owed (for instance 1009 Message Too Big). Take it now so it can be
+   // written before the connection is torn down.
+   try {
+      control = protocol_.TakeOutput();
+   } catch (...) {
+      if (!failure) {
+         failure = std::current_exception();
+      }
+   }
+}
+
+Promise<std::exception_ptr>
+WebSocketStream::FeedAndFlush(std::shared_ptr<WebSocketStream> self, std::string input) {
+   std::string        control{};
+   std::exception_ptr failure{};
+   self->DrainProtocol(std::span<char const>{input}, control, failure);
+
+   if (!control.empty()) {
+      try {
+         co_await self->QueueFrame(std::move(control));
+      } catch (...) {
+         if (!failure) {
+            failure = std::current_exception();
+         }
+      }
+   }
+
+   co_return failure;
+}
+
 Promise<std::optional<std::string>>
 WebSocketStream::ReadImpl(std::shared_ptr<WebSocketStream> self) {
    auto input = std::exchange(self->initial_input_, {});
@@ -232,50 +287,7 @@ WebSocketStream::ReadImpl(std::shared_ptr<WebSocketStream> self) {
          }
       }
 
-      std::string        control{};
-      std::exception_ptr failure{};
-      {
-         std::scoped_lock lock{self->protocol_mutex_};
-         try {
-            auto messages = self->protocol_.Feed(std::span<char const>{input});
-            // The frame type travels with the message: a relay has to forward a binary payload
-            // as a binary frame, and the bytes alone cannot tell it that.
-            auto const types = self->protocol_.MessageTypes();
-            for (std::size_t i = 0; i < messages.size(); ++i) {
-               self->received_.push_back(
-                 IncomingMessage{
-                   .data_   = std::move(messages[i]),
-                   .binary_ = i < types.size() && types[i],
-                 }
-               );
-            }
-         } catch (...) {
-            failure = std::current_exception();
-         }
-
-         // Even when feeding failed (oversized message, protocol error) wslay queues the close
-         // frame the peer is owed (for instance 1009 Message Too Big). Take it now so it can be
-         // written before the connection is torn down.
-         try {
-            control = self->protocol_.TakeOutput();
-         } catch (...) {
-            if (!failure) {
-               failure = std::current_exception();
-            }
-         }
-      }
-
-      input.clear();
-      if (!control.empty()) {
-         try {
-            co_await self->QueueFrame(std::move(control));
-         } catch (...) {
-            if (!failure) {
-               failure = std::current_exception();
-            }
-         }
-      }
-
+      auto const failure = co_await FeedAndFlush(self, std::exchange(input, {}));
       if (failure) {
          std::rethrow_exception(failure);
       }
@@ -356,7 +368,7 @@ WebSocketStream::QueueFrame(std::string frame) {
    {
       std::scoped_lock lock{output_mutex_};
       auto const       max_output_bytes =
-        limits_.ws_output_bytes_ == 0 ? std::size_t{2 * 1024 * 1024} : limits_.ws_output_bytes_;
+        limits_.ws_output_bytes_ == 0 ? std::size_t{2} * 1024 * 1024 : limits_.ws_output_bytes_;
 
       if (stopped_) {
          failure = std::make_exception_ptr(std::runtime_error("WebSocket is stopped"));
@@ -368,9 +380,7 @@ WebSocketStream::QueueFrame(std::string frame) {
       } else {
          output_size_ += frame.size();
          output_.push_back(
-           OutputFrame{
-             .data_ = std::move(frame), .resolve_ = std::move(resolve), .reject_ = std::move(reject)
-           }
+           OutputFrame{.data_ = std::move(frame), .resolve_ = std::move(resolve), .reject_ = reject}
          );
 
          if (!writing_) {

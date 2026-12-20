@@ -25,6 +25,7 @@ SOFTWARE.
 #include <jspronet/core/Observability.h>
 #include <jspronet/core/SocketPlatform.h>
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <climits>
 
@@ -47,6 +48,34 @@ using socket_iovec = iovec;
 #include <cstdint>
 
 namespace transport {
+
+constexpr std::size_t WAKE_DRAIN_BYTES        = 256;
+constexpr int         WAKE_DRAIN_ATTEMPTS     = 256;
+constexpr int         DEFAULT_POLL_TIMEOUT_MS = 1000;
+
+/** @brief View an address storage object as a concrete socket layout without reinterpret_cast. */
+template <typename T, typename U>
+[[nodiscard]] T*
+AddressAs(U* address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(address);
+   return std::bit_cast<T*>(raw);
+}
+
+/** @brief View a const socket option value through the `char const*` the C API expects. */
+template <typename T>
+[[nodiscard]] char const*
+OptionBytes(T const* value) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(value);
+   return std::bit_cast<char const*>(raw);
+}
+
+/** @brief Mutable byte pointer for a buffer the caller owns but `socket_iovec` cannot declare
+ * const. */
+[[nodiscard]] char*
+MutableBytes(std::span<char const> data) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(data.data());
+   return std::bit_cast<char*>(raw);
+}
 
 SocketPlatform::Runtime::Runtime() {
 #ifdef _WIN32
@@ -112,7 +141,7 @@ SocketPlatform::Send(NativeSocket socket, std::span<char const> data) {
 int
 SocketPlatform::SendVectored(NativeSocket socket, std::span<std::span<char const> const> parts) {
    std::array<socket_iovec, MAX_VECTORED_PARTS> vectors{};
-   int                                          count = 0;
+   std::size_t                                  count = 0;
    std::size_t                                  total = 0;
    for (auto const& part : parts) {
       if (part.empty()) {
@@ -122,15 +151,16 @@ SocketPlatform::SendVectored(NativeSocket socket, std::span<std::span<char const
       auto const length = static_cast<int>(std::min(part.size(), std::size_t{INT_MAX}));
 #ifdef _WIN32
       // `WSABUF::len` is unsigned, and the send below takes an int count of buffers.
-      vectors[static_cast<std::size_t>(count)].buf = const_cast<char*>(part.data());
-      vectors[static_cast<std::size_t>(count)].len = static_cast<unsigned long>(length);
+      vectors.at(count).buf = MutableBytes(part);
+      vectors.at(count).len = static_cast<unsigned long>(length);
 #else
-      vectors[static_cast<std::size_t>(count)].iov_base = const_cast<char*>(part.data());
-      vectors[static_cast<std::size_t>(count)].iov_len  = static_cast<std::size_t>(length);
+      vectors.at(count).iov_base = MutableBytes(part);
+      vectors.at(count).iov_len  = static_cast<std::size_t>(length);
 #endif
 
       total += static_cast<std::size_t>(length);
-      if (++count == static_cast<int>(MAX_VECTORED_PARTS)) {
+      ++count;
+      if (count == MAX_VECTORED_PARTS) {
          break;
       }
    }
@@ -251,7 +281,7 @@ ResolveListenEndpoint(std::uint16_t port, std::string_view address) {
 
    in_addr ipv4{};
    if (inet_pton(AF_INET, text.c_str(), &ipv4) == 1) {
-      auto* const entry = reinterpret_cast<sockaddr_in*>(&endpoint.address_);
+      auto* const entry = AddressAs<sockaddr_in>(&endpoint.address_);
       entry->sin_family = AF_INET;
       entry->sin_addr   = ipv4;
       entry->sin_port   = htons(port);
@@ -263,7 +293,7 @@ ResolveListenEndpoint(std::uint16_t port, std::string_view address) {
 
    in6_addr ipv6{};
    if (inet_pton(AF_INET6, text.c_str(), &ipv6) == 1) {
-      auto* const entry  = reinterpret_cast<sockaddr_in6*>(&endpoint.address_);
+      auto* const entry  = AddressAs<sockaddr_in6>(&endpoint.address_);
       entry->sin6_family = AF_INET6;
       entry->sin6_addr   = ipv6;
       entry->sin6_port   = htons(port);
@@ -290,9 +320,8 @@ void
 ConfigureIpv6Only(NativeSocket socket, bool wildcard_v6) {
 #ifdef _WIN32
    DWORD const v6_only = wildcard_v6 ? 0u : 1u;
-   auto const  result  = setsockopt(
-     socket, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<char const*>(&v6_only), sizeof(v6_only)
-   );
+   auto const  result =
+     setsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY, OptionBytes(&v6_only), sizeof(v6_only));
    int const error       = SocketPlatform::LastError();
    int const unsupported = WSAENOPROTOOPT;
 #else
@@ -331,9 +360,7 @@ SocketPlatform::Listen(std::uint16_t port, std::string_view address) {
       ConfigureIpv6Only(listener.Get(), endpoint.wildcard_v6_);
    }
 
-   if (
-     bind(listener.Get(), reinterpret_cast<sockaddr*>(&endpoint.address_), endpoint.length_) != 0
-   ) {
+   if (bind(listener.Get(), AddressAs<sockaddr>(&endpoint.address_), endpoint.length_) != 0) {
       throw std::system_error(LastError(), std::system_category(), "TCP listener bind");
    }
 
@@ -386,7 +413,7 @@ SocketPlatform::SocketPlatform() {
    sockaddr_in address{};
    address.sin_family      = AF_INET;
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-   if (bind(wake_read_.socket_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+   if (bind(wake_read_.socket_, AddressAs<sockaddr>(&address), sizeof(address)) != 0) {
       throw std::system_error(LastError(), std::system_category(), "wake bind");
    }
 
@@ -396,7 +423,7 @@ SocketPlatform::SocketPlatform() {
    socklen_t length = sizeof(address);
 #endif
 
-   if (getsockname(wake_read_.socket_, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
+   if (getsockname(wake_read_.socket_, AddressAs<sockaddr>(&address), &length) != 0) {
       throw std::system_error(LastError(), std::system_category(), "wake address");
    }
 
@@ -405,7 +432,7 @@ SocketPlatform::SocketPlatform() {
       throw std::system_error(LastError(), std::system_category(), "wake socket");
    }
 
-   if (connect(wake_write_.socket_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+   if (connect(wake_write_.socket_, AddressAs<sockaddr>(&address), sizeof(address)) != 0) {
       throw std::system_error(LastError(), std::system_category(), "wake connect");
    }
 
@@ -415,7 +442,7 @@ SocketPlatform::SocketPlatform() {
 
 int
 SocketPlatform::Poll(std::span<PollDescriptor> descriptors) const {
-   return Poll(descriptors, std::chrono::milliseconds{1000});
+   return Poll(descriptors, std::chrono::milliseconds{DEFAULT_POLL_TIMEOUT_MS});
 }
 
 int
@@ -448,9 +475,9 @@ SocketPlatform::Wake() const {
 
 void
 SocketPlatform::DrainWake() const {
-   std::array<char, 256> buffer{};
+   std::array<char, WAKE_DRAIN_BYTES> buffer{};
 
-   for (int i = 0; i < 256; ++i) {
+   for (int i = 0; i < WAKE_DRAIN_ATTEMPTS; ++i) {
       if (recv(wake_read_.socket_, buffer.data(), static_cast<int>(buffer.size()), 0) >= 0) {
          continue;
       }

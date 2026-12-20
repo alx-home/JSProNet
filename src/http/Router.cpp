@@ -111,7 +111,7 @@ Compile(std::string const& pattern) {
    std::vector<Segment> segments{};
    auto const           raw = SplitPath(pattern);
    for (std::size_t i = 0; i < raw.size(); ++i) {
-      segments.push_back(CompileSegment(raw[i], i, raw.size()));
+      segments.push_back(CompileSegment(raw.at(i), i, raw.size()));
    }
    return segments;
 }
@@ -142,7 +142,7 @@ MatchSegments(
             if (i != index) {
                remainder.push_back('/');
             }
-            remainder.append(path[i]);
+            remainder.append(path.at(i));
          }
          params.values_.emplace_back("*", std::move(remainder));
          return true;
@@ -153,8 +153,8 @@ MatchSegments(
       }
 
       if (segment.kind_ == Segment::Kind::PARAM) {
-         params.values_.emplace_back(segment.text_, path[index]);
-      } else if (segment.text_ != path[index]) {
+         params.values_.emplace_back(segment.text_, path.at(index));
+      } else if (segment.text_ != path.at(index)) {
          return false;
       }
       ++index;

@@ -110,6 +110,9 @@ public:
    SocketPlatform(SocketPlatform const&) = delete;
    /** @brief Platform resources cannot be copy-assigned. */
    SocketPlatform& operator=(SocketPlatform const&) = delete;
+   SocketPlatform(SocketPlatform&&)                 = delete;
+   SocketPlatform& operator=(SocketPlatform&&)      = delete;
+   ~SocketPlatform()                                = default;
 
    /** @brief Return the socket monitored for poll wakeups. */
    [[nodiscard]] NativeSocket WakeSocket() const { return wake_read_.socket_; }
@@ -268,6 +271,10 @@ private:
       Runtime();
       /** @brief Release the native socket runtime. */
       ~Runtime();
+      Runtime(Runtime const&)            = delete;
+      Runtime& operator=(Runtime const&) = delete;
+      Runtime(Runtime&&)                 = delete;
+      Runtime& operator=(Runtime&&)      = delete;
    };
 
    Runtime runtime_;

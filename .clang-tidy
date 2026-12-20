@@ -1,0 +1,125 @@
+#Checks: 'cppcoreguidelines-*,modernize-*,'
+# Catch2's TEST_CASE registers a static object whose initialization may throw and the check
+# has no IgnoreMacros option, so it is disabled rather than producing false positives in tests.
+# Coroutine lambdas capture through the JSProCpp promise handle, which owns the closure;
+# the check reports false positives there.
+Checks: >
+  -*,
+  cppcoreguidelines-*,
+  clang-analyzer-*,
+  -clang-analyzer-alpha.*,
+  -clang-analyzer-osx.*,
+  bugprone-*,
+  -cppcoreguidelines-avoid-capturing-lambda-coroutines,
+  -bugprone-easily-swappable-parameters,
+  -cppcoreguidelines-avoid-reference-coroutine-parameters,,
+  concurrency-*,
+  cert-*,
+  -cert-err58-cpp,
+  modernize-*,
+  -modernize-use-trailing-return-type,
+  readability-identifier-naming,
+  misc-unused-raii,
+  misc-non-copyable-objects
+
+WarningsAsErrors: "*"
+
+CheckOptions:
+  # clang-tidy only honours IgnoreMacros as a per-check option.
+  - { key: bugprone-chained-comparison.IgnoreMacros, value: true }
+  - { key: bugprone-lambda-function-name.IgnoreMacros, value: true }
+  - { key: cppcoreguidelines-avoid-do-while.IgnoreMacros, value: true }
+  - { key: cppcoreguidelines-avoid-goto.IgnoreMacros, value: true }
+  - { key: modernize-type-traits.IgnoreMacros, value: true }
+
+  #  - { key: readability-identifier-naming.NamespaceCase,          value: CamelCase    }
+  - { key: readability-identifier-naming.ClassCase, value: CamelCase }
+  - { key: readability-identifier-naming.MemberCase, value: lower_case }
+  - { key: readability-identifier-naming.MemberSuffix, value: "_" }
+  - { key: readability-identifier-naming.StructCase, value: CamelCase }
+  - { key: readability-identifier-naming.FunctionCase, value: CamelCase }
+  - {
+      key: readability-identifier-naming.FunctionIgnoredRegexp,
+      value: "^module_init$|^module_update$|^module_deinit$",
+    }
+  - {
+      key: readability-identifier-naming.GlobalFunctionIgnoredRegexp,
+      value: "^module_init$|^module_update$|^module_deinit$",
+    }
+  - { key: readability-identifier-naming.MethodCase, value: CamelCase }
+  - {
+      key: readability-identifier-naming.MethodIgnoredRegexp,
+      value: "^await_ready$|^await_resume$|^return_void$|^return_value$|^get_return_object$|^initial_suspend$|^final_suspend$|^unhandled_exception$|^await_suspend$|^await_transform$",
+    }
+  - { key: readability-identifier-naming.ConstantCase, value: UPPER_CASE }
+  - { key: readability-identifier-naming.LocalConstantCase, value: aNy_CasE }
+  - { key: readability-identifier-naming.StaticVariablePrefix, value: "s__" }
+  - { key: readability-identifier-naming.StaticVariableCase, value: lower_case }
+  - { key: readability-identifier-naming.StaticConstantPrefix, value: "" }
+  - { key: readability-identifier-naming.StaticConstantCase, value: UPPER_CASE }
+  - { key: readability-identifier-naming.VariableCase, value: lower_case }
+  - {
+      key: readability-identifier-naming.TemplateParameterCase,
+      value: UPPER_CASE,
+    }
+  #  - { key: readability-identifier-naming.TemplateParameterSuffix,  value: '_'        }
+  - {
+      key: readability-identifier-naming.MacroDefinitionCase,
+      value: UPPER_CASE,
+    }
+## readability-identifier-naming
+##   .Namespace
+##   .InlineNamespace
+##   .EnumConstant
+##   .ConstexprVariable
+##   .ConstantMember
+##   .PrivateMember
+##   .ProtectedMember
+##   .PublicMember
+##   .Member
+##   .ClassConstant
+##   .ClassMember
+##   .GlobalConstant
+##   .GlobalVariable
+##   .LocalConstant
+##   .LocalVariable
+##   .StaticConstant
+##   .StaticVariable
+##   .Constant
+##   .Variable
+##   .ConstantParameter
+##   .ParameterPack
+##   .Parameter
+##   .AbstractClass
+##   .Struct
+##   .Class
+##   .Union
+##   .Enum
+##   .GlobalFunction
+##   .ConstexprFunction
+##   .Function
+##   .ConstexprMethod
+##   .VirtualMethod
+##   .ClassMethod
+##   .PrivateMethod
+##   .ProtectedMethod
+##   .PublicMethod
+##   .Method
+##   .Typedef
+##   .TypeTemplateParameter
+##   .ValueTemplateParameter
+##   .TemplateTemplateParameter
+##   .TemplateParameter
+##   .TypeAlias
+##   .MacroDefinition
+##      Case
+##      Prefix
+##      Suffix
+##
+##  Case = "aNy_CasE"
+##         "lower_case"
+##         "UPPER_CASE"
+##         "camelBack"
+##         "CamelCase"
+##         "Camel_Snake_Case"
+##         "camel_Snake_Back"

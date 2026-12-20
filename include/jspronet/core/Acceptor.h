@@ -50,11 +50,13 @@ class ConnectionSlot;
  * two peers can never collide. An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) maps to the IPv4
  * key, so a dual-stack listener counts both spellings of the same peer together.
  */
+constexpr std::size_t IPV6_ADDRESS_BYTES = 16;
+
 struct PeerKey {
    /** @brief Address family: 4 for IPv4, 6 for IPv6, 0 for an unset key. */
    std::uint8_t family_{0};
    /** @brief Network-order address bytes; IPv4 uses the first four, the rest stay zero. */
-   std::array<std::uint8_t, 16> address_{};
+   std::array<std::uint8_t, IPV6_ADDRESS_BYTES> address_{};
    /** @brief IPv6 scope identifier, zero when not scoped. */
    std::uint32_t scope_id_{0};
 
@@ -193,6 +195,8 @@ public:
 
    Acceptor(Acceptor const&)            = delete;
    Acceptor& operator=(Acceptor const&) = delete;
+   Acceptor(Acceptor&&)                 = delete;
+   Acceptor& operator=(Acceptor&&)      = delete;
 
    /**
     * @brief Accept the next pending connection, draining the backlog first.

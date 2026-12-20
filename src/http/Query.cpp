@@ -27,6 +27,9 @@ SOFTWARE.
 namespace transport {
 namespace {
 
+constexpr unsigned HEX_LETTER_OFFSET = 10;
+constexpr unsigned HEX_NIBBLE_SHIFT  = 4;
+
 bool
 IsHex(char value) noexcept {
    return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f')
@@ -40,19 +43,22 @@ HexValue(char value) noexcept {
    }
 
    if (value >= 'a' && value <= 'f') {
-      return static_cast<unsigned>(value - 'a' + 10);
+      return static_cast<unsigned>(value - 'a' + HEX_LETTER_OFFSET);
    }
 
-   return static_cast<unsigned>(value - 'A' + 10);
+   return static_cast<unsigned>(value - 'A' + HEX_LETTER_OFFSET);
 }
 
 void
 AppendDecoded(std::string& output, std::string_view input, bool plus_as_space) {
    for (std::size_t i = 0; i < input.size(); ++i) {
-      char const value = input[i];
-      if (value == '%' && i + 2 < input.size() && IsHex(input[i + 1]) && IsHex(input[i + 2])) {
-         auto const byte =
-           static_cast<char>((HexValue(input[i + 1]) << 4) | HexValue(input[i + 2]));
+      char const value = input.at(i);
+      if (
+        value == '%' && i + 2 < input.size() && IsHex(input.at(i + 1)) && IsHex(input.at(i + 2))
+      ) {
+         auto const byte = static_cast<char>(
+           (HexValue(input.at(i + 1)) << HEX_NIBBLE_SHIFT) | HexValue(input.at(i + 2))
+         );
          output.push_back(byte);
          i += 2;
       } else if (value == '+' && plus_as_space) {

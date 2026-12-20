@@ -38,6 +38,7 @@ ConnectImpl(SocketReadiness& readiness, Url url, WebSocketClientOptions options)
    if (!url.WebSocket()) {
       throw TransportError{ErrorCode::INVALID_URL, "URL scheme is not ws or wss"};
    }
+
    if (url.Secure() && (!options.tls_ || !options.tls_->Secured())) {
       throw TransportError{ErrorCode::TLS, "wss requires a client TLS engine"};
    }

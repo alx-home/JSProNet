@@ -249,7 +249,7 @@ private:
     *
     * @throws TransportError with `ErrorCode::TIMEOUT` when a bound has already elapsed.
     */
-   Duration RemainingBudget(Timeouts const& timeouts) const {
+   [[nodiscard]] Duration RemainingBudget(Timeouts const& timeouts) const noexcept(false) {
       auto const now    = ReadClock::now();
       auto const budget = PhaseBudget(phase_, timeouts);
       // A zero idle timeout means "no idle bound"; the header budget then starts at once, so a

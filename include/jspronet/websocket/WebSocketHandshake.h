@@ -41,6 +41,8 @@ namespace transport {
 /**
  * @brief Validates an HTTP upgrade request and builds the matching WebSocket handshake response.
  */
+constexpr std::size_t SHA1_DIGEST_BYTES = 20;
+
 class WebSocketHandshake {
 public:
    /** @brief Upgrade response bytes together with the extensions negotiated for the stream. */
@@ -196,7 +198,7 @@ private:
    /** @brief Validate the base64 encoding of a 16-byte client key. */
    [[nodiscard]] static bool ValidKey(std::string_view key);
    /** @brief Compute the SHA-1 digest required by RFC 6455. */
-   [[nodiscard]] static std::array<std::uint8_t, 20> Digest(std::string_view input);
+   [[nodiscard]] static std::array<std::uint8_t, SHA1_DIGEST_BYTES> Digest(std::string_view input);
    /** @brief Encode bytes in standard padded base64. */
    [[nodiscard]] static std::string Base64(std::span<std::uint8_t const> bytes);
 };

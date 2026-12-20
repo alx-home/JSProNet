@@ -1,0 +1,153 @@
+name: Benchmark
+
+# Measures the Release `transport_benchmark` on every push to `master`, refreshes the generated
+# benchmark tables in README.md and `benchmarks/baseline.json`, and opens or updates a
+# `performance-regression` issue when a metric degrades beyond the tolerance defined in
+# `scripts/update_benchmark_readme.py`.
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    name: Benchmark and refresh README
+    # Only the canonical repository has a writable token for the README commit and issues.
+    if: ${{ github.repository == 'alx-home/JSProNet' && github.actor != 'github-actions[bot]' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      issues: write
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        # This job intentionally commits the refreshed benchmark results back to master.
+        # ci:allow-persist-credentials
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gcc-14 g++-14 libssl-dev zlib1g-dev python3
+
+      - name: Configure Release
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-benchmark -G Ninja \
+            -DCMAKE_C_COMPILER=gcc-14 \
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DJSPRONET_BUILD_TESTS=ON \
+            -DJSPRONET_COMPRESSION=zlib \
+            -DJSPROCPP_BUILD_TESTS=OFF
+
+      - name: Build benchmark
+        run: |
+          set -euo pipefail
+          cmake --build build-benchmark --target transport_benchmark --parallel "$(nproc)"
+
+      - name: Run benchmark
+        run: |
+          set -euo pipefail
+          mkdir -p benchmark-output
+          # Five independent passes: the update script takes the median of every metric so a
+          # single noisy sample on a shared runner cannot hide or fake a regression.
+          for run in 1 2 3 4 5; do
+            ./build-benchmark/transport_benchmark \
+              --benchmark-samples 10 --benchmark-resamples 100 \
+              > "benchmark-output/run-${run}.txt" 2>&1
+          done
+
+      - name: Refresh README and baseline
+        id: refresh
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 scripts/update_benchmark_readme.py \
+            --readme README.md \
+            --baseline benchmarks/baseline.json \
+            --output-dir benchmark-output \
+            --runs benchmark-output/run-*.txt \
+            --commit "${GITHUB_SHA}" \
+            --run-url "${RUN_URL}" \
+            --runner "GitHub Actions ubuntu-24.04 (GCC 14, Release)" \
+            --update-baseline
+          if [ -s benchmark-output/regressions.md ]; then
+            echo "regressions=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "regressions=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit refreshed benchmark results
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- README.md benchmarks/baseline.json; then
+            echo "No benchmark changes to commit."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md benchmarks/baseline.json
+          git commit -m "chore(benchmark): refresh results for ${GITHUB_SHA::7} [skip ci]"
+
+          for attempt in 1 2 3; do
+            git fetch origin master
+            if git rebase origin/master && git push origin HEAD:master; then
+              exit 0
+            fi
+            git rebase --abort 2>/dev/null || true
+            sleep 3
+          done
+          echo "Unable to push refreshed benchmark results." >&2
+          exit 1
+
+      - name: Upload benchmark report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: jspronet-benchmark-report
+          path: benchmark-output
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: File performance regression issue
+        if: ${{ always() && steps.refresh.outputs.regressions == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          gh label create performance-regression --color b60205 \
+            --description "Automated benchmark degradation" 2>/dev/null || true
+          body="$(cat benchmark-output/regressions.md)"
+          body="${body}
+
+          Run: ${RUN_URL}
+          Commit: \`${COMMIT_SHA}\`"
+          existing="$(gh issue list --label performance-regression --state open --limit 1 --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "Performance regression detected" --label performance-regression --body "$body"
+          fi

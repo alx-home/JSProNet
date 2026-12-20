@@ -65,6 +65,8 @@ public:
 
    IClientTlsEngine(IClientTlsEngine const&)            = delete;
    IClientTlsEngine& operator=(IClientTlsEngine const&) = delete;
+   IClientTlsEngine(IClientTlsEngine&&)                 = delete;
+   IClientTlsEngine& operator=(IClientTlsEngine&&)      = delete;
 
    /**
     * @brief Secure an established plain TCP transport.

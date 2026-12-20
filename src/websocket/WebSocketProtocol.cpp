@@ -34,17 +34,46 @@ SOFTWARE.
 #endif
 
 #if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
+#   define ZLIB_CONST
 #   include <zlib.h>
 #   include <array>
 #endif
 
 #include <algorithm>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
 namespace transport {
+namespace {
+
+/**
+ * @brief View a byte range as the unsigned-byte element type a C API expects.
+ *
+ * zlib and wslay take `unsigned char const*` where the standard library stores `char`. The address
+ * round-trips through an integer of pointer width so no pointer-to-pointer cast is performed.
+ */
+template <typename T>
+[[nodiscard]] std::span<T const>
+AsByteSpan(std::span<char const> bytes) noexcept {
+   auto const address = std::bit_cast<std::uintptr_t>(bytes.data());
+   return {std::bit_cast<T const*>(address), bytes.size()};
+}
+
+/** @brief Append the object representation of `bytes` to `output`. */
+void
+AppendBytes(std::string& output, std::span<std::byte const> bytes) {
+   auto const old_size = output.size();
+   output.resize(old_size + bytes.size());
+   std::ranges::copy(bytes, std::as_writable_bytes(std::span{output}).subspan(old_size).begin());
+}
+
+}  // namespace
 
 #if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
 namespace {
@@ -52,20 +81,79 @@ namespace {
 /** @brief Tail of a deflated message per RFC 7692 7.2.1, stripped on send and restored on receive.
  */
 constexpr std::array<char, 4> DEFLATE_TAIL{'\x00', '\x00', '\xff', '\xff'};
+constexpr std::size_t         DEFLATE_CHUNK_BYTES = 4096;
+
+/** @brief Result of one raw-DEFLATE inflate call. */
+struct InflateStep {
+   int         status_{};
+   std::size_t produced_{};
+};
+
+/** @brief What the decompression loop should do after one inflate call. */
+enum class InflateOutcome : std::uint8_t {
+   CONTINUE,   /**< More input remains buffered; inflate again. */
+   DONE,       /**< The message is complete. */
+   STREAM_END, /**< The peer ended the DEFLATE stream; reset and stop. */
+   INVALID,    /**< The compressed data is malformed. */
+};
+
+/** @brief Inflate one chunk of a compressed message into `output`. */
+InflateStep
+InflateChunk(z_stream& inflater, std::string& output) {
+   std::array<unsigned char, DEFLATE_CHUNK_BYTES> chunk{};
+   inflater.next_out  = chunk.data();
+   inflater.avail_out = static_cast<uInt>(chunk.size());
+   int const status   = inflate(&inflater, Z_SYNC_FLUSH);
+
+   auto const produced = chunk.size() - inflater.avail_out;
+   AppendBytes(output, std::as_bytes(std::span{chunk}.first(produced)));
+   return InflateStep{.status_ = status, .produced_ = produced};
+}
+
+/** @brief Whether inflate consumed all input and produced all output it can. */
+bool
+InflateDrained(z_stream const& inflater, InflateStep const& step) {
+   if (inflater.avail_in != 0) {
+      return false;
+   }
+
+   return step.produced_ == 0 || inflater.avail_out != 0;
+}
+
+/** @brief Classify one inflate call into the next loop action. */
+InflateOutcome
+ClassifyInflate(z_stream const& inflater, InflateStep const& step) {
+   if (step.status_ == Z_STREAM_END) {
+      return InflateOutcome::STREAM_END;
+   }
+
+   if (step.status_ == Z_OK) {
+      return InflateDrained(inflater, step) ? InflateOutcome::DONE : InflateOutcome::CONTINUE;
+   }
+
+   if (step.status_ == Z_BUF_ERROR && inflater.avail_in == 0 && step.produced_ == 0) {
+      return InflateOutcome::DONE;
+   }
+
+   return InflateOutcome::INVALID;
+}
 
 }  // namespace
 #endif
 
 class WebSocketProtocol::Impl {
 public:
+   Impl(Impl const&)            = delete;
+   Impl& operator=(Impl const&) = delete;
+   Impl(Impl&&)                 = delete;
+   Impl& operator=(Impl&&)      = delete;
+
    /** @brief Create the framing context for the requested role and message ceiling. */
    explicit Impl(
      WebSocketProtocol::Role role,
      std::size_t             max_message_bytes = WebSocketProtocol::DEFAULT_MAX_MESSAGE_BYTES
    )
-#if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
       : role_{role}
-#endif
       , max_message_bytes_{
           max_message_bytes == 0 ? WebSocketProtocol::DEFAULT_MAX_MESSAGE_BYTES : max_message_bytes
         } {
@@ -197,7 +285,7 @@ public:
          std::string           compressed = Compress(message);
          wslay_event_msg const item{
            .opcode     = static_cast<std::uint8_t>(opcode),
-           .msg        = reinterpret_cast<std::uint8_t const*>(compressed.data()),
+           .msg        = AsByteSpan<std::uint8_t>(std::span<char const>{compressed}).data(),
            .msg_length = compressed.size()
          };
 
@@ -212,7 +300,7 @@ public:
 
       wslay_event_msg const item{
         .opcode     = static_cast<std::uint8_t>(opcode),
-        .msg        = reinterpret_cast<std::uint8_t const*>(message.data()),
+        .msg        = AsByteSpan<std::uint8_t>(std::span<char const>{message}).data(),
         .msg_length = message.size()
       };
 
@@ -244,7 +332,7 @@ public:
    }
 
    /** @brief Return whether the peer may send more frames. */
-   bool WantsInput() const { return wslay_event_want_read(context_) != 0; }
+   [[nodiscard]] bool WantsInput() const { return wslay_event_want_read(context_) != 0; }
 
 private:
 #if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
@@ -257,12 +345,12 @@ private:
          static_cast<void>(deflateReset(&deflater_));
       }
 
-      deflater_.next_in  = reinterpret_cast<Bytef*>(const_cast<char*>(message.data()));
+      deflater_.next_in  = AsByteSpan<Bytef>(std::span<char const>{message}).data();
       deflater_.avail_in = static_cast<uInt>(message.size());
 
       std::string compressed{};
       for (;;) {
-         std::array<unsigned char, 4096> chunk{};
+         std::array<unsigned char, DEFLATE_CHUNK_BYTES> chunk{};
          deflater_.next_out  = chunk.data();
          deflater_.avail_out = static_cast<uInt>(chunk.size());
          int const status    = deflate(&deflater_, Z_SYNC_FLUSH);
@@ -271,7 +359,7 @@ private:
          }
 
          auto const produced = chunk.size() - deflater_.avail_out;
-         compressed.append(reinterpret_cast<char const*>(chunk.data()), produced);
+         AppendBytes(compressed, std::as_bytes(std::span{chunk}.first(produced)));
          if (deflater_.avail_out != 0 && deflater_.avail_in == 0) {
             break;
          }
@@ -288,7 +376,7 @@ private:
    }
 
    /** @brief Decompress one message with raw DEFLATE (RFC 7692 7.2.2). */
-   std::string Decompress(std::string_view message) {
+   std::string Decompress(std::span<std::byte const> message) {
       auto const peer_no_context_takeover = role_ == WebSocketProtocol::Role::CLIENT
                                               ? deflate_.server_no_context_takeover_
                                               : deflate_.client_no_context_takeover_;
@@ -296,42 +384,33 @@ private:
          static_cast<void>(inflateReset(&inflater_));
       }
 
-      std::string input{message};
+      std::string input(message.size(), '\0');
+      std::ranges::copy(message, std::as_writable_bytes(std::span{input}).begin());
       input.append(DEFLATE_TAIL.data(), DEFLATE_TAIL.size());
 
-      inflater_.next_in  = reinterpret_cast<Bytef*>(input.data());
+      inflater_.next_in  = AsByteSpan<Bytef>(std::span<char const>{input}).data();
       inflater_.avail_in = static_cast<uInt>(input.size());
 
       std::string output{};
       for (;;) {
-         std::array<unsigned char, 4096> chunk{};
-         inflater_.next_out  = chunk.data();
-         inflater_.avail_out = static_cast<uInt>(chunk.size());
-         int const status    = inflate(&inflater_, Z_SYNC_FLUSH);
-
-         auto const produced = chunk.size() - inflater_.avail_out;
-         output.append(reinterpret_cast<char const*>(chunk.data()), produced);
+         auto const outcome = ClassifyInflate(inflater_, InflateChunk(inflater_, output));
          if (output.size() > max_message_bytes_) {
             throw std::runtime_error("WebSocket decompressed message is too large");
          }
 
-         if (status == Z_OK) {
-            if (inflater_.avail_in == 0 && (produced == 0 || inflater_.avail_out != 0)) {
-               break;
-            }
-            continue;
-         }
-
-         if (status == Z_BUF_ERROR && inflater_.avail_in == 0 && produced == 0) {
-            break;
-         }
-
-         if (status == Z_STREAM_END) {
+         if (outcome == InflateOutcome::STREAM_END) {
             // A peer that ended the DEFLATE stream itself; re-arm for the next message.
             static_cast<void>(inflateReset(&inflater_));
             break;
          }
-         throw std::runtime_error("Invalid compressed WebSocket message");
+
+         if (outcome == InflateOutcome::DONE) {
+            break;
+         }
+
+         if (outcome == InflateOutcome::INVALID) {
+            throw std::runtime_error("Invalid compressed WebSocket message");
+         }
       }
       return output;
    }
@@ -473,16 +552,18 @@ private:
                throw std::runtime_error("Compressed WebSocket message was not negotiated");
             }
 
-            value = self.Decompress(
-              std::string_view{reinterpret_cast<char const*>(message->msg), message->msg_length}
-            );
+            value = self.Decompress(std::as_bytes(std::span{message->msg, message->msg_length}));
 #else
             throw std::runtime_error(
               "Compressed WebSocket message received without compression support"
             );
 #endif
          } else if (message->msg_length > 0) {
-            value.assign(reinterpret_cast<char const*>(message->msg), message->msg_length);
+            value.resize(message->msg_length);
+            std::ranges::copy(
+              std::as_bytes(std::span{message->msg, message->msg_length}),
+              std::as_writable_bytes(std::span{value}).begin()
+            );
          }
 
          self.messages_.push_back(std::move(value));
@@ -494,13 +575,13 @@ private:
       }
    }
 
-#if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
    WebSocketProtocol::Role role_{WebSocketProtocol::Role::SERVER};
-   WebSocketDeflate        deflate_{};
-   z_stream                deflater_{};
-   z_stream                inflater_{};
-   bool                    deflater_ready_{false};
-   bool                    inflater_ready_{false};
+#if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
+   WebSocketDeflate deflate_{};
+   z_stream         deflater_{};
+   z_stream         inflater_{};
+   bool             deflater_ready_{false};
+   bool             inflater_ready_{false};
 #endif
    std::size_t              max_message_bytes_{WebSocketProtocol::DEFAULT_MAX_MESSAGE_BYTES};
    wslay_event_context_ptr  context_{};
