@@ -982,6 +982,66 @@ TEST_CASE("The guard produces hardened refusal statuses and quotas", "[security]
    REQUIRE(other_unauthorized->status_ == Status::UNAUTHORIZED);
 }
 
+TEST_CASE("A shared session store lets several policies accept the same session", "[security]") {
+   auto const store = std::make_shared<InMemorySessionStore>(16);
+
+   SecurityPolicy node_a{SecurityOptions{}, store};
+   SecurityPolicy node_b{SecurityOptions{}, store};
+   REQUIRE(node_a.Sessions() == store);
+   REQUIRE(node_b.Sessions() == store);
+
+   // Session issued on node A is accepted by node B (shared store), and sliding renewal is
+   // persisted back to the store.
+   auto const id = node_a.IssueSession();
+   REQUIRE(store->Count() == 1);
+   REQUIRE(node_b.ValidateSession(id));
+   auto const record = store->Find(id);
+   REQUIRE(record.has_value());
+   REQUIRE(record->expires_ms_ > record->created_ms_);
+
+   // Revoking on node B removes it for node A as well.
+   node_b.RevokeSession(id);
+   REQUIRE_FALSE(node_a.ValidateSession(id));
+   REQUIRE(store->Count() == 0);
+
+   // Two policies with no explicit store do not share sessions.
+   SecurityPolicy isolated{SecurityOptions{}};
+   REQUIRE(isolated.Sessions() != store);
+   auto const private_id = isolated.IssueSession();
+   REQUIRE_FALSE(node_a.ValidateSession(private_id));
+}
+
+TEST_CASE("InMemorySessionStore purges expired records and caps capacity", "[security]") {
+   InMemorySessionStore store{3};
+   REQUIRE(store.MaxEntries() == 3);
+
+   REQUIRE(store.Insert("a", SessionRecord{.created_ms_ = 0, .expires_ms_ = 100}));
+   REQUIRE_FALSE(store.Insert("a", SessionRecord{.created_ms_ = 0, .expires_ms_ = 100}));
+   REQUIRE(store.Insert("b", SessionRecord{.created_ms_ = 0, .expires_ms_ = 200}));
+   REQUIRE(store.Insert("c", SessionRecord{.created_ms_ = 0, .expires_ms_ = 300}));
+   REQUIRE(store.Count() == 3);
+
+   // Existing entries are updated in place.
+   store.Update("b", SessionRecord{.created_ms_ = 0, .expires_ms_ = 250});
+   REQUIRE(store.Find("b")->expires_ms_ == 250);
+
+   // Purging at t=100 removes "a"; lowering the ceiling below the current count evicts the
+   // soonest to expire ("b") first.
+   store.PurgeExpired(100, 3);
+   REQUIRE_FALSE(store.Find("a").has_value());
+   REQUIRE(store.Insert("d", SessionRecord{.created_ms_ = 100, .expires_ms_ = 400}));
+   store.PurgeExpired(100, 2);
+   REQUIRE(store.Count() == 2);
+   REQUIRE_FALSE(store.Find("b").has_value());
+   REQUIRE(store.Find("c").has_value());
+   REQUIRE(store.Find("d").has_value());
+
+   store.Erase("c");
+   REQUIRE(store.Count() == 1);
+   store.Clear();
+   REQUIRE(store.Count() == 0);
+}
+
 TEST_CASE("Secrets can be rotated without dropping the previous one", "[security]") {
    SecurityPolicy policy{ProxyOptions()};
    REQUIRE(policy.ActiveSecretCount() == 1);

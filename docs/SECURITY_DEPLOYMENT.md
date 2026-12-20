@@ -204,6 +204,38 @@ are revoked (`RevokeAllSessions()`).
 5. If compromise is suspected: `RevokeAllSessions()` immediately after rotation and audit the
    access log for `401`/`403`/`429` bursts.
 
+## 5b. Session persistence (multi-instance and restarts)
+
+By default `SecurityPolicy` keeps sessions in an `InMemorySessionStore`: a restart invalidates every
+session and several instances do not share them. For horizontal scaling or restart survival, pass a
+shared `ISessionStore` implementation to `SecurityPolicy` or `Secure`:
+
+```cpp
+// Any thread-safe implementation backed by a shared service (Redis, SQLite, shared memory...).
+class RedisSessionStore final : public transport::ISessionStore {
+public:
+   bool Insert(std::string_view id, transport::SessionRecord const& record) override;
+   std::optional<transport::SessionRecord> Find(std::string_view id) const override;
+   void Update(std::string_view id, transport::SessionRecord const& record) override;
+   void Erase(std::string_view id) override;
+   void Clear() override;
+   std::size_t Count() const override;
+   void PurgeExpired(std::int64_t now_ms, std::size_t max_entries) override;
+};
+
+auto store  = std::make_shared<RedisSessionStore>(/* ... */);
+auto policy = transport::Secure(config, options, store);
+// or: SecurityPolicy policy{options, store};
+```
+
+`SessionRecord` uses absolute Unix epoch milliseconds (`created_ms_`, `expires_ms_`) so records are
+comparable across machines with synchronised clocks. The policy handles expiration (sliding
+`session_ttl_` and absolute `session_absolute_ttl_`), sliding renewal (`Update`), revocation
+(`Erase`/`Clear`) and capacity (`PurgeExpired(now, max_entries)`); the store only persists records.
+For a shared store configure expiry in the backing service as well (TTL) so abandoned sessions do
+not accumulate. `policy->Sessions()` returns the store in use; `InMemorySessionStore` is available
+for tests and single-node deployments.
+
 ## 6. Access logs
 
 `SecurityPolicy::LogAccess` emits one JSON line per exchange:
@@ -247,24 +279,32 @@ are revoked (`RevokeAllSessions()`).
 
 Already in the repository:
 
-- `security_test` (`tests/SecurityTest.cpp`): 27 cases, 462 assertions covering cryptographic
-  primitives, exposure profiles, sessions, authorization/origin matrix, rate limiter, forwarded
-  header spoofing and /64 aggregation, security headers, request ids, access-log redaction, secret
-  rotation, bans/auto-ban, proxy-trust rules, WebSocket message/deflate limits, rotating log sink,
-  in-flight budget, PROXY protocol v1, and TLS reload/version validation.
+- `security_test` (`tests/SecurityTest.cpp`): 29 cases, 487 assertions covering cryptographic
+  primitives, exposure profiles, sessions and the pluggable session store, authorization/origin
+  matrix, rate limiter, forwarded header spoofing and /64 aggregation, security headers, request
+  ids, access-log redaction, secret rotation, bans/auto-ban, proxy-trust rules, WebSocket
+  message/deflate limits, rotating log sink, in-flight budget, PROXY protocol v1, and TLS
+  reload/version validation.
+- `tls_security_test` (`tests/TlsSecurityTest.cpp`): end-to-end TLS tests for the `DIRECT`
+  profile — HTTPS with hardened headers/HSTS/Secure cookies, TLS version policy, certificate hot
+  reload (including failed reload keeping the old certificate), mutual TLS and HTTP/2 over TLS via
+  ALPN (OpenSSL section runs when OpenSSL is available; Schannel section runs on Windows).
 - Existing regression suites: `robustness_test`, `features_test`, `transport_integration_test`,
   `websocket_protocol_test`, `types_test`.
 - `.github/workflows/build.yml`: Debug, Linux tests with compression + HTTP/2, ASan + UBSan, TSan.
 - `.github/workflows/security.yml`: slowhttptest, nikto, nmap, h2spec, h2load, websocat and raw
-  probes against `security_server`, plus raw probes (`scripts/security_probes_secure.py`) against
-  `security_server_secure` (built with `transport::Secure`), cookie enforcement, response hardening,
-  WebSocket oversize and rate-limit checks, and an HTTP/1.1 `h2load` + `websocat` stress pass.
+  probes against `security_server`, plus against `security_server_secure` (built with
+  `transport::Secure`): raw probes over HTTP (`--tls` off) and over TLS (`--tls`, with nmap
+  `ssl-enum-ciphers` confirming TLS 1.2/1.3 and no legacy versions), slowhttptest (H/B/R/X), nikto,
+  nmap and an HTTP/1.1 `h2load` + `websocat` stress pass. `h2spec` covers the HTTP/2 engine through
+  `security_server`; cleartext `h2c` is deliberately disabled by `Secure`.
 - Fuzz harnesses (`-DJSPRONET_BUILD_FUZZERS=ON -DCMAKE_CXX_COMPILER=clang++`):
   `FuzzHttpRequestParser`, `FuzzWebSocketHandshake`, `FuzzWebSocketProtocol`,
   `FuzzSecurityParsers`. Run each for at least 24 hours before a public launch and on every change
   to parsers or `Security.cpp`.
 - `scripts/security_probes_secure.py` can be run locally against a built
-  `security_server_secure --port N --secret S`.
+  `security_server_secure --port N --secret S` (add `--tls --origin https://localhost:N` and
+  `--tls-cert/--tls-key` or `--pfx/--pfx-password` on the server for the TLS edition).
 
 Before opening the port, run the external suite against the release build with your actual
 `SecurityOptions` (hosts, origins, secret length, rate limits), confirm all probes pass and the
@@ -298,6 +338,29 @@ server log contains no secret, then commission an independent penetration test.
 - [ ] Direct exposure: port scan shows only TLS port; certificate chain valid; no debug endpoints.
 - [ ] Sanitizer runs (ASan/UBSan/TSan) and fuzzers clean; dependency versions current (llhttp,
       wslay, nghttp2, OpenSSL/Schannel).
+
+## 9b. Commissioning an independent penetration test
+
+1. **Scope and rules of engagement**: define target hostnames/ports, profiles (`REVERSE_PROXY`
+   and/or `DIRECT`), your real `SecurityOptions` (allowed hosts/origins, secret length, rate
+   limits), test window, emergency contact, and whether production data is involved (prefer a
+   staging clone). Written authorisation is required before scanning.
+2. **Build the artefact**: Release build of your server, same compiler flags and dependency
+   versions as production, with the hardened configuration. Provide the tester the built binary
+   (or a staging endpoint), TLS certificate details, and a test secret.
+3. **Provide the checklist**: use section 9 above as the baseline test plan; add application
+   routes, authentication flows and any custom guard/session store behaviour.
+4. **Choose the provider**: an independent firm or a reputable platform-backed tester; avoid
+   testing only with automated scanners — require manual HTTP desync, WebSocket, session and
+   logic testing (OWASP WSTG + MASTG-style methodology, CVSS-scored findings).
+5. **Run the automated portion first**: `scripts/security-stress.sh` against `security_server`
+   and the hardened stages in `.github/workflows/security.yml` against `security_server_secure`
+   (HTTP and TLS editions, slowhttptest, nikto, nmap, h2load, websocat); fix anything found before
+   paying for manual testing.
+6. **Triage**: require a report with reproduction steps, severity (Critical/High/Medium/Low),
+   affected component and remediation advice. Re-test every Critical/High on a fixed build.
+7. **Go/no-go**: no open Critical/High; Medium accepted in writing; findings added to the
+   repository's issue tracker and regression tests added for each confirmed bug.
 
 ## 10. Known limitations
 

@@ -718,7 +718,89 @@ RotatingLogSink::Healthy() const noexcept {
    return healthy_;
 }
 
-SecurityPolicy::SecurityPolicy(SecurityOptions options) noexcept(false) {
+InMemorySessionStore::InMemorySessionStore(std::size_t max_entries) noexcept
+   : max_entries_{max_entries == 0 ? 1 : max_entries} {}
+
+bool
+InMemorySessionStore::Insert(std::string_view id, SessionRecord const& record) {
+   std::scoped_lock lock{mutex_};
+   return entries_.emplace(std::string{id}, record).second;
+}
+
+std::optional<SessionRecord>
+InMemorySessionStore::Find(std::string_view id) const {
+   std::scoped_lock lock{mutex_};
+   auto const       it = entries_.find(std::string{id});
+   if (it == entries_.end()) {
+      return std::nullopt;
+   }
+
+   return it->second;
+}
+
+void
+InMemorySessionStore::Update(std::string_view id, SessionRecord const& record) {
+   std::scoped_lock lock{mutex_};
+   entries_.insert_or_assign(std::string{id}, record);
+}
+
+void
+InMemorySessionStore::Erase(std::string_view id) {
+   std::scoped_lock lock{mutex_};
+   entries_.erase(std::string{id});
+}
+
+void
+InMemorySessionStore::Clear() {
+   std::scoped_lock lock{mutex_};
+   entries_.clear();
+}
+
+std::size_t
+InMemorySessionStore::Count() const {
+   std::scoped_lock lock{mutex_};
+   return entries_.size();
+}
+
+void
+InMemorySessionStore::PurgeExpired(std::int64_t now_ms, std::size_t max_entries) {
+   std::scoped_lock lock{mutex_};
+   for (auto it = entries_.begin(); it != entries_.end();) {
+      if (it->second.expires_ms_ <= now_ms) {
+         it = entries_.erase(it);
+      } else {
+         ++it;
+      }
+   }
+
+   // Evict the sessions expiring soonest until the ceiling is met.
+   while (entries_.size() > max_entries) {
+      auto oldest = entries_.begin();
+      for (auto candidate = std::next(entries_.begin()); candidate != entries_.end(); ++candidate) {
+         if (candidate->second.expires_ms_ < oldest->second.expires_ms_) {
+            oldest = candidate;
+         }
+      }
+
+      entries_.erase(oldest);
+   }
+}
+
+std::int64_t
+SecurityPolicy::ToEpochMs(Clock::time_point point) const noexcept {
+   auto const wall_now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::system_clock::now().time_since_epoch()
+   )
+                           .count();
+   auto const delta =
+     std::chrono::duration_cast<std::chrono::milliseconds>(point - Clock::now()).count();
+   return wall_now + delta;
+}
+
+SecurityPolicy::SecurityPolicy(
+  SecurityOptions                options,
+  std::shared_ptr<ISessionStore> session_store
+) noexcept(false) {
    local_token_      = RandomTokenHex(32);
    explicit_origins_ = !options.allowed_origins_.empty();
 
@@ -834,8 +916,10 @@ SecurityPolicy::SecurityPolicy(SecurityOptions options) noexcept(false) {
       options.max_banned_clients_ = 1;
    }
 
-   options_ = std::move(options);
-   secret_  = options_.exposure_ == Exposure::LOCAL ? local_token_ : options_.shared_secret_;
+   options_       = std::move(options);
+   secret_        = options_.exposure_ == Exposure::LOCAL ? local_token_ : options_.shared_secret_;
+   session_store_ = session_store ? std::move(session_store)
+                                  : std::make_shared<InMemorySessionStore>(MAX_SESSIONS);
 
    if (!explicit_origins_) {
       switch (options_.exposure_) {
@@ -1113,33 +1197,23 @@ SecurityPolicy::GetStats() const noexcept {
 
 std::string
 SecurityPolicy::IssueSession() const noexcept(false) {
-   auto const id  = RandomTokenHex(SESSION_ID_BYTES);
-   auto const now = Clock::now();
+   auto const id     = RandomTokenHex(SESSION_ID_BYTES);
+   auto const now    = Clock::now();
+   auto const now_ms = ToEpochMs(now);
+   auto const ttl_ms =
+     std::chrono::duration_cast<std::chrono::milliseconds>(options_.session_ttl_).count();
 
-   std::scoped_lock lock{session_mutex_};
-   for (auto it = sessions_.begin(); it != sessions_.end();) {
-      bool const expired =
-        it->second.expires_at_ <= now
-        || (options_.session_absolute_ttl_.count() > 0 && it->second.created_at_ + options_.session_absolute_ttl_ <= now);
-      if (expired) {
-         it = sessions_.erase(it);
-      } else {
-         ++it;
-      }
+   try {
+      session_store_->PurgeExpired(now_ms, MAX_SESSIONS > 0 ? MAX_SESSIONS - 1 : 0);
+   } catch (...) {
    }
 
-   if (sessions_.size() >= MAX_SESSIONS) {
-      auto const oldest =
-        std::ranges::min_element(sessions_, [](auto const& left, auto const& right) {
-           return left.second.expires_at_ < right.second.expires_at_;
-        });
-
-      if (oldest != sessions_.end()) {
-         sessions_.erase(oldest);
-      }
+   if (!session_store_->Insert(
+         id, SessionRecord{.created_ms_ = now_ms, .expires_ms_ = now_ms + ttl_ms}
+       )) {
+      throw std::runtime_error("Session store refused a freshly generated session identifier");
    }
 
-   sessions_.emplace(id, Session{.expires_at_ = now + options_.session_ttl_, .created_at_ = now});
    return id;
 }
 
@@ -1154,29 +1228,47 @@ SecurityPolicy::ValidateSession(std::string_view id, Clock::time_point now) cons
       return false;
    }
 
-   std::scoped_lock lock{session_mutex_};
-   auto const       it = sessions_.find(std::string{id});
-   if (it == sessions_.end()) {
+   std::optional<SessionRecord> record{};
+   try {
+      record = session_store_->Find(id);
+   } catch (...) {
       return false;
    }
 
-   bool const expired =
-     it->second.expires_at_ <= now
-     || (options_.session_absolute_ttl_.count() > 0 && it->second.created_at_ + options_.session_absolute_ttl_ <= now);
+   if (!record) {
+      return false;
+   }
+
+   auto const now_ms = ToEpochMs(now);
+   auto const ttl_ms =
+     std::chrono::duration_cast<std::chrono::milliseconds>(options_.session_ttl_).count();
+   auto const absolute_ms =
+     std::chrono::duration_cast<std::chrono::milliseconds>(options_.session_absolute_ttl_).count();
+   bool const expired = record->expires_ms_ <= now_ms
+                        || (absolute_ms > 0 && record->created_ms_ + absolute_ms <= now_ms);
    if (expired) {
-      sessions_.erase(it);
+      try {
+         session_store_->Erase(id);
+      } catch (...) {
+      }
+
       return false;
    }
 
-   it->second.expires_at_ = now + options_.session_ttl_;
+   record->expires_ms_ = now_ms + ttl_ms;
+   try {
+      session_store_->Update(id, *record);
+   } catch (...) {
+      return false;
+   }
+
    return true;
 }
 
 void
 SecurityPolicy::RevokeSession(std::string_view id) noexcept {
    try {
-      std::scoped_lock lock{session_mutex_};
-      sessions_.erase(std::string{id});
+      session_store_->Erase(id);
    } catch (...) {
    }
 }
@@ -1184,8 +1276,7 @@ SecurityPolicy::RevokeSession(std::string_view id) noexcept {
 void
 SecurityPolicy::RevokeAllSessions() noexcept {
    try {
-      std::scoped_lock lock{session_mutex_};
-      sessions_.clear();
+      session_store_->Clear();
    } catch (...) {
    }
 }
@@ -1193,8 +1284,7 @@ SecurityPolicy::RevokeAllSessions() noexcept {
 std::size_t
 SecurityPolicy::SessionCount() const noexcept {
    try {
-      std::scoped_lock lock{session_mutex_};
-      return sessions_.size();
+      return session_store_->Count();
    } catch (...) {
       return 0;
    }
@@ -1629,8 +1719,12 @@ SecurityPolicy::MakeResponseFilter() {
 }
 
 std::shared_ptr<SecurityPolicy>
-Secure(ServerConfig& config, SecurityOptions options) noexcept(false) {
-   auto policy = std::make_shared<SecurityPolicy>(std::move(options));
+Secure(
+  ServerConfig&                  config,
+  SecurityOptions                options,
+  std::shared_ptr<ISessionStore> session_store
+) noexcept(false) {
+   auto policy = std::make_shared<SecurityPolicy>(std::move(options), std::move(session_store));
 
    auto const& settled = policy->Options();
    if (settled.tls_) {

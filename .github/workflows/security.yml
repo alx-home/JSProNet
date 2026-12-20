@@ -105,6 +105,77 @@ jobs:
             exit 1
           fi
 
+      - name: Run hardened policy probes over TLS
+        run: |
+          set -euo pipefail
+          SECRET="$(python3 -c 'import os; print(os.urandom(24).hex())')"
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout security-stress-report/secure-tls.key \
+            -out security-stress-report/secure-tls.crt \
+            -days 7 -subj "/CN=localhost" \
+            -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" > /dev/null 2>&1
+          ./build-security/security_server_secure --port 18083 --secret "$SECRET" \
+            --tls-cert security-stress-report/secure-tls.crt \
+            --tls-key security-stress-report/secure-tls.key --alpn http/1.1 --quiet \
+            > security-stress-report/secure-tls.out 2> security-stress-report/secure-tls.err &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+          for _ in $(seq 1 50); do
+            if grep -q listening security-stress-report/secure-tls.out 2>/dev/null; then
+              break
+            fi
+            sleep 0.1
+          done
+          python3 scripts/security_probes_secure.py --port 18083 --secret "$SECRET" --tls \
+            --tls-ca security-stress-report/secure-tls.crt --origin https://localhost:18083
+          if grep -qF "$SECRET" security-stress-report/secure-tls.err; then
+            echo "secret leaked into TLS server logs" >&2
+            exit 1
+          fi
+          nmap -sV --script ssl-enum-ciphers -p 18083 127.0.0.1 \
+            > security-stress-report/secure-tls-nmap.txt 2>&1
+          cat security-stress-report/secure-tls-nmap.txt
+          grep -Eq 'TLSv1\.(2|3):' security-stress-report/secure-tls-nmap.txt
+          if grep -Eq 'TLSv1\.(0|1):' security-stress-report/secure-tls-nmap.txt; then
+            echo "legacy TLS version offered by the DIRECT profile" >&2
+            exit 1
+          fi
+
+      - name: Run external scanners against the hardened policy target
+        run: |
+          set -euo pipefail
+          SECRET="$(python3 -c 'import os; print(os.urandom(24).hex())')"
+          ./build-security/security_server_secure --port 18084 --secret "$SECRET" \
+            --rps 100000 --burst 100000 --ban-threshold 100000000 --quiet \
+            > security-stress-report/secure-scan.out 2> security-stress-report/secure-scan.err &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+          for _ in $(seq 1 50); do
+            if grep -q listening security-stress-report/secure-scan.out 2>/dev/null; then
+              break
+            fi
+            sleep 0.1
+          done
+          for mode in H B R X; do
+            timeout 90 slowhttptest "-$mode" -c 50 -r 25 -i 1 -l 8 \
+              -u "http://127.0.0.1:18084/health" -p 2 \
+              -o "security-stress-report/secure-slow-$mode" \
+              > "security-stress-report/secure-slow-$mode.log" 2>&1 || true
+            if grep -aq 'service available: *NO' "security-stress-report/secure-slow-$mode.log"; then
+              echo "slowhttptest -$mode took the hardened target down" >&2
+              exit 1
+            fi
+          done
+          timeout 150 nikto -h http://127.0.0.1:18084 -nointeractive -maxtime 60s \
+            > security-stress-report/secure-nikto.txt 2>&1 || true
+          nmap -sV -p 18084 127.0.0.1 > security-stress-report/secure-nmap.txt 2>&1
+          cat security-stress-report/secure-nmap.txt
+          # The hardened target must still serve authenticated requests after the scans.
+          sleep 1
+          code="$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "X-JSProNet-Auth: $SECRET" http://127.0.0.1:18084/health)"
+          test "$code" = "200"
+
       - name: Stress hardened policy target (HTTP/1.1 and WebSocket)
         run: |
           set -euo pipefail

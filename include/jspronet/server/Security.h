@@ -181,6 +181,93 @@ private:
    bool               healthy_{false};
 };
 
+/** @brief Persistent record of one authenticated session, in Unix epoch milliseconds. */
+struct SessionRecord {
+   /** @brief Creation time in milliseconds since the Unix epoch. */
+   std::int64_t created_ms_{0};
+   /** @brief Expiry time in milliseconds since the Unix epoch (sliding). */
+   std::int64_t expires_ms_{0};
+};
+
+/**
+ * @brief Storage seam for `SecurityPolicy` sessions.
+ *
+ * The default `InMemorySessionStore` keeps sessions in the process and loses them on restart. An
+ * application that runs several server instances behind a load balancer can supply its own
+ * implementation backed by a shared store (Redis, SQLite, shared memory, ...) so a session issued
+ * by one instance is accepted by every other one. Implementations must be thread-safe; all
+ * methods may be called concurrently from handler threads.
+ *
+ * Timestamps are absolute Unix epoch milliseconds so records can be shared between processes and
+ * machines with synchronised clocks.
+ */
+class ISessionStore {
+public:
+   virtual ~ISessionStore()                       = default;
+   ISessionStore(ISessionStore const&)            = delete;
+   ISessionStore& operator=(ISessionStore const&) = delete;
+
+   /**
+    * @brief Store a new session record.
+    *
+    * @return True when inserted; false when an entry with that identifier already exists.
+    */
+   virtual bool Insert(std::string_view id, SessionRecord const& record) = 0;
+
+   /** @brief Look up a session record, or `std::nullopt` when absent. */
+   [[nodiscard]] virtual std::optional<SessionRecord> Find(std::string_view id) const = 0;
+
+   /** @brief Replace (or create) the record of an existing session identifier. */
+   virtual void Update(std::string_view id, SessionRecord const& record) = 0;
+
+   /** @brief Remove one session identifier; no-op when absent. */
+   virtual void Erase(std::string_view id) = 0;
+
+   /** @brief Remove every session identifier. */
+   virtual void Clear() = 0;
+
+   /** @brief Number of stored records (including expired ones not yet purged). */
+   [[nodiscard]] virtual std::size_t Count() const = 0;
+
+   /**
+    * @brief Remove expired records and enforce a capacity ceiling.
+    *
+    * Remove every record whose `expires_ms_` is at or before `now_ms`; then, while more than
+    * `max_entries` remain, remove the records with the smallest `expires_ms_` first.
+    */
+   virtual void PurgeExpired(std::int64_t now_ms, std::size_t max_entries) = 0;
+
+protected:
+   ISessionStore() = default;
+};
+
+/**
+ * @brief Default thread-safe in-memory session store used when none is supplied.
+ *
+ * Bounded by `max_entries_`; expired records and least-recently-expiring sessions are evicted on
+ * `PurgeExpired`. Process-local: sessions do not survive a restart and are not shared between
+ * instances.
+ */
+class InMemorySessionStore final : public ISessionStore {
+public:
+   explicit InMemorySessionStore(std::size_t max_entries = 4096) noexcept;
+
+   bool Insert(std::string_view id, SessionRecord const& record) override;
+   [[nodiscard]] std::optional<SessionRecord> Find(std::string_view id) const override;
+   void                      Update(std::string_view id, SessionRecord const& record) override;
+   void                      Erase(std::string_view id) override;
+   void                      Clear() override;
+   [[nodiscard]] std::size_t Count() const override;
+   void                      PurgeExpired(std::int64_t now_ms, std::size_t max_entries) override;
+
+   [[nodiscard]] std::size_t MaxEntries() const noexcept { return max_entries_; }
+
+private:
+   std::size_t                                    max_entries_{4096};
+   mutable std::mutex                             mutex_;
+   std::unordered_map<std::string, SessionRecord> entries_;
+};
+
 /** @brief Deployment options consumed by `SecurityPolicy` and `Secure`. */
 struct SecurityOptions {
    /** @brief Profile; defaults to `LOCAL`. */
@@ -267,11 +354,22 @@ public:
    /**
     * @brief Build the policy, validating and completing the options.
     *
+    * @param options       Deployment profile and secrets.
+    * @param session_store Session storage; null selects an in-memory store. Supply a shared
+    *                      implementation to accept sessions across several instances or across
+    *                      restarts.
+    *
     * @throws std::invalid_argument when the profile requirements are not met: missing/too short
     *         secret for `REVERSE_PROXY`/`DIRECT`, missing hosts, missing TLS engine for `DIRECT`,
     *         non-loopback bind for `LOCAL`/`REVERSE_PROXY`, or an unknown header/cookie name.
     */
-   explicit SecurityPolicy(SecurityOptions options) noexcept(false);
+   explicit SecurityPolicy(
+     SecurityOptions                options,
+     std::shared_ptr<ISessionStore> session_store = nullptr
+   ) noexcept(false);
+
+   /** @brief Session store in use. */
+   [[nodiscard]] std::shared_ptr<ISessionStore> Sessions() const noexcept { return session_store_; }
 
    SecurityPolicy(SecurityPolicy const&)            = delete;
    SecurityPolicy& operator=(SecurityPolicy const&) = delete;
@@ -486,10 +584,8 @@ public:
    [[nodiscard]] ServerConfig::ResponseFilter MakeResponseFilter();
 
 private:
-   struct Session {
-      Clock::time_point expires_at_{};
-      Clock::time_point created_at_{};
-   };
+   /** @brief Convert a policy clock time point to Unix epoch milliseconds. */
+   [[nodiscard]] std::int64_t ToEpochMs(Clock::time_point point) const noexcept;
 
    struct Bucket {
       double            tokens_{0.0};
@@ -516,8 +612,7 @@ private:
    std::string                                                local_token_;
    std::vector<std::string>                                   allowed_origins_;
    bool                                                       explicit_origins_{false};
-   mutable std::mutex                                         session_mutex_;
-   mutable std::unordered_map<std::string, Session> sessions_;
+   std::shared_ptr<ISessionStore>                             session_store_{};
    mutable std::mutex                                         rate_mutex_;
    mutable std::unordered_map<std::string, Bucket>            buckets_;
    mutable std::mutex                                         ban_mutex_;
@@ -562,7 +657,10 @@ private:
  * server->OnRequest(...);
  * ```
  */
-[[nodiscard]] std::shared_ptr<SecurityPolicy>
-Secure(ServerConfig& config, SecurityOptions options) noexcept(false);
+[[nodiscard]] std::shared_ptr<SecurityPolicy> Secure(
+  ServerConfig&                  config,
+  SecurityOptions                options,
+  std::shared_ptr<ISessionStore> session_store = nullptr
+) noexcept(false);
 
 }  // namespace transport

@@ -459,6 +459,13 @@ if(JSPRONET_BUILD_TESTS)
     transport_test(compression_test CompressionTest)
     transport_test(static_files_test StaticFilesTest)
     transport_test(features_test FeaturesTest)
+    transport_test(tls_security_test TlsSecurityTest)
+    if(JSPRONET_TLS_ENABLED AND TARGET OpenSSL::SSL AND TARGET OpenSSL::Crypto)
+        # The OpenSSL TLS integration tests drive a raw OpenSSL client to exercise version
+        # policy, certificate reload, mTLS and ALPN. JSProNet links OpenSSL privately, so the
+        # test target carries the include directories and libraries itself.
+        target_link_libraries(tls_security_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
     transport_test(gap_test CoveragePathsTest)
     transport_test(deep_coverage_test CoverageDeepTest)
     if(JSPRONET_TLS_ENABLED AND TARGET OpenSSL::SSL AND TARGET OpenSSL::Crypto)

@@ -19,6 +19,7 @@ import argparse
 import base64
 import hashlib
 import socket
+import ssl
 import struct
 import sys
 import time
@@ -28,6 +29,16 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 SESSION_COOKIE = "jspronet_session"
 HEALTH_PATH = "/health"
 MAX_MESSAGE_BYTES = 1024 * 1024
+USE_TLS = False
+TLS_CA_FILE: str | None = None
+ALLOWED_ORIGIN = "https://localhost"
+
+
+def make_tls_context() -> ssl.SSLContext:
+    """Client context verifying the server against the configured CA (or the system store)."""
+    context = ssl.create_default_context(cafile=TLS_CA_FILE)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return context
 
 
 class Checker:
@@ -49,6 +60,9 @@ class Checker:
 def connect(port: int, timeout: float = 5.0) -> socket.socket:
     sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
     sock.settimeout(timeout)
+    if USE_TLS:
+        context = make_tls_context()
+        return context.wrap_socket(sock, server_hostname="localhost")
     return sock
 
 
@@ -206,7 +220,9 @@ def probe_response_headers(checker: Checker, response: bytes) -> None:
 
 def probe_authentication(checker: Checker, port: int, secret: str, secret_header: str) -> str:
     print("authentication")
-    probe_refusal(checker, get(port, HEALTH_PATH))
+    anonymous = get(port, HEALTH_PATH)
+    probe_refusal(checker, anonymous)
+    probe_response_tls(checker, anonymous)
 
     wrong = get(port, HEALTH_PATH, {secret_header: "wrong-secret-value-0000"})
     checker.check("wrong secret is refused (401)", status_of(
@@ -218,6 +234,7 @@ def probe_authentication(checker: Checker, port: int, secret: str, secret_header
     checker.check("health body is returned", body_of(
         authorized) == b'{"status":"ok"}')
     probe_response_headers(checker, authorized)
+    probe_response_tls(checker, authorized)
     checker.check("successful auth mints a session cookie",
                   bool(cookie_of(authorized)))
 
@@ -283,6 +300,15 @@ def probe_upgrade_refusals(checker: Checker, port: int, secret: str, secret_head
         sock.close()
 
 
+def probe_response_tls(checker: Checker, response: bytes) -> None:
+    if not USE_TLS:
+        return
+    checker.check(
+        "TLS responses carry HSTS",
+        header_of(response, "Strict-Transport-Security") == "max-age=31536000; includeSubDomains",
+    )
+
+
 def probe_websocket_echo(checker: Checker, sock: socket.socket) -> None:
     sock.sendall(masked_text_frame(b"hello-secure"))
     head = read_exact(sock, 2)
@@ -315,7 +341,7 @@ def probe_websocket(checker: Checker, port: int, secret: str, secret_header: str
     probe_upgrade_refusals(checker, port, secret, secret_header)
 
     status, sock = ws_handshake(
-        port, [f"{secret_header}: {secret}", "Origin: https://localhost"])
+        port, [f"{secret_header}: {secret}", f"Origin: {ALLOWED_ORIGIN}"])
     checker.check("allowed origin with secret upgrades (101)",
                   status == 101, f"status {status}")
     if sock:
@@ -345,11 +371,22 @@ def probe_abuse(checker: Checker, port: int, secret: str, secret_header: str) ->
 
 
 def main() -> int:
+    global USE_TLS, ALLOWED_ORIGIN, TLS_CA_FILE
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--secret", default=DEFAULT_SECRET)
     parser.add_argument("--secret-header", default="X-JSProNet-Auth")
+    parser.add_argument("--tls", action="store_true", help="Connect over TLS (DIRECT profile)")
+    parser.add_argument("--tls-ca", default=None, help="PEM CA certificate for the TLS target")
+    parser.add_argument("--origin", default=ALLOWED_ORIGIN, help="Allowed WebSocket origin")
     args = parser.parse_args()
+    USE_TLS = args.tls
+    TLS_CA_FILE = args.tls_ca
+    ALLOWED_ORIGIN = args.origin
+
+    if USE_TLS:
+        print("TLS mode enabled")
 
     checker = Checker()
     probe_authentication(checker, args.port, args.secret, args.secret_header)
