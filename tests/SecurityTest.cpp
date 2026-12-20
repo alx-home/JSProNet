@@ -690,10 +690,17 @@ TEST_CASE("The rate limiter is a bounded per-key token bucket", "[security]") {
    REQUIRE_FALSE(policy.CheckRate("client-a", later).allowed_);
 
    REQUIRE(policy.CheckRate("client-b", later).allowed_);
-   REQUIRE(policy.CheckRate("client-c", later).allowed_);
+
+   // Touch client-b a little later so client-a is unambiguously the least recently updated key:
+   // eviction must never depend on the unordered_map iteration order when timestamps tie.
+   auto const touched_b = later + std::chrono::milliseconds{10};
+   REQUIRE(policy.CheckRate("client-b", touched_b).allowed_);
+
+   auto const added_c = later + std::chrono::milliseconds{20};
+   REQUIRE(policy.CheckRate("client-c", added_c).allowed_);
 
    // client-a was evicted when the third key arrived, so it starts with a full bucket again.
-   REQUIRE(policy.CheckRate("client-a", later).allowed_);
+   REQUIRE(policy.CheckRate("client-a", added_c).allowed_);
 }
 
 TEST_CASE("Client identity honours X-Forwarded-For only from trusted proxies", "[security]") {
