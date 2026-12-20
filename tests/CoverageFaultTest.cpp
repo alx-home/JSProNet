@@ -62,6 +62,7 @@ SOFTWARE.
 #   include <string>
 #   include <system_error>
 #   include <thread>
+#   include <unistd.h>
 #   include <utility>
 #   include <vector>
 
@@ -215,8 +216,9 @@ I7O/1e25vYoNET4T7zMJ1fAs
 class FaultTempFiles {
 public:
    FaultTempFiles() {
-      dir_ = std::filesystem::temp_directory_path()
-             / ("jspronet-fault-" + std::to_string(FaultFileCounter().fetch_add(1)));
+      dir_ =
+        std::filesystem::temp_directory_path()
+        / ("jspronet-fault-" + std::to_string(getpid()) + "-" + std::to_string(FaultFileCounter().fetch_add(1)));
       std::filesystem::create_directories(dir_);
       cert_ = dir_ / "cert.pem";
       key_  = dir_ / "key.pem";

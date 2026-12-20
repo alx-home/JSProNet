@@ -64,7 +64,6 @@ Base64Url(std::uint8_t const* bytes, std::size_t size) {
    static constexpr std::string_view ALPHABET =
      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
    constexpr std::size_t   SEED_BYTES            = 3;
-   constexpr unsigned      SEXTET_BITS           = 6;
    constexpr std::uint32_t SEXTET_MASK           = 63;
    constexpr unsigned      SHIFT_FIRST           = 18;
    constexpr unsigned      SHIFT_SECOND          = 12;

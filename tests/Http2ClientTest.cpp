@@ -88,8 +88,6 @@ constexpr std::size_t   H2_FRAME_HEADER_BYTES    = 9;
 constexpr std::size_t   H2_FRAME_LENGTH_BYTES    = 3;
 constexpr std::size_t   H2_FRAME_STREAM_ID_BYTES = 4;
 constexpr std::uint8_t  H2_FLAG_END_STREAM       = 0x4;
-constexpr std::uint8_t  H2_FLAG_END_HEADERS      = 0x1;
-constexpr std::uint8_t  H2_DATA_FLAG_END_STREAM  = 0x1;
 constexpr std::uint8_t  H2_HEADERS_END_RESPONSE  = 0x5;
 constexpr std::uint8_t  H2_RST_STREAM_TYPE       = 0x3;
 constexpr std::uint8_t  H2_GOAWAY_TYPE           = 0x7;
@@ -517,7 +515,7 @@ TEST_CASE("Http2ClientConnection handles status changes, stream errors and shutd
          std::string out{SETTINGS.data(), SETTINGS.size()};
          out += H2Frame(
            H2_TYPE_HEADERS,
-           H2_FLAG_END_HEADERS,
+           H2_FLAG_END_STREAM,
            1,
            std::string{
              "\x08\x03"

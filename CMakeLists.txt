@@ -16,12 +16,31 @@ if(JSPRONET_CLANG_TIDY)
     # Versioned names come first: a distribution's older unversioned clang-tidy (for example 18
     # on Ubuntu 24.04) does not understand every option in `.clang-tidy`, while an installed
     # clang-tidy-22 must win over it.
-    find_program(JSPRONET_CLANG_TIDY_EXECUTABLE
-        NAMES clang-tidy-22 clang-tidy-21 clang-tidy-20 clang-tidy-19 clang-tidy-18 clang-tidy)
+    find_program(JSPRONET_CLANG_TIDY_EXECUTABLE NAMES clang-tidy-22 clang-tidy)
     if(NOT JSPRONET_CLANG_TIDY_EXECUTABLE)
         message(WARNING "JSPRONET_CLANG_TIDY=ON but clang-tidy was not found; disabling clang-tidy")
         set(JSPRONET_CLANG_TIDY OFF)
     else()
+        # `.clang-tidy` relies on options that older releases silently ignore (for example
+        # `bugprone-chained-comparison.IgnoreMacros` and `AllowedIdentifiers`), which turns into
+        # false positives on Catch2 macros. Only the validated LLVM major version or newer is
+        # accepted; an older executable is treated as unavailable instead of misreporting.
+        execute_process(
+            COMMAND "${JSPRONET_CLANG_TIDY_EXECUTABLE}" --version
+            OUTPUT_VARIABLE _jspronet_clang_tidy_version
+            ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
+        string(REGEX MATCH "LLVM version ([0-9]+)" _jspronet_clang_tidy_match
+            "${_jspronet_clang_tidy_version}")
+        set(_jspronet_clang_tidy_major "${CMAKE_MATCH_1}")
+        if(NOT _jspronet_clang_tidy_match OR NOT _jspronet_clang_tidy_major MATCHES "^[0-9]+$"
+           OR _jspronet_clang_tidy_major LESS 22)
+            message(WARNING
+                "JSPRONET_CLANG_TIDY=ON but ${JSPRONET_CLANG_TIDY_EXECUTABLE} is not LLVM 22 or newer; "
+                "disabling clang-tidy")
+            set(JSPRONET_CLANG_TIDY OFF)
+        endif()
+    endif()
+    if(JSPRONET_CLANG_TIDY)
         set(_jspronet_clang_tidy
             "${JSPRONET_CLANG_TIDY_EXECUTABLE}"
             "--config-file=${CMAKE_CURRENT_SOURCE_DIR}/.clang-tidy"

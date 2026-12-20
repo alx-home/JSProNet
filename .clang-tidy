@@ -12,7 +12,7 @@ Checks: >
   bugprone-*,
   -cppcoreguidelines-avoid-capturing-lambda-coroutines,
   -bugprone-easily-swappable-parameters,
-  -cppcoreguidelines-avoid-reference-coroutine-parameters,,
+  -cppcoreguidelines-avoid-reference-coroutine-parameters,
   concurrency-*,
   cert-*,
   -cert-err58-cpp,

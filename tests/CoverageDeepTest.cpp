@@ -63,6 +63,7 @@ SOFTWARE.
 #include <catch2/catch_test_macros.hpp>
 
 #ifdef _WIN32
+#   include <process.h>
 #   include <ws2tcpip.h>
 #else
 #   include <arpa/inet.h>
@@ -631,7 +632,8 @@ class TempPemFiles {
 public:
    TempPemFiles() {
       dir_ = std::filesystem::temp_directory_path()
-             / ("jspronet-gap-" + std::to_string(PemCounter().fetch_add(1)));
+             / ("jspronet-gap-" + std::to_string(ProcessId()) + "-"
+                + std::to_string(PemCounter().fetch_add(1)));
       std::filesystem::create_directories(dir_);
       cert1_ = dir_ / "cert1.pem";
       key1_  = dir_ / "key1.pem";
@@ -657,6 +659,14 @@ public:
    std::filesystem::path cert2_{};
 
 private:
+   [[nodiscard]] static int ProcessId() noexcept {
+#ifdef _WIN32
+      return _getpid();
+#else
+      return static_cast<int>(getpid());
+#endif
+   }
+
    static std::atomic<int>& PemCounter() noexcept {
       static std::shared_ptr<std::atomic<int>> const COUNTER =
         std::make_shared<std::atomic<int>>(0);

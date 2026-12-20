@@ -41,7 +41,17 @@ jobs:
           # with no coder compiled in, negotiation and application code is unreachable and the
           # SonarQube new-code coverage drops by about six points on those lines alone.
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build gcc-14 g++-14 libssl-dev zlib1g-dev clang-tidy
+          sudo apt-get install -y cmake ninja-build gcc-14 g++-14 libssl-dev zlib1g-dev curl gnupg
+          # Ubuntu 24.04's `clang-tidy` package is 18.x, which lacks options used by `.clang-tidy`
+          # (`bugprone-chained-comparison.IgnoreMacros`, `AllowedIdentifiers`) and therefore reports
+          # false positives on Catch2 macros. Install LLVM 22 from apt.llvm.org so CMake picks up
+          # `clang-tidy-22`, the same major version the Windows jobs use.
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo gpg --dearmor --yes -o /etc/apt/trusted.gpg.d/apt.llvm.org.gpg
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" |
+            sudo tee /etc/apt/sources.list.d/llvm-22.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y clang-tidy-22
 
       - name: Configure Debug with coverage
         run: >-

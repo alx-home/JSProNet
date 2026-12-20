@@ -971,10 +971,10 @@ HttpClient::Impl::SendSingleImpl(Url url, HttpClientRequest request, bool strip_
       throw TransportError{ErrorCode::INVALID_URL, "HttpClient requires http or https URL"};
    }
 
-   auto const origin   = OriginKey(url);
    bool const prior_h2 = request.prior_knowledge_http2_ || config_.prior_knowledge_http2_;
 
 #if JSPRONET_HAS_HTTP2
+   auto const origin = OriginKey(url);
    if (prior_h2) {
       auto connection = co_await GetOrCreateH2Prior(url, origin);
       co_return co_await SendHttp2WithRetry(

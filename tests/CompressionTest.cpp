@@ -61,9 +61,11 @@ StringMaker<std::string_view>::convert(std::string_view value) {
 
 namespace {
 
+constexpr std::size_t DEFAULT_REPETITIVE_BODY_BYTES = 8192;
+
 /** @brief A body large enough to be worth encoding, and repetitive enough to compress well. */
 [[maybe_unused]] std::string
-RepetitiveBody(std::size_t size = 8192) {
+RepetitiveBody(std::size_t size = DEFAULT_REPETITIVE_BODY_BYTES) {
    std::string body{};
    body.reserve(size);
 

@@ -83,6 +83,7 @@ SOFTWARE.
 #include <vector>
 
 #ifdef _WIN32
+#   include <process.h>
 #   include <ws2tcpip.h>
 #else
 #   include <arpa/inet.h>
@@ -814,6 +815,16 @@ TEST_CASE("Streaming handlers keep connections alive across requests", "[feature
 #if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
 namespace {
 
+/** @brief Identifier of the running test process, so parallel ctest shards do not share files. */
+[[nodiscard]] int
+ProcessId() noexcept {
+#   ifdef _WIN32
+   return _getpid();
+#   else
+   return static_cast<int>(getpid());
+#   endif
+}
+
 /** @brief Process-wide counter keeping each test's temporary certificate names distinct. */
 std::atomic<int>&
 CertificateCounter() noexcept {
@@ -827,7 +838,8 @@ struct TestCertificate {
 
    TestCertificate() {
       auto const directory = std::filesystem::temp_directory_path();
-      auto const base      = "jspronet-test-" + std::to_string(CertificateCounter().fetch_add(1));
+      auto const base      = "jspronet-test-" + std::to_string(ProcessId()) + "-"
+                             + std::to_string(CertificateCounter().fetch_add(1));
       certificate_         = directory / (base + ".crt");
       private_key_         = directory / (base + ".key");
 
@@ -991,6 +1003,16 @@ TEST_CASE("OpenSSL TLS engines secure HTTPS and WSS connections", "[features][tl
 #if defined(JSPRONET_HAS_SCHANNEL) && JSPRONET_HAS_SCHANNEL
 namespace {
 
+/** @brief Identifier of the running test process, so parallel ctest shards do not share files. */
+[[nodiscard]] int
+ProcessId() noexcept {
+#   ifdef _WIN32
+   return _getpid();
+#   else
+   return static_cast<int>(getpid());
+#   endif
+}
+
 constexpr char const* SCHANNEL_TEST_CERTIFICATE = R"TESTCERT(-----BEGIN CERTIFICATE-----
 MIIDTjCCAjagAwIBAgIUHGNMgSnu69SBBDblarR2hIroB0kwDQYJKoZIhvcNAQEL
 BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxODIzMDUwNFoYDzIxMjYx
@@ -1022,7 +1044,8 @@ struct SchannelTestFiles {
 
    SchannelTestFiles() {
       auto const dir  = std::filesystem::temp_directory_path();
-      auto const base = "jspronet-schannel-test-" + std::to_string(Counter().fetch_add(1));
+      auto const base = "jspronet-schannel-test-" + std::to_string(ProcessId()) + "-"
+                        + std::to_string(Counter().fetch_add(1));
       pfx_            = dir / (base + ".pfx");
       ca_             = dir / (base + ".crt");
 
