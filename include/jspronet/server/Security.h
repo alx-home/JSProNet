@@ -1,0 +1,412 @@
+/*
+MIT License
+
+Copyright (c) 2026 Alexandre GARCIN
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#pragma once
+
+#include <jspronet/core/Acceptor.h>
+#include <jspronet/core/Config.h>
+#include <jspronet/core/Observability.h>
+#include <jspronet/core/Types.h>
+#include <jspronet/http/HttpRequestParser.h>
+#include <jspronet/http/HttpResponse.h>
+#include <jspronet/server/Server.h>
+
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace transport {
+
+/*
+ * High-level hardening for `ServerConfig`.
+ *
+ * The transport already enforces protocol-level defences: bounded request lines, bodies, trailers
+ * and WebSocket messages; per-phase deadlines; connection and per-peer ceilings; strict `Host`
+ * validation; same-origin WebSocket checks; header-injection validation on responses. What it
+ * leaves to the application is deployment policy - which of its many knobs to turn for an
+ * internet-facing listener, who may call it, how often, and what the responses must tell browsers.
+ * This module supplies that policy in one place:
+ *
+ * - `SecurityOptions` describes a deployment profile (`LOCAL`, `REVERSE_PROXY` or `DIRECT`).
+ * - `Secure(config, options)` turns a default `ServerConfig` into a hardened one and installs the
+ *   request guard, response filter and access log that enforce the profile.
+ * - `SecurityPolicy` holds the runtime state (sessions, rate-limit buckets, options) and can be
+ *   driven directly by callers that wire the hooks themselves.
+ *
+ * Profiles:
+ *
+ * - `LOCAL` (default): listener bound to loopback, hardened limits and deadlines, browser
+ *   WebSocket upgrades restricted to the configured origins (plus any loopback origin, because
+ *   the server is loopback-only), session cookies issued to bootstrap browser clients. Non-browser
+ *   clients may authenticate with the ephemeral per-instance token (`LocalToken()`).
+ * - `REVERSE_PROXY`: listener bound to loopback behind a TLS-terminating reverse proxy. Every
+ *   request and upgrade must carry the shared secret (proxy-injected header, bearer token, query
+ *   token) or a valid session cookie. `X-Forwarded-For` is honoured only from loopback peers.
+ * - `DIRECT`: listener exposed without a proxy. TLS is mandatory (a `Secured()` engine must be
+ *   installed), HSTS is advertised, session cookies are marked `Secure`, and the same shared-secret
+ *   rules as `REVERSE_PROXY` apply. `X-Forwarded-For` is never trusted.
+ */
+
+/** @brief Hex encoding of raw bytes, lowercase. */
+[[nodiscard]] std::string HexEncode(std::span<std::uint8_t const> bytes);
+
+/** @brief Comparison whose running time does not depend on where the two inputs differ. */
+[[nodiscard]] bool ConstantTimeEquals(std::string_view left, std::string_view right) noexcept;
+
+/**
+ * @brief Cryptographically strong random bytes from the operating system, hex encoded.
+ *
+ * @param bytes Number of random bytes; the returned string has twice that many characters.
+ *
+ * @throws std::runtime_error when the OS generator fails.
+ */
+[[nodiscard]] std::string RandomTokenHex(std::size_t bytes) noexcept(false);
+
+/** @brief Render a peer address as text (`1.2.3.4`, `2001:db8::1`, `fe80::1%12`); empty if unset.
+ */
+[[nodiscard]] std::string FormatPeerAddress(PeerKey const& peer);
+
+/**
+ * @brief Replace the value of a `token` query parameter so a target can be logged safely.
+ *
+ * The parameter name is matched case-insensitively, after percent-decoding.
+ */
+[[nodiscard]] std::string RedactTarget(std::string_view target);
+
+/** @brief Deployment profile selecting the hardened defaults. */
+enum class Exposure : std::uint8_t {
+   /** @brief Loopback-only desktop/local service. */
+   LOCAL,
+   /** @brief Loopback backend behind a TLS-terminating reverse proxy. */
+   REVERSE_PROXY,
+   /** @brief Public listener terminating TLS itself. */
+   DIRECT,
+};
+
+/** @brief Profile name (`local`, `proxy`, `direct`). */
+[[nodiscard]] std::string_view ExposureName(Exposure exposure) noexcept;
+
+/** @brief Parse a profile name (`local`, `proxy`/`reverse-proxy`, `direct`); `nullopt` otherwise.
+ */
+[[nodiscard]] std::optional<Exposure> ParseExposure(std::string_view name) noexcept;
+
+/** @brief Size limits for an internet-facing listener (tighter than `Limits::Default()`). */
+[[nodiscard]] Limits HardenedLimits() noexcept;
+
+/** @brief Deadlines for an internet-facing listener. */
+[[nodiscard]] Timeouts HardenedTimeouts() noexcept;
+
+/** @brief Connection ceiling and shedding policy for an internet-facing listener. */
+[[nodiscard]] ConnectionPolicy HardenedPolicy() noexcept;
+
+/** @brief Deployment options consumed by `SecurityPolicy` and `Secure`. */
+struct SecurityOptions {
+   /** @brief Profile; defaults to `LOCAL`. */
+   Exposure exposure_{Exposure::LOCAL};
+   /** @brief Listen address. Empty derives `127.0.0.1` for `LOCAL`/`REVERSE_PROXY`, `0.0.0.0` for
+    *  `DIRECT`. `LOCAL` and `REVERSE_PROXY` only accept loopback addresses. */
+   std::string bind_address_{};
+   /** @brief Authorities (hostnames, no port) the server answers to. Defaults to
+    *  `{"localhost", "127.0.0.1"}` for `LOCAL`; required for the other profiles. */
+   std::vector<std::string> allowed_hosts_{};
+   /** @brief Browser origins accepted on WebSocket upgrades. Empty derives them from
+    *  `allowed_hosts_` and the port. */
+   std::vector<std::string> allowed_origins_{};
+   /** @brief Peers whose `X-Forwarded-For` is honoured. Empty defaults to loopback peers in
+    *  `REVERSE_PROXY`; never trusted in `DIRECT` or `LOCAL`. */
+   std::vector<std::string> trusted_proxies_{};
+   /** @brief Operator secret. At least 16 characters and required for `REVERSE_PROXY`/`DIRECT`. */
+   std::string shared_secret_{};
+   /** @brief TLS engine to install. Required (and must report `Secured()`) for `DIRECT`. */
+   std::shared_ptr<ITlsEngine> tls_{};
+   /** @brief Whether an upgrade request without an `Origin` header is admitted (non-browser
+    *  clients such as the simulator panel or native tools). Such clients still need a credential
+    *  in the shared-secret profiles. */
+   bool allow_originless_upgrades_{true};
+   /** @brief Whether successful responses issue a session cookie when the client has none. */
+   bool issue_session_cookies_{true};
+   /** @brief Header carrying the shared secret. Set by a reverse proxy or a native client. */
+   std::string secret_header_{"X-JSProNet-Auth"};
+   /** @brief Query parameter carrying the shared secret for clients that cannot set headers. */
+   std::string token_query_param_{"token"};
+   /** @brief Cookie carrying the session identifier. */
+   std::string session_cookie_name_{"jspronet_session"};
+   /** @brief Sustained per-client request budget, in requests per second. */
+   std::uint32_t requests_per_second_{20};
+   /** @brief Per-client burst size, in requests. */
+   std::uint32_t request_burst_{40};
+   /** @brief Upper bound on tracked rate-limit buckets. */
+   std::size_t max_rate_limit_clients_{1024};
+   /** @brief Session lifetime; slid forward on every use. */
+   std::chrono::seconds session_ttl_{12 * 60 * 60};
+   /** @brief Whether the policy emits structured JSON access log lines. */
+   bool log_access_{true};
+   /** @brief Send `Cache-Control: no-store` on every response. */
+   bool no_store_{true};
+   /** @brief Bound port, used to derive the allowed browser origins. */
+   std::uint16_t port_{0};
+};
+
+/**
+ * @brief Runtime enforcement of a deployment profile: credentials, sessions, rate limits,
+ *        response hardening and access logging.
+ *
+ * All public methods are safe to call from several handler threads at once.
+ */
+class SecurityPolicy {
+public:
+   using Clock = std::chrono::steady_clock;
+
+   /**
+    * @brief Build the policy, validating and completing the options.
+    *
+    * @throws std::invalid_argument when the profile requirements are not met: missing/too short
+    *         secret for `REVERSE_PROXY`/`DIRECT`, missing hosts, missing TLS engine for `DIRECT`,
+    *         non-loopback bind for `LOCAL`/`REVERSE_PROXY`, or an unknown header/cookie name.
+    */
+   explicit SecurityPolicy(SecurityOptions options) noexcept(false);
+
+   SecurityPolicy(SecurityPolicy const&)            = delete;
+   SecurityPolicy& operator=(SecurityPolicy const&) = delete;
+
+   /** @brief Validated, completed options. */
+   [[nodiscard]] SecurityOptions const& Options() const noexcept { return options_; }
+   [[nodiscard]] Exposure               GetExposure() const noexcept { return options_.exposure_; }
+   /** @brief Browser origins accepted on upgrades, derived or explicit. */
+   [[nodiscard]] std::vector<std::string> const& AllowedOrigins() const noexcept {
+      return allowed_origins_;
+   }
+   /** @brief Whether responses are protected by TLS (`DIRECT` with a secured engine). */
+   [[nodiscard]] bool IsTls() const noexcept {
+      return options_.tls_ != nullptr && options_.tls_->Secured();
+   }
+   /** @brief Whether every request must present the secret or a session (`REVERSE_PROXY`/`DIRECT`).
+    */
+   [[nodiscard]] bool RequiresSecret() const noexcept {
+      return options_.exposure_ != Exposure::LOCAL;
+   }
+
+   /**
+    * @brief Ephemeral per-instance token (64 hex characters), generated at construction.
+    *
+    * In `LOCAL` profile it is the accepted secret; it is never written to logs or responses.
+    */
+   [[nodiscard]] std::string_view LocalToken() const noexcept { return local_token_; }
+
+   /** @brief Constant-time check against the active secret. */
+   [[nodiscard]] bool CheckSecret(std::string_view candidate) const noexcept;
+
+   /** @brief Whether the request carries a valid shared secret (header, bearer or query token). */
+   [[nodiscard]] bool HasValidSecret(HttpRequest const& request) const noexcept;
+
+   /** @brief Issue an opaque session identifier (256-bit, hex). */
+   [[nodiscard]] std::string IssueSession() const noexcept(false);
+   /** @brief Validate a session identifier, sliding its expiry forward on success. */
+   [[nodiscard]] bool ValidateSession(std::string_view id) const;
+   /** @brief Validate at an explicit time (tests). */
+   [[nodiscard]] bool ValidateSession(std::string_view id, Clock::time_point now) const;
+   /** @brief Revoke one session identifier. */
+   void RevokeSession(std::string_view id) noexcept;
+   /** @brief Revoke every session identifier. */
+   void RevokeAllSessions() noexcept;
+   /** @brief Number of tracked sessions (including expired ones not yet purged). */
+   [[nodiscard]] std::size_t SessionCount() const noexcept;
+
+   /** @brief Outcome of the admission decision for one request. */
+   struct Authorization {
+      bool        allowed_{false};
+      Status      status_{Status::OK};
+      std::string reason_{};
+      /** @brief A valid credential was presented. */
+      bool credential_presented_{false};
+      /** @brief The request carried a valid session cookie. */
+      bool cookie_valid_{false};
+   };
+
+   /**
+    * @brief Decide whether a request may proceed, and whether an upgrade's origin is acceptable.
+    *
+    * @param request Parsed request.
+    * @param peer Peer address text (`FormatPeerAddress`); used for direct client identity.
+    * @param upgrade True for a WebSocket upgrade.
+    */
+   [[nodiscard]] Authorization Authorize(
+     HttpRequest const& request,
+     std::string_view   peer    = {},
+     bool               upgrade = false
+   ) const noexcept(false);
+
+   /** @brief Whether the request's `Origin` (or its absence) is acceptable for an upgrade. */
+   [[nodiscard]] bool OriginAllowed(HttpRequest const& request) const noexcept;
+
+   /**
+    * @brief Client identity used for rate limiting and logs.
+    *
+    * The first `X-Forwarded-For` entry is used when the peer is in `trusted_proxies_`;
+    * otherwise the peer itself.
+    */
+   [[nodiscard]] std::string ClientKey(HttpRequest const& request, std::string_view peer) const;
+
+   /** @brief Outcome of a token-bucket check. */
+   struct RateDecision {
+      bool          allowed_{true};
+      std::uint32_t retry_after_s_{};
+   };
+
+   /** @brief Consume one request from the bucket of `key` at the current time. */
+   [[nodiscard]] RateDecision CheckRate(std::string_view key) const;
+   /** @brief Consume one request from the bucket of `key` at an explicit time (tests). */
+   [[nodiscard]] RateDecision CheckRate(std::string_view key, Clock::time_point now) const;
+
+   /** @brief Correlation identifier: the client's well-formed one, otherwise a fresh random one. */
+   [[nodiscard]] std::string RequestId(HttpRequest const& request) const noexcept(false);
+
+   /** @brief Append the hardened security headers and the request identifier to `response`. */
+   void Harden(HttpResponse& response, std::string_view request_id, bool no_store = true) const;
+
+   /** @brief Serialize the `Set-Cookie` value carrying a session identifier. */
+   [[nodiscard]] std::string SessionCookie(std::string_view session_id) const;
+
+   /** @brief Content-Security-Policy sent on every response. */
+   [[nodiscard]] static std::string_view ContentSecurityPolicy() noexcept;
+   /** @brief Permissions-Policy sent on every response. */
+   [[nodiscard]] static std::string_view PermissionsPolicy() noexcept;
+
+   /**
+    * @brief Replace the access-log sink (diagnostics, tests). Null restores `std::cerr`.
+    */
+   void SetAccessLogSink(std::function<void(std::string_view)> sink);
+
+   /**
+    * @brief Structured access log: one JSON object per exchange.
+    *
+    * Never logs headers, cookies or secrets; `token` query values are redacted.
+    */
+   void LogAccess(
+     ExchangeResult const& result,
+     HttpRequest const&    request,
+     std::string_view      peer
+   ) noexcept;
+
+   /**
+    * @brief Admission hook: rate limit plus `Authorize`.
+    *
+    * @return The refusal response (`401` with `WWW-Authenticate`, `403` for a forbidden origin,
+    *         `429` with `Retry-After`) or `std::nullopt` when the request may proceed.
+    */
+   [[nodiscard]] std::optional<HttpResponse>
+   Guard(HttpRequest const& request, std::string_view peer, bool upgrade);
+
+   /**
+    * @brief Response hook: security headers, request identifier and bootstrap session cookie.
+    *
+    * A response answered `200 OK` without a valid session cookie gets one on the first successful
+    * local request, or whenever the client proved knowledge of the shared secret.
+    */
+   void Filter(HttpRequest const& request, HttpResponse& response, std::string_view peer);
+
+   /**
+    * @brief Build the guard hook installed in `ServerConfig::request_guard_`.
+    *
+    * Evaluates rate limits and `Authorize`; returns the refusal response (`401`/`403`/`429`) or
+    * `std::nullopt` when the request may proceed.
+    *
+    * @note The returned callable captures this policy by raw pointer: keep the policy alive for
+    *       as long as the server. `transport::Secure` captures a `shared_ptr` instead.
+    */
+   [[nodiscard]] ServerConfig::RequestGuard MakeRequestGuard();
+
+   /**
+    * @brief Build the filter installed in `ServerConfig::response_filter_`.
+    *
+    * Adds the hardened headers, the request identifier and, when the client has no valid session
+    * yet, the bootstrap session cookie. Captures this policy by raw pointer (see
+    * `MakeRequestGuard`).
+    */
+   [[nodiscard]] ServerConfig::ResponseFilter MakeResponseFilter();
+
+private:
+   struct Session {
+      Clock::time_point expires_at_{};
+   };
+
+   struct Bucket {
+      double            tokens_{0.0};
+      Clock::time_point updated_{};
+   };
+
+   [[nodiscard]] std::optional<std::string> SecretFromRequest(HttpRequest const& request) const;
+
+   SecurityOptions                                  options_;
+   std::string                                      secret_;
+   std::string                                      local_token_;
+   std::vector<std::string>                         allowed_origins_;
+   bool                                             explicit_origins_{false};
+   mutable std::mutex                               session_mutex_;
+   mutable std::unordered_map<std::string, Session> sessions_;
+   mutable std::mutex                               rate_mutex_;
+   mutable std::unordered_map<std::string, Bucket>  buckets_;
+   mutable std::mutex                               log_mutex_;
+   std::function<void(std::string_view)>            log_sink_{};
+};
+
+/**
+ * @brief Turn `config` into a hardened listener for `options` and install the security hooks.
+ *
+ * Fills in the listener address, limits, deadlines, connection policy, allowed authorities and
+ * origins, disables cleartext HTTP/2, installs the TLS engine from `options.tls_` when given, and
+ * wires `request_guard_`, `response_filter_` and `access_log_` to a new `SecurityPolicy`.
+ *
+ * @param config  Configuration to harden in place; existing handler fields are preserved.
+ * @param options Deployment profile and secrets.
+ *
+ * @return The policy that enforces the profile; keep it to revoke sessions at runtime.
+ *
+ * @throws std::invalid_argument when the options are not deployable, or when `DIRECT` is requested
+ *         without a secured TLS engine.
+ *
+ * ```cpp
+ * transport::ServerConfig config{};
+ * auto policy = transport::Secure(config, transport::SecurityOptions{
+ *    .exposure_      = transport::Exposure::REVERSE_PROXY,
+ *    .port_          = 8080,
+ *    .allowed_hosts_ = {"vfrnav.example.com"},
+ *    .shared_secret_ = secret,
+ * });
+ * auto server = transport::Server::Create(config);
+ * server->OnRequest(...);
+ * ```
+ */
+[[nodiscard]] std::shared_ptr<SecurityPolicy>
+Secure(ServerConfig& config, SecurityOptions options) noexcept(false);
+
+}  // namespace transport

@@ -1,0 +1,1104 @@
+/*
+MIT License
+
+Copyright (c) 2026 Alexandre GARCIN
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#include <jspronet/core/SocketPlatform.h>
+#include <jspronet/server/Security.h>
+#include <jspronet/server/Server.h>
+
+#include <catch2/catch_test_macros.hpp>
+
+#ifdef _WIN32
+#   include <ws2tcpip.h>
+#else
+#   include <arpa/inet.h>
+#   include <netinet/in.h>
+#   include <sys/socket.h>
+#   include <sys/time.h>
+#   include <unistd.h>
+#endif
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace transport;
+
+std::string const PROXY_SECRET = "0123456789abcdef-proxy-secret";
+
+SecurityOptions
+ProxyOptions() {
+   SecurityOptions options{
+     .exposure_      = Exposure::REVERSE_PROXY,
+     .allowed_hosts_ = {"vfrnav.example.com"},
+     .shared_secret_ = PROXY_SECRET,
+     .port_          = 8080,
+   };
+
+   return options;
+}
+
+/** @brief TLS engine that reports itself secured; never used to accept a connection in tests. */
+class StubTlsEngine final : public ITlsEngine {
+public:
+   Promise<std::shared_ptr<ITransport>> Wrap(
+     SocketReadiness& /*readiness*/,
+     NativeSocket /*socket*/,
+     Limits /*limits*/,
+     Timeouts /*timeouts*/
+   ) noexcept(false) override {
+      auto [promise, resolve, reject] = Promise<std::shared_ptr<ITransport>>::Create();
+
+      static_cast<void>(resolve);
+      (*reject)(std::make_exception_ptr(std::runtime_error("StubTlsEngine cannot wrap")));
+
+      return std::move(promise);
+   }
+
+   [[nodiscard]] bool Secured() const noexcept override { return true; }
+};
+
+bool
+EqualsAsciiNoCase(std::string_view left, std::string_view right) {
+   if (left.size() != right.size()) {
+      return false;
+   }
+
+   for (std::size_t i = 0; i < left.size(); ++i) {
+      if (
+        std::tolower(static_cast<unsigned char>(left[i]))
+        != std::tolower(static_cast<unsigned char>(right[i]))
+      ) {
+         return false;
+      }
+   }
+
+   return true;
+}
+
+std::optional<std::string>
+HeaderValue(HttpResponse const& response, std::string_view name) {
+   for (auto const& [field, value] : response.headers_) {
+      if (EqualsAsciiNoCase(field, name)) {
+         return value;
+      }
+   }
+
+   return std::nullopt;
+}
+
+std::optional<std::string_view>
+HeaderFromWire(std::string_view response, std::string_view name) {
+   auto const                  end_of_head = response.find("\r\n\r\n");
+   auto const                  head        = response.substr(0, end_of_head);
+   std::string_view::size_type position    = 0;
+
+   while (position < head.size()) {
+      auto const line_end = head.find("\r\n", position);
+      auto const line     = head.substr(
+        position, line_end == std::string_view::npos ? head.size() - position : line_end - position
+      );
+      auto const colon = line.find(':');
+
+      if (colon != std::string_view::npos) {
+         auto const field = line.substr(0, colon);
+         auto       value = line.substr(colon + 1);
+
+         while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+            value.remove_prefix(1);
+         }
+
+         if (EqualsAsciiNoCase(field, name)) {
+            return value;
+         }
+      }
+
+      if (line_end == std::string_view::npos) {
+         break;
+      }
+
+      position = line_end + 2;
+   }
+
+   return std::nullopt;
+}
+
+HttpRequest
+MakeRequest(
+  Method                                                  method,
+  std::string                                             target,
+  std::vector<std::pair<std::string, std::string>> const& headers = {}
+) {
+   HttpRequest request{};
+   request.method_ = method;
+   request.target_ = std::move(target);
+
+   for (auto const& [name, value] : headers) {
+      request.headers_.emplace_back(name, value);
+   }
+
+   return request;
+}
+
+std::string
+CookieIdFrom(std::string_view set_cookie) {
+   auto const start = set_cookie.find('=');
+   if (start == std::string_view::npos) {
+      return {};
+   }
+
+   auto const end = set_cookie.find(';', start);
+   return std::string{set_cookie.substr(
+     start + 1, end == std::string_view::npos ? std::string_view::npos : end - start - 1
+   )};
+}
+
+int
+StatusCodeOf(std::string_view response) {
+   auto const space = response.find(' ');
+   if (space == std::string_view::npos) {
+      return 0;
+   }
+
+   return std::atoi(std::string{response.substr(space + 1, 3)}.c_str());
+}
+
+std::string
+BodyOf(std::string_view response) {
+   auto const separator = response.find("\r\n\r\n");
+   return separator == std::string_view::npos ? std::string{}
+                                              : std::string{response.substr(separator + 4)};
+}
+
+void
+SetSocketTimeout(NativeSocket socket, int milliseconds) {
+#ifdef _WIN32
+   auto timeout = static_cast<DWORD>(milliseconds);
+   setsockopt(
+     socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char const*>(&timeout), sizeof(timeout)
+   );
+#else
+   timeval timeout{};
+   timeout.tv_sec  = milliseconds / 1000;
+   timeout.tv_usec = (milliseconds % 1000) * 1000;
+   setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+#endif
+}
+
+/** @brief Minimal blocking HTTP client for the loopback integration cases. */
+class RawConnection {
+public:
+   explicit RawConnection(std::uint16_t port) {
+      socket_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      REQUIRE(SocketPlatform::Valid(socket_));
+      SetSocketTimeout(socket_, 5000);
+
+      sockaddr_in address{};
+      address.sin_family      = AF_INET;
+      address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      address.sin_port        = htons(port);
+
+      REQUIRE(connect(socket_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+   }
+
+   ~RawConnection() {
+      if (SocketPlatform::Valid(socket_)) {
+         SocketPlatform::Close(socket_);
+      }
+   }
+
+   RawConnection(RawConnection const&)            = delete;
+   RawConnection& operator=(RawConnection const&) = delete;
+
+   void Send(std::string_view data) {
+      while (!data.empty()) {
+         auto const sent = send(socket_, data.data(), static_cast<int>(data.size()), 0);
+         REQUIRE(sent > 0);
+         data.remove_prefix(static_cast<std::size_t>(sent));
+      }
+   }
+
+   std::string ReadResponse() {
+      for (;;) {
+         auto const header_end = buffer_.find("\r\n\r\n");
+         if (header_end != std::string::npos) {
+            auto const head = std::string_view{buffer_}.substr(0, header_end);
+            if (auto const length = HeaderFromWire(head, "Content-Length")) {
+               auto const total = header_end + 4 + std::stoull(std::string{*length});
+               if (buffer_.size() >= total) {
+                  auto out = buffer_.substr(0, total);
+                  buffer_.erase(0, total);
+                  return out;
+               }
+            }
+         }
+
+         std::array<char, 4096> chunk{};
+         auto const count = recv(socket_, chunk.data(), static_cast<int>(chunk.size()), 0);
+         REQUIRE(count > 0);
+         buffer_.append(chunk.data(), static_cast<std::size_t>(count));
+      }
+   }
+
+   std::string Request(std::string_view data) {
+      Send(data);
+      return ReadResponse();
+   }
+
+private:
+   NativeSocket socket_{SocketPlatform::INVALID};
+   std::string  buffer_{};
+};
+
+struct ServerGuard {
+   Server&              server_;
+   Promise<void> const& running_;
+   ~ServerGuard() {
+      server_.Stop();
+      running_.WaitDone();
+   }
+};
+
+}  // namespace
+
+TEST_CASE("Security primitives encode, compare, format and redact", "[security]") {
+   std::vector<std::uint8_t> const bytes{0x00, 0x0f, 0xa5, 0xff};
+   REQUIRE(HexEncode(bytes) == "000fa5ff");
+   REQUIRE(HexEncode({}).empty());
+
+   REQUIRE(ConstantTimeEquals("secret-value", "secret-value"));
+   REQUIRE_FALSE(ConstantTimeEquals("secret-value", "secret-valuE"));
+   REQUIRE_FALSE(ConstantTimeEquals("secret", "secret-longer"));
+   REQUIRE_FALSE(ConstantTimeEquals("", "x"));
+   REQUIRE(ConstantTimeEquals("", ""));
+
+   auto const first  = RandomTokenHex(32);
+   auto const second = RandomTokenHex(32);
+   REQUIRE(first.size() == 64);
+   REQUIRE(second.size() == 64);
+   REQUIRE(first != second);
+   REQUIRE(std::ranges::all_of(first, [](char character) {
+      return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f');
+   }));
+   REQUIRE(RandomTokenHex(0).empty());
+
+   PeerKey ipv4{};
+   ipv4.family_     = 4;
+   ipv4.address_[0] = 127;
+   ipv4.address_[3] = 1;
+   REQUIRE(FormatPeerAddress(ipv4) == "127.0.0.1");
+
+   PeerKey ipv6{};
+   ipv6.family_      = 6;
+   ipv6.address_[15] = 1;
+   REQUIRE(FormatPeerAddress(ipv6) == "::1");
+
+   REQUIRE(FormatPeerAddress(PeerKey{}).empty());
+
+   REQUIRE(RedactTarget("/ws?token=abc123") == "/ws?token=[redacted]");
+   REQUIRE(RedactTarget("/ws?a=1&token=secret&b=2") == "/ws?a=1&token=[redacted]&b=2");
+   REQUIRE(RedactTarget("/ws?tok%65n=secret") == "/ws?tok%65n=[redacted]");
+   REQUIRE(RedactTarget("/ws?token") == "/ws?token");
+   REQUIRE(RedactTarget("/ws?a=1&b=2") == "/ws?a=1&b=2");
+   REQUIRE(RedactTarget("/index.html") == "/index.html");
+}
+
+TEST_CASE("Exposure profiles and hardened presets are published", "[security]") {
+   REQUIRE(std::string{ExposureName(Exposure::LOCAL)} == "local");
+   REQUIRE(std::string{ExposureName(Exposure::REVERSE_PROXY)} == "proxy");
+   REQUIRE(std::string{ExposureName(Exposure::DIRECT)} == "direct");
+
+   REQUIRE(ParseExposure("local") == Exposure::LOCAL);
+   REQUIRE(ParseExposure("") == Exposure::LOCAL);
+   REQUIRE(ParseExposure("proxy") == Exposure::REVERSE_PROXY);
+   REQUIRE(ParseExposure("Reverse-Proxy") == Exposure::REVERSE_PROXY);
+   REQUIRE(ParseExposure("DIRECT") == Exposure::DIRECT);
+   REQUIRE_FALSE(ParseExposure("public").has_value());
+
+   auto const limits = HardenedLimits();
+   REQUIRE(limits.header_bytes_ == 8 * 1024);
+   REQUIRE(limits.body_bytes_ == 64 * 1024);
+   REQUIRE(limits.body_bytes_ < Limits::Default().body_bytes_);
+   REQUIRE(limits.ws_message_bytes_ == 1024 * 1024);
+   REQUIRE(limits.ws_message_bytes_ < Limits::Default().ws_message_bytes_);
+   REQUIRE(limits.ws_output_bytes_ == 1024 * 1024);
+   REQUIRE(limits.trailer_bytes_ == 4 * 1024);
+
+   auto const timeouts = HardenedTimeouts();
+   REQUIRE(timeouts.header_ == Duration{5'000});
+   REQUIRE(timeouts.body_ == Duration{10'000});
+   REQUIRE(timeouts.write_stall_ == Duration{10'000});
+   REQUIRE(timeouts.idle_ == Duration{30'000});
+   REQUIRE(timeouts.request_ == Duration{60'000});
+
+   auto const policy = HardenedPolicy();
+   REQUIRE(policy.max_connections_ == 256);
+   REQUIRE(policy.max_per_peer_ == 64);
+   REQUIRE(policy.shed_with_503_);
+   REQUIRE(policy.max_pending_refusals_ == 64);
+}
+
+TEST_CASE("The Local profile binds loopback and derives its origins", "[security]") {
+   SecurityOptions options{};
+   options.port_ = 48578;
+
+   SecurityPolicy policy{options};
+
+   REQUIRE(policy.GetExposure() == Exposure::LOCAL);
+   REQUIRE_FALSE(policy.RequiresSecret());
+   REQUIRE_FALSE(policy.IsTls());
+   REQUIRE(policy.Options().bind_address_ == "127.0.0.1");
+   REQUIRE(policy.Options().allowed_hosts_ == std::vector<std::string>{"localhost", "127.0.0.1"});
+   REQUIRE(policy.LocalToken().size() == 64);
+   REQUIRE(policy.CheckSecret(policy.LocalToken()));
+   REQUIRE_FALSE(policy.CheckSecret(""));
+   REQUIRE(
+     policy.AllowedOrigins()
+     == std::vector<std::string>{"http://localhost:48578", "http://127.0.0.1:48578"}
+   );
+
+   SecurityPolicy other{options};
+   REQUIRE(std::string{policy.LocalToken()} != std::string{other.LocalToken()});
+
+   SecurityOptions public_bind{};
+   public_bind.bind_address_ = "0.0.0.0";
+   REQUIRE_THROWS_AS(SecurityPolicy{public_bind}, std::invalid_argument);
+
+   SecurityOptions bad_header{};
+   bad_header.secret_header_ = "Bad Header";
+   REQUIRE_THROWS_AS(SecurityPolicy{bad_header}, std::invalid_argument);
+
+   SecurityOptions bad_cookie{};
+   bad_cookie.session_cookie_name_ = "bad;cookie";
+   REQUIRE_THROWS_AS(SecurityPolicy{bad_cookie}, std::invalid_argument);
+}
+
+TEST_CASE("The ReverseProxy profile requires a secret and loopback bind", "[security]") {
+   SecurityOptions options = ProxyOptions();
+   SecurityPolicy  policy{options};
+
+   REQUIRE(policy.GetExposure() == Exposure::REVERSE_PROXY);
+   REQUIRE(policy.RequiresSecret());
+   REQUIRE_FALSE(policy.IsTls());
+   REQUIRE(policy.Options().bind_address_ == "127.0.0.1");
+   REQUIRE(policy.Options().trusted_proxies_ == std::vector<std::string>{"127.0.0.1", "::1"});
+   REQUIRE(
+     policy.AllowedOrigins()
+     == std::vector<std::string>{"https://vfrnav.example.com", "http://vfrnav.example.com"}
+   );
+   REQUIRE(policy.CheckSecret(PROXY_SECRET));
+   REQUIRE_FALSE(policy.CheckSecret("0123456789abcdef-wrong"));
+   REQUIRE_FALSE(policy.CheckSecret(policy.LocalToken()));
+
+   SecurityOptions missing_secret{};
+   missing_secret.exposure_      = Exposure::REVERSE_PROXY;
+   missing_secret.allowed_hosts_ = {"vfrnav.example.com"};
+   REQUIRE_THROWS_AS(SecurityPolicy{missing_secret}, std::invalid_argument);
+
+   SecurityOptions short_secret = missing_secret;
+   short_secret.shared_secret_  = "too-short";
+   REQUIRE_THROWS_AS(SecurityPolicy{short_secret}, std::invalid_argument);
+
+   SecurityOptions missing_hosts{};
+   missing_hosts.exposure_      = Exposure::REVERSE_PROXY;
+   missing_hosts.shared_secret_ = PROXY_SECRET;
+   REQUIRE_THROWS_AS(SecurityPolicy{missing_hosts}, std::invalid_argument);
+
+   SecurityOptions public_bind = ProxyOptions();
+   public_bind.bind_address_   = "0.0.0.0";
+   REQUIRE_THROWS_AS(SecurityPolicy{public_bind}, std::invalid_argument);
+}
+
+TEST_CASE("The Direct profile requires TLS and marks responses Secure", "[security]") {
+   SecurityOptions options{};
+   options.exposure_      = Exposure::DIRECT;
+   options.allowed_hosts_ = {"vfrnav.example.com"};
+   options.shared_secret_ = PROXY_SECRET;
+   options.port_          = 8443;
+   options.tls_           = std::make_shared<StubTlsEngine>();
+
+   SecurityPolicy policy{options};
+   REQUIRE(policy.GetExposure() == Exposure::DIRECT);
+   REQUIRE(policy.IsTls());
+   REQUIRE(policy.Options().bind_address_ == "0.0.0.0");
+   REQUIRE(policy.Options().trusted_proxies_.empty());
+   REQUIRE(policy.AllowedOrigins() == std::vector<std::string>{"https://vfrnav.example.com:8443"});
+
+   auto response = HttpResponse::Text(Status::OK, "ok");
+   policy.Harden(response, "req-1");
+   REQUIRE(
+     HeaderValue(response, "Strict-Transport-Security") == "max-age=31536000; includeSubDomains"
+   );
+   REQUIRE(HeaderValue(response, "X-Content-Type-Options") == "nosniff");
+
+   auto const cookie = policy.SessionCookie("abc");
+   REQUIRE(cookie.find("; Secure") != std::string::npos);
+   REQUIRE(cookie.find("; HttpOnly") != std::string::npos);
+   REQUIRE(cookie.find("; SameSite=Strict") != std::string::npos);
+
+   SecurityOptions no_tls = options;
+   no_tls.tls_.reset();
+   REQUIRE_THROWS_AS(SecurityPolicy{no_tls}, std::invalid_argument);
+}
+
+TEST_CASE("Sessions are opaque, slide, expire and can be revoked", "[security]") {
+   SecurityPolicy policy{SecurityOptions{}};
+
+   auto const session = policy.IssueSession();
+   REQUIRE(session.size() == 64);
+   REQUIRE(policy.ValidateSession(session));
+   REQUIRE_FALSE(policy.ValidateSession("not-a-session"));
+   REQUIRE_FALSE(policy.ValidateSession(std::string(64, '0')));
+
+   auto const start = SecurityPolicy::Clock::now();
+   REQUIRE(policy.ValidateSession(session, start));
+   REQUIRE(policy.ValidateSession(session, start + std::chrono::hours{11}));
+
+   auto const expiring = policy.IssueSession();
+   REQUIRE(policy.ValidateSession(expiring, start));
+   REQUIRE_FALSE(policy.ValidateSession(expiring, start + std::chrono::hours{13}));
+
+   auto const other = policy.IssueSession();
+   REQUIRE(other != session);
+   auto const before = policy.SessionCount();
+   REQUIRE(before >= 1);
+
+   policy.RevokeSession(other);
+   REQUIRE_FALSE(policy.ValidateSession(other));
+   REQUIRE(policy.ValidateSession(session));
+
+   policy.RevokeAllSessions();
+   REQUIRE(policy.SessionCount() == 0);
+   REQUIRE_FALSE(policy.ValidateSession(session));
+}
+
+TEST_CASE("Authorization enforces credentials and origin policy", "[security]") {
+   SECTION("Local profile") {
+      SecurityPolicy policy{SecurityOptions{}};
+
+      REQUIRE(policy.Authorize(MakeRequest(Method::GET, "/"), "127.0.0.1", false).allowed_);
+      REQUIRE(policy.Authorize(MakeRequest(Method::GET, "/"), "127.0.0.1", true).allowed_);
+
+      auto const token = std::string{policy.LocalToken()};
+      auto const good =
+        policy.Authorize(MakeRequest(Method::GET, "/?token=" + token), "127.0.0.1", true);
+      REQUIRE(good.allowed_);
+      REQUIRE(good.credential_presented_);
+      REQUIRE_FALSE(good.cookie_valid_);
+
+      auto const bad =
+        policy.Authorize(MakeRequest(Method::GET, "/?token=wrong"), "127.0.0.1", true);
+      REQUIRE_FALSE(bad.allowed_);
+      REQUIRE(bad.status_ == Status::UNAUTHORIZED);
+
+      auto const foreign = policy.Authorize(
+        MakeRequest(Method::GET, "/", {{"Origin", "https://evil.example"}}), "127.0.0.1", true
+      );
+      REQUIRE_FALSE(foreign.allowed_);
+      REQUIRE(foreign.status_ == Status::FORBIDDEN);
+
+      // A bare browser origin on an upgrade needs a session first.
+      auto const no_session = policy.Authorize(
+        MakeRequest(Method::GET, "/", {{"Origin", "http://localhost:4003"}}), "127.0.0.1", true
+      );
+      REQUIRE_FALSE(no_session.allowed_);
+      REQUIRE(no_session.status_ == Status::UNAUTHORIZED);
+
+      auto const session     = policy.IssueSession();
+      auto const with_cookie = policy.Authorize(
+        MakeRequest(
+          Method::GET,
+          "/",
+          {{"Origin", "http://localhost:4003"}, {"Cookie", "jspronet_session=" + session}}
+        ),
+        "127.0.0.1",
+        true
+      );
+      REQUIRE(with_cookie.allowed_);
+      REQUIRE(with_cookie.cookie_valid_);
+   }
+
+   SECTION("ReverseProxy profile") {
+      SecurityPolicy policy{ProxyOptions()};
+
+      auto const missing = policy.Authorize(MakeRequest(Method::GET, "/"), "127.0.0.1", false);
+      REQUIRE_FALSE(missing.allowed_);
+      REQUIRE(missing.status_ == Status::UNAUTHORIZED);
+
+      auto const header = policy.Authorize(
+        MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", PROXY_SECRET}}), "127.0.0.1", false
+      );
+      REQUIRE(header.allowed_);
+      REQUIRE(header.credential_presented_);
+
+      auto const bearer = policy.Authorize(
+        MakeRequest(Method::GET, "/", {{"Authorization", "bearer " + PROXY_SECRET}}),
+        "127.0.0.1",
+        false
+      );
+      REQUIRE(bearer.allowed_);
+
+      auto const bad_bearer = policy.Authorize(
+        MakeRequest(Method::GET, "/", {{"Authorization", "Bearer nope"}}), "127.0.0.1", false
+      );
+      REQUIRE_FALSE(bad_bearer.allowed_);
+
+      auto const query =
+        policy.Authorize(MakeRequest(Method::GET, "/?token=" + PROXY_SECRET), "127.0.0.1", false);
+      REQUIRE(query.allowed_);
+
+      auto const foreign = policy.Authorize(
+        MakeRequest(
+          Method::GET, "/", {{"X-JSProNet-Auth", PROXY_SECRET}, {"Origin", "https://evil.example"}}
+        ),
+        "127.0.0.1",
+        true
+      );
+      REQUIRE_FALSE(foreign.allowed_);
+      REQUIRE(foreign.status_ == Status::FORBIDDEN);
+
+      auto const allowed_origin = policy.Authorize(
+        MakeRequest(
+          Method::GET,
+          "/",
+          {{"X-JSProNet-Auth", PROXY_SECRET}, {"Origin", "https://vfrnav.example.com"}}
+        ),
+        "127.0.0.1",
+        true
+      );
+      REQUIRE(allowed_origin.allowed_);
+   }
+
+   SECTION("Origin policy can require an Origin header") {
+      SecurityOptions options{};
+      options.allow_originless_upgrades_ = false;
+      SecurityPolicy policy{options};
+
+      auto const originless = policy.Authorize(MakeRequest(Method::GET, "/"), "127.0.0.1", true);
+      REQUIRE_FALSE(originless.allowed_);
+      REQUIRE(originless.status_ == Status::FORBIDDEN);
+   }
+}
+
+TEST_CASE("The rate limiter is a bounded per-key token bucket", "[security]") {
+   SecurityOptions options{};
+   options.request_burst_          = 2;
+   options.requests_per_second_    = 2;
+   options.max_rate_limit_clients_ = 2;
+
+   SecurityPolicy policy{options};
+   auto const     start = SecurityPolicy::Clock::now();
+
+   REQUIRE(policy.CheckRate("client-a", start).allowed_);
+   REQUIRE(policy.CheckRate("client-a", start).allowed_);
+
+   auto const limited = policy.CheckRate("client-a", start);
+   REQUIRE_FALSE(limited.allowed_);
+   REQUIRE(limited.retry_after_s_ == 1);
+
+   REQUIRE(policy.CheckRate("client-a", start + std::chrono::milliseconds{500}).allowed_);
+   REQUIRE_FALSE(policy.CheckRate("client-a", start + std::chrono::milliseconds{500}).allowed_);
+
+   auto const later = start + std::chrono::milliseconds{1500};
+   REQUIRE(policy.CheckRate("client-a", later).allowed_);
+   REQUIRE(policy.CheckRate("client-a", later).allowed_);
+   REQUIRE_FALSE(policy.CheckRate("client-a", later).allowed_);
+
+   REQUIRE(policy.CheckRate("client-b", later).allowed_);
+   REQUIRE(policy.CheckRate("client-c", later).allowed_);
+
+   // client-a was evicted when the third key arrived, so it starts with a full bucket again.
+   REQUIRE(policy.CheckRate("client-a", later).allowed_);
+}
+
+TEST_CASE("Client identity honours X-Forwarded-For only from trusted proxies", "[security]") {
+   SecurityPolicy proxy{ProxyOptions()};
+
+   auto const forwarded = proxy.ClientKey(
+     MakeRequest(Method::GET, "/", {{"X-Forwarded-For", "203.0.113.7, 198.51.100.1"}}), "127.0.0.1"
+   );
+   REQUIRE(forwarded == "203.0.113.7");
+
+   // A peer that is not the configured proxy cannot choose its identity.
+   REQUIRE(
+     proxy.ClientKey(
+       MakeRequest(Method::GET, "/", {{"X-Forwarded-For", "203.0.113.7"}}), "203.0.113.9"
+     )
+     == "203.0.113.9"
+   );
+   REQUIRE(
+     proxy.ClientKey(
+       MakeRequest(Method::GET, "/", {{"X-Forwarded-For", "bad value; drop"}}), "127.0.0.1"
+     )
+     == "127.0.0.1"
+   );
+
+   SecurityPolicy local{SecurityOptions{}};
+   REQUIRE(
+     local.ClientKey(
+       MakeRequest(Method::GET, "/", {{"X-Forwarded-For", "203.0.113.7"}}), "127.0.0.1"
+     )
+     == "127.0.0.1"
+   );
+
+   SecurityOptions direct{};
+   direct.exposure_      = Exposure::DIRECT;
+   direct.allowed_hosts_ = {"vfrnav.example.com"};
+   direct.shared_secret_ = PROXY_SECRET;
+   direct.port_          = 8443;
+   direct.tls_           = std::make_shared<StubTlsEngine>();
+   SecurityPolicy direct_policy{direct};
+   REQUIRE(
+     direct_policy.ClientKey(
+       MakeRequest(Method::GET, "/", {{"X-Forwarded-For", "203.0.113.7"}}), "198.51.100.4"
+     )
+     == "198.51.100.4"
+   );
+}
+
+TEST_CASE("Response hardening adds headers, request ids and cookies", "[security]") {
+   SecurityPolicy policy{ProxyOptions()};
+
+   auto response = HttpResponse::Text(Status::OK, "ok");
+   policy.Harden(response, "req-1");
+   REQUIRE(HeaderValue(response, "X-Content-Type-Options") == "nosniff");
+   REQUIRE(HeaderValue(response, "X-Frame-Options") == "DENY");
+   REQUIRE(HeaderValue(response, "Referrer-Policy") == "no-referrer");
+   REQUIRE(HeaderValue(response, "Cache-Control") == "no-store");
+   REQUIRE(HeaderValue(response, "X-Request-Id") == "req-1");
+   REQUIRE(
+     HeaderValue(response, "Content-Security-Policy")
+     == std::string{SecurityPolicy::ContentSecurityPolicy()}
+   );
+   REQUIRE(
+     HeaderValue(response, "Permissions-Policy") == std::string{SecurityPolicy::PermissionsPolicy()}
+   );
+   REQUIRE(HeaderValue(response, "Cross-Origin-Opener-Policy") == "same-origin");
+   REQUIRE(HeaderValue(response, "Cross-Origin-Resource-Policy") == "same-origin");
+   REQUIRE_FALSE(HeaderValue(response, "Strict-Transport-Security").has_value());
+
+   auto no_store = HttpResponse::Text(Status::OK, "ok");
+   policy.Harden(no_store, "", false);
+   REQUIRE_FALSE(HeaderValue(no_store, "Cache-Control").has_value());
+   REQUIRE_FALSE(HeaderValue(no_store, "X-Request-Id").has_value());
+
+   REQUIRE(policy.RequestId(MakeRequest(Method::GET, "/")).size() == 32);
+   REQUIRE(
+     policy.RequestId(MakeRequest(Method::GET, "/", {{"X-Request-Id", "edge-42.abc_1"}}))
+     == "edge-42.abc_1"
+   );
+   REQUIRE(
+     policy.RequestId(MakeRequest(Method::GET, "/", {{"X-Request-Id", "bad id <script>"}})).size()
+     == 32
+   );
+
+   // Filter mints a session when the request proved knowledge of the secret.
+   auto authenticated = HttpResponse::Text(Status::OK, "ok");
+   policy.Filter(
+     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", PROXY_SECRET}}), authenticated, "127.0.0.1"
+   );
+   auto const cookie = HeaderValue(authenticated, "Set-Cookie");
+   REQUIRE(cookie.has_value());
+   REQUIRE(cookie->starts_with("jspronet_session="));
+   REQUIRE(cookie->find("; HttpOnly") != std::string::npos);
+   REQUIRE(cookie->find("; SameSite=Strict") != std::string::npos);
+   REQUIRE(cookie->find("; Secure") == std::string::npos);
+
+   // An anonymous refusal never mints a session.
+   auto refused = HttpResponse::Text(Status::UNAUTHORIZED, "Unauthorized");
+   policy.Filter(MakeRequest(Method::GET, "/"), refused, "127.0.0.1");
+   REQUIRE_FALSE(HeaderValue(refused, "Set-Cookie").has_value());
+
+   // Presenting the cookie avoids reissuing it.
+   auto const session_id = CookieIdFrom(*cookie);
+   REQUIRE(policy.ValidateSession(session_id));
+   auto with_cookie = HttpResponse::Text(Status::OK, "ok");
+   policy.Filter(
+     MakeRequest(Method::GET, "/", {{"Cookie", "jspronet_session=" + session_id}}),
+     with_cookie,
+     "127.0.0.1"
+   );
+   REQUIRE_FALSE(HeaderValue(with_cookie, "Set-Cookie").has_value());
+}
+
+TEST_CASE("Access logging is structured and never leaks credentials", "[security]") {
+   SecurityPolicy           policy{ProxyOptions()};
+   std::vector<std::string> lines{};
+   policy.SetAccessLogSink([&lines](std::string_view line) {
+      lines.emplace_back(line);
+   });
+
+   auto const request = MakeRequest(
+     Method::GET,
+     "/ws?token=SUPER-SECRET-TOKEN&x=1",
+     {{"Authorization", "Bearer SUPER-SECRET-TOKEN"}, {"Cookie", "jspronet_session=abc"}}
+   );
+
+   policy.LogAccess(
+     ExchangeResult{
+       .status_     = Status::OK,
+       .bytes_      = 123,
+       .keep_alive_ = true,
+       .peer_       = "127.0.0.1",
+     },
+     request,
+     "127.0.0.1"
+   );
+
+   REQUIRE(lines.size() == 1);
+   REQUIRE(lines[0].find("\"event\":\"http_access\"") != std::string::npos);
+   REQUIRE(lines[0].find("\"method\":\"GET\"") != std::string::npos);
+   REQUIRE(lines[0].find("\"target\":\"/ws?token=[redacted]&x=1\"") != std::string::npos);
+   REQUIRE(lines[0].find("\"status\":200") != std::string::npos);
+   REQUIRE(lines[0].find("\"bytes\":123") != std::string::npos);
+   REQUIRE(lines[0].find("\"keep_alive\":true") != std::string::npos);
+   REQUIRE(lines[0].find("\"client\":\"127.0.0.1\"") != std::string::npos);
+   REQUIRE(lines[0].find("SUPER-SECRET-TOKEN") == std::string::npos);
+   REQUIRE(lines[0].find("Bearer") == std::string::npos);
+   REQUIRE(lines[0].find("abc") == std::string::npos);
+
+   SecurityOptions quiet_options{};
+   quiet_options.log_access_ = false;
+   SecurityPolicy quiet{quiet_options};
+   std::size_t    quiet_lines = 0;
+   quiet.SetAccessLogSink([&quiet_lines](std::string_view) {
+      ++quiet_lines;
+   });
+   quiet.LogAccess(ExchangeResult{}, request, "127.0.0.1");
+   REQUIRE(quiet_lines == 0);
+}
+
+TEST_CASE("The guard produces hardened refusal statuses and quotas", "[security]") {
+   SecurityOptions options{};
+   options.exposure_            = Exposure::REVERSE_PROXY;
+   options.allowed_hosts_       = {"vfrnav.example.com"};
+   options.shared_secret_       = PROXY_SECRET;
+   options.port_                = 8080;
+   options.request_burst_       = 2;
+   options.requests_per_second_ = 1;
+   SecurityPolicy policy{options};
+
+   auto const anonymous = policy.Guard(MakeRequest(Method::GET, "/"), "127.0.0.1", false);
+   REQUIRE(anonymous.has_value());
+   REQUIRE(anonymous->status_ == Status::UNAUTHORIZED);
+   REQUIRE(HeaderValue(*anonymous, "WWW-Authenticate") == R"(Bearer realm="jspronet")");
+
+   auto const allowed = policy.Guard(
+     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", PROXY_SECRET}}), "127.0.0.1", false
+   );
+   REQUIRE_FALSE(allowed.has_value());
+
+   // Burst of two exhausted: the third call is rate limited before authorization is checked.
+   auto const limited = policy.Guard(
+     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", PROXY_SECRET}}), "127.0.0.1", false
+   );
+   REQUIRE(limited.has_value());
+   REQUIRE(limited->status_ == Status::TOO_MANY_REQUESTS);
+   REQUIRE(HeaderValue(*limited, "Retry-After") == "1");
+
+   // Another client still has its own bucket.
+   auto const other_unauthorized =
+     policy.Guard(MakeRequest(Method::GET, "/"), "198.51.100.9", false);
+   REQUIRE(other_unauthorized.has_value());
+   REQUIRE(other_unauthorized->status_ == Status::UNAUTHORIZED);
+}
+
+TEST_CASE("Secure configures a hardened listener", "[security]") {
+   ServerConfig config{};
+
+   auto const policy = Secure(config, ProxyOptions());
+   REQUIRE(config.port_ == 8080);
+   REQUIRE(config.listen_address_ == "127.0.0.1");
+   REQUIRE(config.allowed_hosts_ == std::vector<std::string>{"vfrnav.example.com"});
+   REQUIRE(config.allowed_origins_ == policy->AllowedOrigins());
+   REQUIRE(config.require_same_origin_ == false);
+#if JSPRONET_HAS_HTTP2
+   REQUIRE_FALSE(config.http2_);
+#endif
+   REQUIRE(config.limits_.body_bytes_ == HardenedLimits().body_bytes_);
+   REQUIRE(config.timeouts_.header_ == HardenedTimeouts().header_);
+   REQUIRE(config.policy_.max_connections_ == HardenedPolicy().max_connections_);
+   REQUIRE(static_cast<bool>(config.request_guard_));
+   REQUIRE(static_cast<bool>(config.response_filter_));
+   REQUIRE(static_cast<bool>(config.access_log_));
+   REQUIRE_FALSE(config.tls_->Secured());
+
+   // Direct without a secured engine is refused.
+   ServerConfig    direct_config{};
+   SecurityOptions direct{};
+   direct.exposure_      = Exposure::DIRECT;
+   direct.allowed_hosts_ = {"vfrnav.example.com"};
+   direct.shared_secret_ = PROXY_SECRET;
+   direct.port_          = 8443;
+   REQUIRE_THROWS_AS(Secure(direct_config, direct), std::invalid_argument);
+
+   // With a secured engine the same call succeeds and installs it.
+   direct.tls_              = std::make_shared<StubTlsEngine>();
+   auto const direct_policy = Secure(direct_config, direct);
+   REQUIRE(direct_config.tls_->Secured());
+   REQUIRE(direct_config.listen_address_ == "0.0.0.0");
+   REQUIRE(direct_policy->IsTls());
+
+   // Origin requirement can be delegated to the transport as defence in depth.
+   ServerConfig    strict_config{};
+   SecurityOptions strict            = ProxyOptions();
+   strict.allow_originless_upgrades_ = false;
+   static_cast<void>(Secure(strict_config, strict));
+   REQUIRE(strict_config.require_same_origin_);
+}
+
+TEST_CASE(
+  "Secure listener enforces the reverse-proxy pipeline over loopback",
+  "[security][integration]"
+) {
+   SecurityOptions options{};
+   options.exposure_            = Exposure::REVERSE_PROXY;
+   options.allowed_hosts_       = {"localhost"};
+   options.shared_secret_       = PROXY_SECRET;
+   options.port_                = 0;
+   options.request_burst_       = 50;
+   options.requests_per_second_ = 50;
+
+   ServerConfig config{};
+   auto const   policy = Secure(config, options);
+
+   std::vector<std::string> access_lines{};
+   policy->SetAccessLogSink([&access_lines](std::string_view line) {
+      access_lines.emplace_back(line);
+   });
+
+   std::string observed_peer{};
+   auto const  server_owner = Server::Create(config);
+   Server&     server       = *server_owner;
+   server.OnRequest([&observed_peer](Server::Request const& request) {
+      observed_peer = std::string{request.Peer()};
+      return HttpResponse::Text(Status::OK, "hello " + std::string{request.Target()});
+   });
+   server.OnUpgrade([&observed_peer](
+                      Server::Request const& request, std::shared_ptr<AsyncSocket> socket
+                    ) {
+      observed_peer = std::string{request.Peer()};
+      auto body     = [socket]() -> Promise<void> {
+         co_await socket->Write(
+           std::string{"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nACCEPTED"}
+         );
+      };
+      return Promise<void>{std::move(body)};
+   });
+
+   auto const        running = server.Run();
+   ServerGuard const guard{server, running};
+   auto const        port = server.Port();
+   REQUIRE(port != 0);
+
+   auto const post = [port](std::string const& request) {
+      RawConnection connection{port};
+      return connection.Request(request);
+   };
+
+   // 1. Anonymous request: 401 with challenge, security headers and a request id.
+   auto const anonymous =
+     post("GET /?alive HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+   REQUIRE(StatusCodeOf(anonymous) == 401);
+   REQUIRE(HeaderFromWire(anonymous, "WWW-Authenticate") == R"(Bearer realm="jspronet")");
+   REQUIRE(HeaderFromWire(anonymous, "X-Content-Type-Options") == "nosniff");
+   REQUIRE(HeaderFromWire(anonymous, "X-Frame-Options") == "DENY");
+   REQUIRE(HeaderFromWire(anonymous, "Cache-Control") == "no-store");
+   REQUIRE(HeaderFromWire(anonymous, "X-Request-Id").has_value());
+   REQUIRE_FALSE(HeaderFromWire(anonymous, "Set-Cookie").has_value());
+
+   // 2. Proxy-injected secret authorizes the request and bootstraps a session cookie.
+   auto const authorized = post(
+     "GET /?alive HTTP/1.1\r\nHost: localhost\r\nX-JSProNet-Auth: " + PROXY_SECRET
+     + "\r\nConnection: close\r\n\r\n"
+   );
+   REQUIRE(StatusCodeOf(authorized) == 200);
+   REQUIRE(BodyOf(authorized) == "hello /?alive");
+   REQUIRE(HeaderFromWire(authorized, "X-Content-Type-Options") == "nosniff");
+   auto const set_cookie = HeaderFromWire(authorized, "Set-Cookie");
+   REQUIRE(set_cookie.has_value());
+   auto const session_id = CookieIdFrom(*set_cookie);
+   REQUIRE(policy->ValidateSession(session_id));
+   REQUIRE(observed_peer == "127.0.0.1");
+
+   // 3. The cookie alone suffices on the next request and is not reissued.
+   auto const with_cookie = post(
+     "GET /?alive HTTP/1.1\r\nHost: localhost\r\nCookie: jspronet_session=" + session_id
+     + "\r\nConnection: close\r\n\r\n"
+   );
+   REQUIRE(StatusCodeOf(with_cookie) == 200);
+   REQUIRE_FALSE(HeaderFromWire(with_cookie, "Set-Cookie").has_value());
+
+   // 4. Wrong Host is refused by the listener before the handler (DNS rebinding).
+   auto const wrong_host = post(
+     "GET /?alive HTTP/1.1\r\nHost: evil.example\r\nX-JSProNet-Auth: " + PROXY_SECRET
+     + "\r\nConnection: close\r\n\r\n"
+   );
+   REQUIRE(StatusCodeOf(wrong_host) != 200);
+   REQUIRE(BodyOf(wrong_host) != "hello /?alive");
+
+   // 5. WebSocket upgrade with a foreign origin is refused before the handshake, secret or not.
+   auto const hijack = post(
+     "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+     "Origin: https://evil.example\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+     "Sec-WebSocket-Version: 13\r\nX-JSProNet-Auth: "
+     + PROXY_SECRET + "\r\n\r\n"
+   );
+   REQUIRE(StatusCodeOf(hijack) == 403);
+   REQUIRE(HeaderFromWire(hijack, "X-Content-Type-Options") == "nosniff");
+   REQUIRE(HeaderFromWire(hijack, "X-Request-Id").has_value());
+
+   // 6. Upgrade without any credential is refused too.
+   auto const anonymous_upgrade = post(
+     "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+     "Origin: https://localhost\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+     "Sec-WebSocket-Version: 13\r\n\r\n"
+   );
+   REQUIRE(StatusCodeOf(anonymous_upgrade) == 401);
+
+   // 7. Authorized upgrade with an allowed origin reaches the upgrade handler.
+   auto const upgrade = post(
+     "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+     "Origin: https://localhost\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+     "Sec-WebSocket-Version: 13\r\nX-JSProNet-Auth: "
+     + PROXY_SECRET + "\r\n\r\n"
+   );
+   REQUIRE(StatusCodeOf(upgrade) == 200);
+   REQUIRE(BodyOf(upgrade) == "ACCEPTED");
+
+   // 8. Token bootstrap over HTTP is accepted and redacted from the access log.
+   auto const bootstrap = post(
+     "GET /?alive&token=" + PROXY_SECRET
+     + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+   );
+   REQUIRE(StatusCodeOf(bootstrap) == 200);
+   REQUIRE(HeaderFromWire(bootstrap, "Set-Cookie").has_value());
+
+   REQUIRE(access_lines.size() >= 4);
+   bool saw_unauthorized = false;
+   bool saw_forbidden    = false;
+   for (auto const& line : access_lines) {
+      INFO(line);
+      REQUIRE(line.find(PROXY_SECRET) == std::string::npos);
+      REQUIRE(line.find("Bearer") == std::string::npos);
+      saw_unauthorized = saw_unauthorized || line.find("\"status\":401") != std::string::npos;
+      saw_forbidden    = saw_forbidden || line.find("\"status\":403") != std::string::npos;
+   }
+   REQUIRE(saw_unauthorized);
+   REQUIRE(saw_forbidden);
+}
+
+TEST_CASE(
+  "Local profile service bootstraps browser sessions and refuses foreign origins",
+  "[security][integration]"
+) {
+   SecurityOptions options{};
+   options.port_ = 0;
+
+   ServerConfig config{};
+   auto const   policy = Secure(config, options);
+
+   auto const server_owner = Server::Create(config);
+   Server&    server       = *server_owner;
+   server.OnRequest([](Server::Request const& request) {
+      if (request.Target() == "/ws") {
+         return HttpResponse::Text(Status::OK, "page");
+      }
+      return HttpResponse::Text(Status::OK, "local");
+   });
+   server.OnUpgrade([](Server::Request const& /*request*/, std::shared_ptr<AsyncSocket> socket) {
+      auto body = [socket]() -> Promise<void> {
+         co_await socket->Write(
+           std::string{"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nACCEPTED"}
+         );
+      };
+      return Promise<void>{std::move(body)};
+   });
+
+   auto const        running = server.Run();
+   ServerGuard const guard{server, running};
+   auto const        port = server.Port();
+
+   auto const post = [port](std::string const& request) {
+      RawConnection connection{port};
+      return connection.Request(request);
+   };
+
+   // The page is public on loopback; fetching it mints an HttpOnly SameSite=Strict cookie.
+   auto const page = post("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+   REQUIRE(StatusCodeOf(page) == 200);
+   REQUIRE(BodyOf(page) == "local");
+   auto const set_cookie = HeaderFromWire(page, "Set-Cookie");
+   REQUIRE(set_cookie.has_value());
+   REQUIRE(set_cookie->find("; HttpOnly") != std::string_view::npos);
+   REQUIRE(set_cookie->find("; SameSite=Strict") != std::string_view::npos);
+   auto const session_id = CookieIdFrom(*set_cookie);
+   REQUIRE(policy->ValidateSession(session_id));
+
+   // Browser upgrade with the cookie and a loopback origin is admitted.
+   auto const browser_upgrade = post(
+     "GET / HTTP/1.1\r\nHost: localhost:4003\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+     "Origin: http://localhost:4003\r\nCookie: jspronet_session="
+     + session_id
+     + "\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+   );
+   REQUIRE(StatusCodeOf(browser_upgrade) == 200);
+   REQUIRE(BodyOf(browser_upgrade) == "ACCEPTED");
+
+   // Cross-site WebSocket hijacking: foreign origin is refused even with the cookie.
+   auto const hijack = post(
+     "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+     "Origin: https://evil.example\r\nCookie: jspronet_session="
+     + session_id
+     + "\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+   );
+   REQUIRE(StatusCodeOf(hijack) == 403);
+
+   // Originless non-browser client (simulator panel, native tool) is admitted.
+   auto const panel = post(
+     "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+     "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+   );
+   REQUIRE(StatusCodeOf(panel) == 200);
+   REQUIRE(BodyOf(panel) == "ACCEPTED");
+
+   // A browser origin without a session must fetch the page first.
+   auto const no_session = post(
+     "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+     "Origin: http://127.0.0.1:4003\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+     "Sec-WebSocket-Version: 13\r\n\r\n"
+   );
+   REQUIRE(StatusCodeOf(no_session) == 401);
+}

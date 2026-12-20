@@ -309,6 +309,7 @@ src/core/SocketReadiness.cpp
 src/core/Transport.cpp
 src/core/TransportIocp.cpp
 src/server/Server.cpp
+src/server/Security.cpp
 src/server/Tls.cpp
 src/server/OpenSslTls.cpp
 src/client/OpenSslClientTls.cpp
@@ -451,6 +452,7 @@ if(JSPRONET_BUILD_TESTS)
     transport_test(http_request_reader_test HttpRequestReaderTest)
     transport_test(http_response_test HttpResponseTest)
     transport_test(types_test TypesTest)
+    transport_test(security_test SecurityTest)
     transport_test(robustness_test RobustnessTest)
     transport_test(websocket_protocol_test WebSocketProtocolTest)
     transport_test(transport_integration_test TransportIntegrationTest)

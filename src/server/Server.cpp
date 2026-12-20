@@ -23,6 +23,7 @@ SOFTWARE.
 */
 
 #include <jspronet/server/Server.h>
+#include <jspronet/server/Security.h>
 
 #include <jspronet/http/Cookie.h>
 #include <jspronet/http/Query.h>
@@ -55,6 +56,15 @@ SOFTWARE.
 namespace transport {
 
 namespace {
+
+void ReportExchange(
+  AccessLog const&   log,
+  HttpRequest const& request,
+  Status             status,
+  std::size_t        bytes,
+  bool               keep_alive,
+  std::string_view   peer
+) noexcept;
 
 /**
  * @brief Whether an error code means the peer is already gone.
@@ -529,7 +539,7 @@ struct Server::State {
     *
     * @return The handler's response, or the client error the authority check produced.
     */
-   HttpResponse HandleHttp2(HttpRequest const& request) const {
+   HttpResponse HandleHttp2(HttpRequest const& request, std::string_view peer) const {
       try {
          // The same authority check as the HTTP/1.1 path: HTTP/2 carries it as `:authority`,
          // which the driver turns into a `Host` header. nghttp2 already resets a stream that omits
@@ -542,8 +552,28 @@ struct Server::State {
          );
       }
 
-      return on_request_ ? on_request_(Server::Request{request, nullptr, 0})
-                         : HttpResponse::Text(Status::NOT_FOUND, "Not Found");
+      if (config_.request_guard_) {
+         try {
+            if (auto refusal = config_.request_guard_(request, peer, false)) {
+               return *refusal;
+            }
+         } catch (...) {
+            return HttpResponse::Text(Status::INTERNAL_SERVER_ERROR, "Internal Server Error");
+         }
+      }
+
+      auto response = on_request_
+                        ? on_request_(Server::Request{request, nullptr, 0, std::string{peer}})
+                        : HttpResponse::Text(Status::NOT_FOUND, "Not Found");
+
+      if (config_.response_filter_) {
+         try {
+            config_.response_filter_(request, response, peer);
+         } catch (...) {
+         }
+      }
+
+      return response;
    }
 
    std::atomic<bool> stopping_{false};
@@ -585,11 +615,13 @@ struct Server::RefusalPermit {
 Server::Request::Request(
   HttpRequest                     request,
   std::shared_ptr<PlainTransport> transport,
-  std::size_t                     body_bytes
+  std::size_t                     body_bytes,
+  std::string                     peer
 )
    : request_{std::move(request)}
    , transport_{std::move(transport)}
-   , body_bytes_{body_bytes} {}
+   , body_bytes_{body_bytes}
+   , peer_{std::move(peer)} {}
 
 std::string_view
 Server::Request::Path() const noexcept {
@@ -777,7 +809,8 @@ Server::ServeImpl(
   std::shared_ptr<AsyncSocket>    socket,
   bool                            over_limit,
   std::shared_ptr<ConnectionSlot> slot,
-  std::shared_ptr<RefusalPermit>  refusal
+  std::shared_ptr<RefusalPermit>  refusal,
+  std::string                     peer
 ) noexcept(false) {
    {
       // Tracked before anything can block. This is what makes forced shutdown possible:
@@ -789,7 +822,7 @@ Server::ServeImpl(
    }
 
    try {
-      co_await ServeProtocol(state, socket, over_limit);
+      co_await ServeProtocol(state, socket, over_limit, std::move(peer));
    } catch (TransportError const& error) {
       // A peer that times out or disappears is normal traffic, not a server failure.
       if (!PeerGone(error.Code())) {
@@ -821,10 +854,14 @@ Promise<void>
 Server::ServeProtocol(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
-  bool                         over_limit
+  bool                         over_limit,
+  std::string                  peer
 ) noexcept(false) {
-   auto task = [state = std::move(state), socket = std::move(socket), over_limit]() mutable {
-      return ServeProtocolBody(std::move(state), std::move(socket), over_limit);
+   auto task = [state  = std::move(state),
+                socket = std::move(socket),
+                over_limit,
+                peer = std::move(peer)]() mutable {
+      return ServeProtocolBody(std::move(state), std::move(socket), over_limit, std::move(peer));
    };
    return Promise<void>{std::move(task)};
 }
@@ -833,7 +870,8 @@ Promise<void>
 Server::ServeProtocolBody(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
-  bool                         over_limit
+  bool                         over_limit,
+  std::string                  peer
 ) noexcept(false) {
    // A session can be dispatched after `Stop()` ran - the accept loop had already handed it to
    // the pool when the stop landed. Checking here, before the protocol sniff reads, is what keeps
@@ -857,7 +895,7 @@ Server::ServeProtocolBody(
       }
 
       if (StartsWithHttp2Preface(pending)) {
-         co_await ServeHttp2Connection(state, socket, std::move(pending));
+         co_await ServeHttp2Connection(state, socket, std::move(pending), std::move(peer));
          co_return;
       }
    }
@@ -865,7 +903,7 @@ Server::ServeProtocolBody(
    static_cast<void>(over_limit);
 #endif
 
-   co_await ServeHttp1(state, socket, over_limit, std::move(pending));
+   co_await ServeHttp1(state, socket, over_limit, std::move(pending), std::move(peer));
 }
 
 Promise<void>
@@ -873,13 +911,17 @@ Server::ServeHttp1(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
   bool                         over_limit,
-  std::string                  pending
+  std::string                  pending,
+  std::string                  peer
 ) noexcept(false) {
    auto task = [state  = std::move(state),
                 socket = std::move(socket),
                 over_limit,
-                pending = std::move(pending)]() mutable {
-      return ServeHttp1Loop(std::move(state), std::move(socket), over_limit, std::move(pending));
+                pending = std::move(pending),
+                peer    = std::move(peer)]() mutable {
+      return ServeHttp1Loop(
+        std::move(state), std::move(socket), over_limit, std::move(pending), std::move(peer)
+      );
    };
    return Promise<void>{std::move(task)};
 }
@@ -889,14 +931,15 @@ Server::ServeHttp1Loop(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
   bool                         over_limit,
-  std::string                  pending
+  std::string                  pending,
+  std::string                  peer
 ) noexcept(false) {
    for (;;) {
       if (state->stopping_.load()) {
          break;
       }
 
-      auto outcome = co_await ExchangeImpl(state, socket, over_limit, std::move(pending));
+      auto outcome = co_await ExchangeImpl(state, socket, over_limit, std::move(pending), peer);
       over_limit   = false;  // the 503 is only ever sent once
       pending      = std::move(outcome.leftover_);
 
@@ -911,12 +954,16 @@ Promise<void>
 Server::ServeHttp2Connection(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
-  std::string                  pending
+  std::string                  pending,
+  std::string                  peer
 ) noexcept(false) {
    auto task = [state   = std::move(state),
                 socket  = std::move(socket),
-                pending = std::move(pending)]() mutable {
-      return ServeHttp2ConnectionBody(std::move(state), std::move(socket), std::move(pending));
+                pending = std::move(pending),
+                peer    = std::move(peer)]() mutable {
+      return ServeHttp2ConnectionBody(
+        std::move(state), std::move(socket), std::move(pending), std::move(peer)
+      );
    };
    return Promise<void>{std::move(task)};
 }
@@ -925,18 +972,19 @@ Promise<void>
 Server::ServeHttp2ConnectionBody(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
-  std::string                  pending
+  std::string                  pending,
+  std::string                  peer
 ) noexcept(false) {
    co_await ServeHttp2(
      socket,
      // Each stream's handler runs on a handler-pool worker, so multiplexed requests on one
      // connection execute in parallel and a slow handler cannot stall the others.
-     [state](HttpRequest const& request) -> Promise<HttpResponse> {
+     [state, peer](HttpRequest const& request) -> Promise<HttpResponse> {
         auto [promise, resolve, reject] = Promise<HttpResponse>::Create();
         try {
-           state->DispatchCompletion([state, request, resolve, reject]() mutable {
+           state->DispatchCompletion([state, request, peer, resolve, reject]() mutable {
               try {
-                 (*resolve)(state->HandleHttp2(request));
+                 (*resolve)(state->HandleHttp2(request, peer));
               } catch (...) {
                  (*reject)(std::current_exception());
               }
@@ -950,16 +998,20 @@ Server::ServeHttp2ConnectionBody(
      state->config_.limits_,
      state->config_.compression_,
      std::move(pending),
-     [state](HttpRequest const& request, HttpResponse const& response) {
+     [state, peer](HttpRequest const& request, HttpResponse const& response) {
         if (state->config_.access_log_) {
-           state->config_.access_log_(
-             ExchangeResult{
-               .status_     = response.status_,
-               .bytes_      = response.body_.size(),
-               .keep_alive_ = true,
-             },
-             request
-           );
+           try {
+              state->config_.access_log_(
+                ExchangeResult{
+                  .status_     = response.status_,
+                  .bytes_      = response.body_.size(),
+                  .keep_alive_ = true,
+                  .peer_       = peer,
+                },
+                request
+              );
+           } catch (...) {
+           }
         }
      }
    );
@@ -971,13 +1023,15 @@ Server::ExchangeImpl(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
   bool                         over_limit,
-  std::string                  pending
+  std::string                  pending,
+  std::string                  peer
 ) noexcept(false) {
    // A coroutine cannot return `Promise`, and `co_await` on a bare `Promise` is unsupported by the
    // promise library, so the body stays a `Promise` coroutine and this wraps it in a handle.
-   auto task = [state, socket, over_limit, pending = std::move(pending)]() mutable {
-      return ExchangeBody(state, socket, over_limit, std::move(pending));
-   };
+   auto task =
+     [state, socket, over_limit, pending = std::move(pending), peer = std::move(peer)]() mutable {
+        return ExchangeBody(state, socket, over_limit, std::move(pending), std::move(peer));
+     };
 
    return Promise<ExchangeOutcome>{std::move(task)};
 }
@@ -1019,10 +1073,11 @@ Promise<Server::ExchangeOutcome>
 Server::ExchangeStreaming(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
-  std::string                  pending
+  std::string                  pending,
+  std::string                  peer
 ) noexcept(false) {
-   auto task = [state, socket, pending = std::move(pending)]() mutable {
-      return ExchangeStreamingBody(state, socket, std::move(pending));
+   auto task = [state, socket, pending = std::move(pending), peer = std::move(peer)]() mutable {
+      return ExchangeStreamingBody(state, socket, std::move(pending), std::move(peer));
    };
 
    return Promise<ExchangeOutcome>{std::move(task)};
@@ -1032,7 +1087,8 @@ Promise<Server::ExchangeOutcome>
 Server::ExchangeStreamingBody(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
-  std::string                  pending
+  std::string                  pending,
+  std::string                  peer
 ) noexcept(false) {
    std::shared_ptr<RequestStream> stream{};
    std::optional<TransportError>  failure{};
@@ -1055,17 +1111,25 @@ Server::ExchangeStreamingBody(
       co_return ExchangeOutcome{};
    }
 
-   if (auto upgraded = co_await TryUpgradeStreaming(state, socket, stream)) {
+   if (auto upgraded = co_await TryUpgradeStreaming(state, socket, stream, peer)) {
       co_return std::move(*upgraded);
    }
 
    auto const    request_copy = stream->Headers();
-   Request const wrapped{request_copy, nullptr, 0};
+   Request const wrapped{request_copy, nullptr, 0, peer};
 
    std::optional<TransportError> handler_failure{};
    HttpResponse                  response{};
    try {
-      response = co_await state->on_stream_request_(wrapped, *stream);
+      if (state->config_.request_guard_) {
+         if (auto refusal = state->config_.request_guard_(request_copy, peer, false)) {
+            response = std::move(*refusal);
+         } else {
+            response = co_await state->on_stream_request_(wrapped, *stream);
+         }
+      } else {
+         response = co_await state->on_stream_request_(wrapped, *stream);
+      }
    } catch (TransportError const& error) {
       handler_failure = error;
    }
@@ -1077,7 +1141,7 @@ Server::ExchangeStreamingBody(
 
    bool const body_complete = stream->Complete();
    bool const keep_alive =
-     co_await WriteResponse(state, socket, request_copy, std::move(response), body_complete);
+     co_await WriteResponse(state, socket, request_copy, std::move(response), body_complete, peer);
    co_return ExchangeOutcome{
      .keep_alive_ = keep_alive,
      .leftover_   = stream->TakeRemaining(),
@@ -1088,10 +1152,11 @@ Promise<std::optional<Server::ExchangeOutcome>>
 Server::TryUpgradeStreaming(
   std::shared_ptr<State>         state,
   std::shared_ptr<AsyncSocket>   socket,
-  std::shared_ptr<RequestStream> stream
+  std::shared_ptr<RequestStream> stream,
+  std::string                    peer
 ) noexcept(false) {
-   auto task = [state, socket, stream]() {
-      return TryUpgradeStreamingBody(state, socket, stream);
+   auto task = [state, socket, stream, peer = std::move(peer)]() {
+      return TryUpgradeStreamingBody(state, socket, stream, std::move(peer));
    };
 
    return Promise<std::optional<ExchangeOutcome>>{std::move(task)};
@@ -1101,7 +1166,8 @@ Promise<std::optional<Server::ExchangeOutcome>>
 Server::TryUpgradeStreamingBody(
   std::shared_ptr<State>         state,
   std::shared_ptr<AsyncSocket>   socket,
-  std::shared_ptr<RequestStream> stream
+  std::shared_ptr<RequestStream> stream,
+  std::string                    peer
 ) noexcept(false) {
    auto const& head = stream->Headers();
    if (!head.upgrade_ || !state->on_upgrade_) {
@@ -1116,11 +1182,55 @@ Server::TryUpgradeStreamingBody(
    }
 
    if (refusal) {
-      co_await socket->Write(HttpResponse::Text(Status::FORBIDDEN, refusal->what()).Serialize());
+      auto response = HttpResponse::Text(Status::FORBIDDEN, refusal->what());
+      if (state->config_.response_filter_) {
+         try {
+            state->config_.response_filter_(head, response, peer);
+         } catch (...) {
+         }
+      }
+
+      ReportExchange(
+        state->config_.access_log_, head, response.status_, response.Serialize().size(), false, peer
+      );
+      co_await socket->Write(response.Serialize());
+
       co_return std::optional<ExchangeOutcome>{ExchangeOutcome{}};
    }
 
-   Request const wrapped{stream->TakeUpgradeRequest(), nullptr, 0};
+   if (state->config_.request_guard_) {
+      std::optional<HttpResponse> guard_refusal{};
+      try {
+         guard_refusal = state->config_.request_guard_(head, peer, true);
+      } catch (...) {
+         guard_refusal = HttpResponse::Text(Status::INTERNAL_SERVER_ERROR, "Internal Server Error");
+      }
+
+      if (guard_refusal) {
+         guard_refusal->SetHeader("Connection", "close");
+         if (state->config_.response_filter_) {
+            try {
+               state->config_.response_filter_(head, *guard_refusal, peer);
+            } catch (...) {
+            }
+         }
+
+         ReportExchange(
+           state->config_.access_log_,
+           head,
+           guard_refusal->status_,
+           guard_refusal->Serialize().size(),
+           false,
+           peer
+         );
+
+         co_await socket->Write(guard_refusal->Serialize());
+
+         co_return std::optional<ExchangeOutcome>{ExchangeOutcome{}};
+      }
+   }
+
+   Request const wrapped{stream->TakeUpgradeRequest(), nullptr, 0, peer};
    co_await state->on_upgrade_(wrapped, socket);
    co_return std::optional<ExchangeOutcome>{ExchangeOutcome{}};
 }
@@ -1129,10 +1239,11 @@ Promise<Server::ExchangeOutcome>
 Server::ExchangeUpgrade(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
-  HttpRequest const&           request
+  HttpRequest const&           request,
+  std::string                  peer
 ) noexcept(false) {
-   auto task = [state, socket, &request]() {
-      return ExchangeUpgradeBody(state, socket, request);
+   auto task = [state, socket, &request, peer = std::move(peer)]() {
+      return ExchangeUpgradeBody(state, socket, request, std::move(peer));
    };
 
    return Promise<ExchangeOutcome>{std::move(task)};
@@ -1142,7 +1253,8 @@ Promise<Server::ExchangeOutcome>
 Server::ExchangeUpgradeBody(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
-  HttpRequest const&           request
+  HttpRequest const&           request,
+  std::string                  peer
 ) noexcept(false) {
    // An upgrade takes over the connection: the handler owns it until its promise settles. The
    // server deliberately does not read the stream - `WebSocketStream` allows one reader, and
@@ -1160,11 +1272,63 @@ Server::ExchangeUpgradeBody(
    }
 
    if (refusal) {
-      co_await socket->Write(HttpResponse::Text(Status::FORBIDDEN, refusal->what()).Serialize());
+      auto response = HttpResponse::Text(Status::FORBIDDEN, refusal->what());
+      if (state->config_.response_filter_) {
+         try {
+            state->config_.response_filter_(request, response, peer);
+         } catch (...) {
+         }
+      }
+
+      ReportExchange(
+        state->config_.access_log_,
+        request,
+        response.status_,
+        response.Serialize().size(),
+        false,
+        peer
+      );
+
+      co_await socket->Write(response.Serialize());
+
       co_return ExchangeOutcome{};
    }
 
-   Request const wrapped{request, nullptr, 0};
+   // The admission guard runs before the handshake, so a refused upgrade never reaches the
+   // WebSocket layer.
+   if (state->config_.request_guard_) {
+      std::optional<HttpResponse> guard_refusal{};
+      try {
+         guard_refusal = state->config_.request_guard_(request, peer, true);
+      } catch (...) {
+         guard_refusal = HttpResponse::Text(Status::INTERNAL_SERVER_ERROR, "Internal Server Error");
+      }
+
+      if (guard_refusal) {
+         guard_refusal->SetHeader("Connection", "close");
+         if (state->config_.response_filter_) {
+            try {
+               state->config_.response_filter_(request, *guard_refusal, peer);
+            } catch (...) {
+            }
+         }
+
+         ReportExchange(
+           state->config_.access_log_,
+           request,
+           guard_refusal->status_,
+           guard_refusal->Serialize().size(),
+           false,
+           peer
+         );
+
+         co_await socket->Write(guard_refusal->Serialize());
+
+         co_return ExchangeOutcome{};
+      }
+   }
+
+   Request const wrapped{request, nullptr, 0, peer};
    co_await state->on_upgrade_(wrapped, socket);
    co_return ExchangeOutcome{};
 }
@@ -1174,7 +1338,8 @@ Server::ExchangeBody(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
   bool                         over_limit,
-  std::string                  pending
+  std::string                  pending,
+  std::string                  peer
 ) noexcept(false) {
    if (over_limit) {
       co_await RefuseOverload(socket);
@@ -1182,7 +1347,7 @@ Server::ExchangeBody(
    }
 
    if (state->on_stream_request_) {
-      co_return co_await ExchangeStreaming(state, socket, std::move(pending));
+      co_return co_await ExchangeStreaming(state, socket, std::move(pending), std::move(peer));
    }
 
    auto request = co_await ReadOrRefuse(state, socket, std::move(pending));
@@ -1191,10 +1356,10 @@ Server::ExchangeBody(
    }
 
    if (request->upgrade_ && state->on_upgrade_) {
-      co_return co_await ExchangeUpgrade(state, socket, *request);
+      co_return co_await ExchangeUpgrade(state, socket, *request, std::move(peer));
    }
 
-   auto const keep_alive = co_await Respond(state, socket, *request);
+   auto const keep_alive = co_await Respond(state, socket, *request, std::move(peer));
    co_return ExchangeOutcome{
      .keep_alive_ = keep_alive, .leftover_ = std::move(request->remaining_)
    };
@@ -1204,13 +1369,14 @@ Promise<bool>
 Server::Respond(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
-  HttpRequest const&           request
+  HttpRequest const&           request,
+  std::string                  peer
 ) noexcept(false) {
    // `co_await` on a bare `Promise` is unsupported, so the body is a `Promise` coroutine and this
    // hands back a handle. The request is referenced, not copied: the caller awaits this before the
    // request it read can go out of scope.
-   auto task = [state, socket, &request]() {
-      return RespondBody(state, socket, request);
+   auto task = [state, socket, &request, peer = std::move(peer)]() {
+      return RespondBody(state, socket, request, std::move(peer));
    };
 
    return Promise<bool>{std::move(task)};
@@ -1260,14 +1426,23 @@ ReportExchange(
   HttpRequest const& request,
   Status             status,
   std::size_t        bytes,
-  bool               keep_alive
+  bool               keep_alive,
+  std::string_view   peer
 ) noexcept {
    if (!log) {
       return;
    }
 
    try {
-      log(ExchangeResult{.status_ = status, .bytes_ = bytes, .keep_alive_ = keep_alive}, request);
+      log(
+        ExchangeResult{
+          .status_     = status,
+          .bytes_      = bytes,
+          .keep_alive_ = keep_alive,
+          .peer_       = std::string{peer},
+        },
+        request
+      );
    } catch (...) {
       // A logging hook must never break the response it is logging.
    }
@@ -1279,12 +1454,29 @@ Promise<bool>
 Server::RespondBody(
   std::shared_ptr<State>       state,
   std::shared_ptr<AsyncSocket> socket,
-  HttpRequest const&           request
+  HttpRequest const&           request,
+  std::string                  peer
 ) noexcept(false) {
-   auto response = state->on_request_ ? state->on_request_(Request{request, nullptr, 0})
-                                      : HttpResponse::Text(Status::NOT_FOUND, "Not Found");
+   HttpResponse response{};
+   try {
+      if (state->config_.request_guard_) {
+         if (auto refusal = state->config_.request_guard_(request, peer, false)) {
+            response = std::move(*refusal);
+            co_return co_await WriteResponse(
+              state, socket, request, std::move(response), true, std::move(peer)
+            );
+         }
+      }
 
-   co_return co_await WriteResponse(state, socket, request, std::move(response), true);
+      response = state->on_request_ ? state->on_request_(Request{request, nullptr, 0, peer})
+                                    : HttpResponse::Text(Status::NOT_FOUND, "Not Found");
+   } catch (...) {
+      response = HttpResponse::Text(Status::INTERNAL_SERVER_ERROR, "Internal Server Error");
+   }
+
+   co_return co_await WriteResponse(
+     state, socket, request, std::move(response), true, std::move(peer)
+   );
 }
 
 Promise<bool>
@@ -1293,10 +1485,18 @@ Server::WriteResponse(
   std::shared_ptr<AsyncSocket> socket,
   HttpRequest const&           request,
   HttpResponse                 response,
-  bool                         body_available
+  bool                         body_available,
+  std::string                  peer
 ) noexcept(false) {
-   auto task = [state, socket, &request, response = std::move(response), body_available]() mutable {
-      return WriteResponseBody(state, socket, request, std::move(response), body_available);
+   auto task = [state,
+                socket,
+                &request,
+                response = std::move(response),
+                body_available,
+                peer = std::move(peer)]() mutable {
+      return WriteResponseBody(
+        state, socket, request, std::move(response), body_available, std::move(peer)
+      );
    };
 
    return Promise<bool>{std::move(task)};
@@ -1308,8 +1508,18 @@ Server::WriteResponseBody(
   std::shared_ptr<AsyncSocket> socket,
   HttpRequest const&           request,
   HttpResponse                 response,
-  bool                         body_available
+  bool                         body_available,
+  std::string                  peer
 ) noexcept(false) {
+   // Response hardening runs first, so compression, Content-Length, keep-alive, the metrics and
+   // the access log all observe the headers that actually go out.
+   if (state->config_.response_filter_) {
+      try {
+         state->config_.response_filter_(request, response, peer);
+      } catch (...) {
+      }
+   }
+
    // Applied before the keep-alive decision, so the log and `Content-Length` report the size that
    // actually goes out. An absent `Accept-Encoding` negotiates identity but still adds `Vary`,
    // which is what stops a shared cache handing a compressed body to a client that cannot decode
@@ -1334,7 +1544,7 @@ Server::WriteResponseBody(
    }
 
    ReportExchange(
-     state->config_.access_log_, request, response.status_, written.size(), keep_alive
+     state->config_.access_log_, request, response.status_, written.size(), keep_alive, peer
    );
 
    if (head) {
@@ -1443,7 +1653,13 @@ Server::RunLoop(std::shared_ptr<State> state) noexcept(false) {
             continue;
 
          case AcceptOutcome::CONNECTED:
-            co_await StartSession(state, result.socket_, result.over_limit_, result.slot_);
+            co_await StartSession(
+              state,
+              result.socket_,
+              result.over_limit_,
+              result.slot_,
+              FormatPeerAddress(result.peer_)
+            );
             break;
       }
    }
@@ -1454,10 +1670,17 @@ Server::StartSession(
   std::shared_ptr<State>          state,
   NativeSocket                    handle,
   bool                            over_limit,
-  std::shared_ptr<ConnectionSlot> slot
+  std::shared_ptr<ConnectionSlot> slot,
+  std::string                     peer
 ) noexcept(false) {
-   auto task = [state = std::move(state), handle, over_limit, slot = std::move(slot)]() mutable {
-      return StartSessionBody(std::move(state), handle, over_limit, std::move(slot));
+   auto task = [state = std::move(state),
+                handle,
+                over_limit,
+                slot = std::move(slot),
+                peer = std::move(peer)]() mutable {
+      return StartSessionBody(
+        std::move(state), handle, over_limit, std::move(slot), std::move(peer)
+      );
    };
 
    return Promise<void>{std::move(task)};
@@ -1564,7 +1787,8 @@ Server::StartSessionBody(
   std::shared_ptr<State>          state,
   NativeSocket                    handle,
   bool                            over_limit,
-  std::shared_ptr<ConnectionSlot> slot
+  std::shared_ptr<ConnectionSlot> slot,
+  std::string                     peer
 ) noexcept(false) {
    bool proactor = false;
 #if JSPRONET_HAS_IOCP
@@ -1610,20 +1834,23 @@ Server::StartSessionBody(
    try {
       // The slot and permit travel with the session: releasing them gives back both the accounting
       // and the refusal budget exactly once, on every exit path.
-      state->DispatchCompletion(
-        [state, socket, over_limit, slot = std::move(slot), refusal = std::move(refusal)]() {
-           try {
-              Promise<void> session{[state, socket, over_limit, slot, refusal]() {
-                 return ServeImpl(state, socket, over_limit, slot, refusal);
-              }};
-              std::move(session).Detach();
-           } catch (...) {
-              // A failed task allocation must not terminate the worker; stopping the socket also
-              // lets the captures unwind and release their slot and refusal permit.
-              socket->Stop();
-           }
-        }
-      );
+      state->DispatchCompletion([state,
+                                 socket,
+                                 over_limit,
+                                 slot    = std::move(slot),
+                                 refusal = std::move(refusal),
+                                 peer    = std::move(peer)]() {
+         try {
+            Promise<void> session{[state, socket, over_limit, slot, refusal, peer]() {
+               return ServeImpl(state, socket, over_limit, slot, refusal, peer);
+            }};
+            std::move(session).Detach();
+         } catch (...) {
+            // A failed task allocation must not terminate the worker; stopping the socket also
+            // lets the captures unwind and release their slot and refusal permit.
+            socket->Stop();
+         }
+      });
    } catch (QueueStopped const&) {
       // Shutting down: the connection is not going to be served, so close it here. The lambda
       // captures were destroyed during unwinding and already returned the slot and permit.

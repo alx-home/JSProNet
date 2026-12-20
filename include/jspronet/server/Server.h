@@ -59,6 +59,8 @@ struct ExchangeResult {
    std::size_t bytes_{};
    /** @brief Whether the connection stayed open afterwards. */
    bool keep_alive_{};
+   /** @brief Raw peer address text; empty when the exchange did not come from a socket. */
+   std::string peer_{};
 };
 
 /**
@@ -82,13 +84,18 @@ struct ServerConfig {
    /**
     * @brief Address literal the listener binds to: an IPv4 dotted quad or an IPv6 literal.
     *
-    * `0.0.0.0` (the default) listens on every IPv4 interface. `::` listens on every IPv6 interface
-    * and, because the listener clears `IPV6_V6ONLY`, also accepts IPv4-mapped clients (dual-stack)
-    * where the operating system supports it. `127.0.0.1` or `::1` restrict the server to loopback.
+    * `127.0.0.1` (the default) restricts the server to loopback: a service that never asked to be
+    * reachable from the network is not. `0.0.0.0` listens on every IPv4 interface, `::` on every
+    * IPv6 interface and - because the listener clears `IPV6_V6ONLY` - also accepts IPv4-mapped
+    * clients (dual-stack) where the operating system supports it. `::1` restricts to IPv6 loopback.
+    *
+    * `transport::Secure` sets the address for the chosen exposure profile (`REVERSE_PROXY` keeps it
+    * on loopback behind the proxy; `DIRECT` opens `0.0.0.0` because TLS and the shared secret are
+    * then mandatory).
     *
     * @throws std::invalid_argument from `Server::Create` if the value is not an IP literal.
     */
-   std::string listen_address_{"0.0.0.0"};
+   std::string listen_address_{"127.0.0.1"};
    /** @brief Size limits applied per connection. */
    Limits limits_{Limits::Default()};
    /** @brief Deadlines applied to each connection phase. */
@@ -168,6 +175,34 @@ struct ServerConfig {
     * reverse proxy there is nothing else recording what was served.
     */
    AccessLog access_log_{};
+
+   /**
+    * @brief Admission decision evaluated before any handler, for every request and upgrade.
+    *
+    * The guard receives the parsed request, the raw peer address text and whether the request is a
+    * WebSocket upgrade. Returning a response refuses the request: the response is written as-is
+    * (through `response_filter_` and the access log) and the application handler never runs. An
+    * upgrade refusal closes the connection without entering the WebSocket layer.
+    *
+    * Running here rather than inside each handler is what makes authorization impossible to
+    * forget: protocol errors and wrong `Host`/`Origin` are refused by the server first, then every
+    * surviving request passes through this hook before routing. `transport::Secure` installs one
+    * backed by `SecurityPolicy`.
+    */
+   using RequestGuard =
+     std::function<std::optional<HttpResponse>(HttpRequest const&, std::string_view, bool)>;
+   RequestGuard request_guard_{};
+
+   /**
+    * @brief Response filter applied to every handler and guard response before it is serialized.
+    *
+    * Receives the request, the response to amend in place and the raw peer address text. Installed
+    * by `transport::Secure` to add security headers, a request identifier and the bootstrap session
+    * cookie. Also runs before compression, keep-alive decisions, metrics and the access log, so
+    * those observe the final bytes.
+    */
+   using ResponseFilter = std::function<void(HttpRequest const&, HttpResponse&, std::string_view)>;
+   ResponseFilter response_filter_{};
 
    /**
     * @brief Response compression: threshold, levels and quality.
@@ -273,15 +308,20 @@ public:
        * @param request Parsed request, taken by value.
        * @param transport Transport that produced it; null when only metadata is handed over.
        * @param body_bytes Declared body length, or zero when the request has no body.
+       * @param peer Raw peer address text (`FormatPeerAddress`), or empty for a synthetic request.
        */
       Request(
         HttpRequest                     request,
         std::shared_ptr<PlainTransport> transport,
-        std::size_t                     body_bytes
+        std::size_t                     body_bytes,
+        std::string                     peer = {}
       );
 
       /** @brief Parsed request metadata and headers. */
       [[nodiscard]] HttpRequest const& Raw() const noexcept { return request_; }
+
+      /** @brief Raw peer address text, e.g. `127.0.0.1`; empty for a synthetic request. */
+      [[nodiscard]] std::string_view Peer() const noexcept { return peer_; }
 
       /** @brief Request method. */
       [[nodiscard]] Method Method() const noexcept { return request_.method_; }
@@ -339,6 +379,7 @@ public:
       HttpRequest                     request_;
       std::shared_ptr<PlainTransport> transport_;
       std::size_t                     body_bytes_{};
+      std::string                     peer_{};
       bool                            body_consumed_{};
    };
 
@@ -523,7 +564,8 @@ private:
      std::shared_ptr<State>          state,
      NativeSocket                    handle,
      bool                            over_limit,
-     std::shared_ptr<ConnectionSlot> slot
+     std::shared_ptr<ConnectionSlot> slot,
+     std::string                     peer
    ) noexcept(false);
 
    /** @brief Coroutine body of `StartSession`, split for the usual `Promise` reason. */
@@ -531,7 +573,8 @@ private:
      std::shared_ptr<State>          state,
      NativeSocket                    handle,
      bool                            over_limit,
-     std::shared_ptr<ConnectionSlot> slot
+     std::shared_ptr<ConnectionSlot> slot,
+     std::string                     peer
    ) noexcept(false);
 
    /**
@@ -592,7 +635,8 @@ private:
      std::shared_ptr<AsyncSocket>    socket,
      bool                            over_limit,
      std::shared_ptr<ConnectionSlot> slot,
-     std::shared_ptr<RefusalPermit>  refusal
+     std::shared_ptr<RefusalPermit>  refusal,
+     std::string                     peer
    ) noexcept(false);
 
    /**
@@ -607,7 +651,8 @@ private:
    static Promise<void> ServeProtocol(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
-     bool                         over_limit
+     bool                         over_limit,
+     std::string                  peer
    ) noexcept(false);
 
    /**
@@ -622,7 +667,8 @@ private:
    static Promise<void> ServeProtocolBody(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
-     bool                         over_limit
+     bool                         over_limit,
+     std::string                  peer
    ) noexcept(false);
 
    /**
@@ -639,7 +685,8 @@ private:
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
      bool                         over_limit,
-     std::string                  pending
+     std::string                  pending,
+     std::string                  peer
    ) noexcept(false);
 
    /**
@@ -656,7 +703,8 @@ private:
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
      bool                         over_limit,
-     std::string                  pending
+     std::string                  pending,
+     std::string                  peer
    ) noexcept(false);
 
 #if JSPRONET_HAS_HTTP2
@@ -672,7 +720,8 @@ private:
    static Promise<void> ServeHttp2Connection(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
-     std::string                  pending
+     std::string                  pending,
+     std::string                  peer
    ) noexcept(false);
 
    /**
@@ -687,7 +736,8 @@ private:
    static Promise<void> ServeHttp2ConnectionBody(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
-     std::string                  pending
+     std::string                  pending,
+     std::string                  peer
    ) noexcept(false);
 #endif
 
@@ -705,7 +755,8 @@ private:
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
      bool                         over_limit,
-     std::string                  pending
+     std::string                  pending,
+     std::string                  peer
    ) noexcept(false);
 
    /**
@@ -726,7 +777,8 @@ private:
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
      bool                         over_limit,
-     std::string                  pending
+     std::string                  pending,
+     std::string                  peer
    ) noexcept(false);
 
    /**
@@ -759,7 +811,8 @@ private:
    static Promise<ExchangeOutcome> ExchangeStreaming(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
-     std::string                  pending
+     std::string                  pending,
+     std::string                  peer
    ) noexcept(false);
 
    /**
@@ -774,7 +827,8 @@ private:
    static Promise<ExchangeOutcome> ExchangeStreamingBody(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
-     std::string                  pending
+     std::string                  pending,
+     std::string                  peer
    ) noexcept(false);
 
    /**
@@ -790,7 +844,8 @@ private:
    static Promise<std::optional<ExchangeOutcome>> TryUpgradeStreaming(
      std::shared_ptr<State>         state,
      std::shared_ptr<AsyncSocket>   socket,
-     std::shared_ptr<RequestStream> stream
+     std::shared_ptr<RequestStream> stream,
+     std::string                    peer
    ) noexcept(false);
 
    /**
@@ -805,7 +860,8 @@ private:
    static Promise<std::optional<ExchangeOutcome>> TryUpgradeStreamingBody(
      std::shared_ptr<State>         state,
      std::shared_ptr<AsyncSocket>   socket,
-     std::shared_ptr<RequestStream> stream
+     std::shared_ptr<RequestStream> stream,
+     std::string                    peer
    ) noexcept(false);
 
    /**
@@ -821,7 +877,8 @@ private:
    static Promise<ExchangeOutcome> ExchangeUpgrade(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
-     HttpRequest const&           request
+     HttpRequest const&           request,
+     std::string                  peer
    ) noexcept(false);
 
    /**
@@ -836,7 +893,8 @@ private:
    static Promise<ExchangeOutcome> ExchangeUpgradeBody(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
-     HttpRequest const&           request
+     HttpRequest const&           request,
+     std::string                  peer
    ) noexcept(false);
 
    /**
@@ -904,7 +962,8 @@ private:
    static Promise<bool> Respond(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
-     HttpRequest const&           request
+     HttpRequest const&           request,
+     std::string                  peer
    ) noexcept(false);
 
    /**
@@ -919,7 +978,8 @@ private:
    static Promise<bool> RespondBody(
      std::shared_ptr<State>       state,
      std::shared_ptr<AsyncSocket> socket,
-     HttpRequest const&           request
+     HttpRequest const&           request,
+     std::string                  peer
    ) noexcept(false);
 
    /** @brief Write a response, honouring keep-alive, compression, metrics and the access log. */
@@ -928,7 +988,8 @@ private:
      std::shared_ptr<AsyncSocket> socket,
      HttpRequest const&           request,
      HttpResponse                 response,
-     bool                         body_available
+     bool                         body_available,
+     std::string                  peer
    ) noexcept(false);
 
    /** @brief Coroutine body of `WriteResponse`. */
@@ -937,7 +998,8 @@ private:
      std::shared_ptr<AsyncSocket> socket,
      HttpRequest const&           request,
      HttpResponse                 response,
-     bool                         body_available
+     bool                         body_available,
+     std::string                  peer
    ) noexcept(false);
 
    /** @brief Server state, shared so a detached session cannot outlive it. */
