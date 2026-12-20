@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # Keep GitHub Actions pins (commit SHAs) current. Dependabot opens a pull request with the new
+  # SHA; the existing PR workflows (including the security probes) then validate the bump.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"

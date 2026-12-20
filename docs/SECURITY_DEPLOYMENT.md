@@ -362,6 +362,144 @@ server log contains no secret, then commission an independent penetration test.
 7. **Go/no-go**: no open Critical/High; Medium accepted in writing; findings added to the
    repository's issue tracker and regression tests added for each confirmed bug.
 
+## 9c. Automated and manual free-scanner pass
+
+**Automated (no action needed)**: `.github/workflows/security.yml` runs on every pull request and
+push (fast probe suite) and on a weekly schedule (Sunday 05:43 UTC) plus on pushes to `master`
+and manual dispatch (full scanner pass):
+
+- `external-stress`: `security-stress.sh` against `security_server`; hardened probes HTTP + TLS
+  against `security_server_secure`; slowhttptest, nikto, nmap, h2load, websocat.
+- `external-scanners` (non-PR events): builds `security_server_secure` with the OpenSSL engine,
+  installs pinned `nuclei`/`httpx` releases (checksum-verified) and `testssl.sh`/`sslscan`/`nmap`
+  from the distribution, and runs `scripts/security-scan.sh`. Reports land in the
+  `jspronet-security-stress-report` and `jspronet-security-scan-report` workflow artifacts.
+- `notify-failure`: when a push or scheduled run fails, it opens (or comments on) a GitHub issue
+  labelled `security-regression` with the failing job results and the run link, so a regression
+  cannot be lost in a red run. GitHub also sends the usual failed-workflow notification.
+- `.github/dependabot.yml` keeps the pinned GitHub Actions versions current weekly.
+- `stress.yml` runs the libFuzzer harnesses (including `FuzzSecurityParsers`) daily for 5 minutes
+  each and for almost six hours every Saturday, plus the load/soak harnesses.
+
+**Manual**: `scripts/security-scan.sh` starts `security_server_secure` in HTTPS (`DIRECT`) mode
+with a throwaway self-signed certificate, runs whichever of the free tools are installed and
+finishes with `scripts/security_probes_secure.py` plus a liveness check. It exits non-zero when
+a scanner reports legacy TLS versions, a missing TLS 1.2/1.3, nuclei critical/high findings, a
+probe failure, a secret leak in server logs or a dead server:
+
+```bash
+# Build the hardened target on Linux / WSL / macOS (OpenSSL TLS engine):
+cmake -S . -B build-security -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DJSPRONET_BUILD_TESTS=ON -DJSPRONET_HTTP2=ON
+cmake --build build-security --target security_server_secure
+
+chmod +x scripts/security-scan.sh
+scripts/security-scan.sh --server build-security/security_server_secure --workdir scan-report
+```
+
+The script skips missing tools and still runs the built-in probes. Run the tools individually
+against your own staging build when you want to tune flags:
+
+```bash
+# 1. Start the hardened target (TLS edition, DIRECT profile)
+openssl req -x509 -newkey rsa:2048 -nodes -keyout server.key -out server.crt -days 2 \
+  -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+SECRET="$(python3 -c 'import os; print(os.urandom(24).hex())')"
+./build-security/security_server_secure --port 18443 --secret "$SECRET" \
+  --tls-cert server.crt --tls-key server.key --alpn http/1.1 \
+  --rps 100000 --burst 100000 --ban-threshold 100000000 &
+
+# 2. TLS configuration: protocols, ciphers, headers, known TLS issues
+testssl.sh --quiet --color 0 --protocols --cipher-per-proto --headers -p 18443 127.0.0.1
+sslscan --no-colour 127.0.0.1:18443
+
+# 3. Service fingerprint and NSE scripts
+nmap -sV -p 18443 --script ssl-enum-ciphers,http-headers 127.0.0.1
+
+# 4. HTTP probe (status, title, tech) and template scanner
+httpx -u https://127.0.0.1:18443/health -H "X-JSProNet-Auth: $SECRET" \
+  -status-code -title -tech-detect
+nuclei -u https://127.0.0.1:18443 -H "X-JSProNet-Auth: $SECRET" \
+  -severity critical,high,medium -duc
+
+# 5. Built-in raw probes (auth, headers, WebSocket, rate limit, liveness)
+python3 scripts/security_probes_secure.py --port 18443 --secret "$SECRET" \
+  --tls --tls-ca server.crt --origin https://localhost:18443
+```
+
+`testssl.sh` (https://github.com/drwetter/testssl.sh) and `sslscan` are shell/C tools; `httpx`
+and `nuclei` are Go binaries (`go install github.com/projectdiscovery/httpx/cmd/httpx@latest`,
+`go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest` or GitHub releases). On
+Windows, run them from WSL or a Linux VM/container; `nmap`, `openssl` and `python3` are also
+available natively.
+
+Generic scanners find generic issues (TLS versions/ciphers, missing headers, server banners,
+known CVEs in dependencies). They do not understand the PROXY protocol, WebSocket framing or the
+shared-secret flow — those are covered by `security_probes_secure.py`, `security_probes.py` and
+the Catch2 suites. Treat scanner output as a checklist to review, not a pass/fail gate:
+`security-scan.sh` only fails on built-in probe failures, secret leaks or a dead server.
+
+### curl-based smuggling / header probes
+
+curl is fine for quick checks of how the parser answers malformed framing (use `--http1.1` and
+`-i`; add `-k` for the self-signed TLS target). The expected answer for every smuggling shape is a
+`400` (or the connection closed) — never a `200` that was parsed inconsistently:
+
+```bash
+H=(-H "Host: localhost" -H "X-JSProNet-Auth: $SECRET")
+# Transfer-Encoding + Content-Length together (CL.TE / TE.CL)
+curl -sS -i --http1.1 -k "${H[@]}" -H "Transfer-Encoding: chunked" -H "Content-Length: 4" \
+  --data-binary $'0\r\n\r\n' https://127.0.0.1:18443/health
+# Conflicting duplicate Content-Length
+curl -sS -i --http1.1 -k "${H[@]}" -H "Content-Length: 4" -H "Content-Length: 5" \
+  --data-binary 'abcde' https://127.0.0.1:18443/health
+# Duplicate Host / foreign Host
+curl -sS -i --http1.1 -k -H "Host: evil.example" https://127.0.0.1:18443/health
+# Oversized body / header
+curl -sS -i --http1.1 -k "${H[@]}" --data-binary "$(head -c 70000 /dev/zero | tr '\0' 'y')" \
+  https://127.0.0.1:18443/health
+# Path traversal shapes (should never return file contents)
+curl -sS -i --http1.1 -k "${H[@]}" --path-as-is \
+  "https://127.0.0.1:18443/../../../../etc/passwd"
+```
+
+curl normalises some malformed requests (bare LF, obs-fold, NUL bytes), so those shapes are
+better sent from a raw socket: `scripts/security_probes.py` already does this (it covers TE+CL,
+duplicate Content-Length, oversized headers/bodies, traversal and WebSocket framing), and the
+`FuzzHttpRequestParser`/`FuzzWebSocketProtocol` harnesses explore the same parser surface
+systematically. For a raw one-off:
+
+```bash
+python3 - <<'PY'
+import socket
+s = socket.create_connection(("127.0.0.1", 18443))
+s.sendall(b"POST /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabc")
+print(s.recv(4096)[:200])
+PY
+```
+
+## 9d. Local OSS-Fuzz-style fuzzing
+
+The libFuzzer harnesses live in `fuzz/` and run daily in `.github/workflows/stress.yml`
+(5 minutes per target daily, 5 h 50 min on Saturdays). To run them locally:
+
+```bash
+sudo apt-get install -y clang cmake ninja-build libssl-dev   # Linux/WSL
+cmake -S . -B build-fuzz -G Ninja \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_BUILD_TYPE=Debug -DJSPRONET_BUILD_TESTS=OFF -DJSPRONET_BUILD_FUZZERS=ON
+cmake --build build-fuzz --target FuzzSecurityParsers
+
+mkdir -p fuzz-corpus/FuzzSecurityParsers
+./build-fuzz/FuzzSecurityParsers fuzz-corpus/FuzzSecurityParsers \
+  -max_total_time=3600 -rss_limit_mb=2048 -print_final_stats=1
+```
+
+Repeat for `FuzzHttpRequestParser`, `FuzzWebSocketHandshake` and `FuzzWebSocketProtocol`. The
+first argument is the corpus directory: libFuzzer writes newly discovered inputs there, so keep it
+between runs (the CI caches it the same way). A crash writes `crash-*` into the corpus directory
+and the process exits non-zero; reproduce with `./build-fuzz/<target> <crash-file>`.
+
 ## 10. Known limitations
 
 - mTLS is implemented in the OpenSSL engine (`client_ca_file_` / `require_client_cert_`); the

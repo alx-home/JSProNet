@@ -7,12 +7,21 @@ name: Security stress
 # Unlike the nightly Stress workflow this finishes in about a minute, so it runs on every pull
 # request and push: a protocol regression or a slowloris timeout that stops firing is caught before
 # the merge rather than the next morning.
+#
+# On top of that, a weekly scheduled run (and pushes to master) adds the free external-scanner
+# pass against the hardened `transport::Secure` target: testssl.sh, sslscan, nmap, httpx and
+# nuclei in HTTPS/DIRECT mode plus the built-in raw probes. When any job of a scheduled or push
+# run fails, a `security-regression` issue is opened (or an existing one commented on) so a
+# finding is never lost in a red run.
 
 on:
   pull_request:
     branches: [master]
   push:
     branches: [master]
+  schedule:
+    # Weekly full pass, off the hour and away from the nightly Stress workflow.
+    - cron: "43 5 * * 0"
   workflow_dispatch:
 
 permissions:
@@ -207,3 +216,133 @@ jobs:
           path: security-stress-report
           if-no-files-found: ignore
           retention-days: 14
+
+  external-scanners:
+    name: Hardened TLS scan and external scanners
+    # Pull requests keep the fast probe suite only: scanners download templates and run for several
+    # minutes, which belongs on master pushes and the weekly schedule rather than on every PR.
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install scanners
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build gcc-14 g++-14 libssl-dev zlib1g-dev \
+            nghttp2-client curl python3 openssl dnsutils nmap unzip
+          # Optional distribution scanners: security-scan.sh skips any that are missing, so a
+          # packaging change in the runner image must not fail the job before the pinned GUI-less
+          # (nuclei/httpx) tools have run.
+          sudo apt-get install -y sslscan testssl.sh || \
+            echo "::warning::sslscan/testssl.sh not installed from apt; scanner pass will skip them"
+
+          mkdir -p "$HOME/.local/bin"
+          workdir="$(mktemp -d)"
+          pushd "$workdir"
+          # Pinned scanner releases, verified against the project's published checksums.
+          for spec in \
+            "nuclei:v3.11.1:nuclei_3.11.1_linux_amd64.zip:nuclei_3.11.1_checksums.txt" \
+            "httpx:v1.13.1:httpx_1.13.1_linux_amd64.zip:httpx_1.13.1_checksums.txt"; do
+            name="${spec%%:*}"
+            rest="${spec#*:}"
+            tag="${rest%%:*}"
+            rest="${rest#*:}"
+            zip="${rest%%:*}"
+            sums="${rest#*:}"
+            base="https://github.com/projectdiscovery/$name/releases/download/$tag"
+            curl -sSfLo "$zip" "$base/$zip"
+            curl -sSfLo "$sums" "$base/$sums"
+            grep -E "  ${zip}\$" "$sums" | sha256sum -c -
+            unzip -qo "$zip" "$name"
+            install -m 0755 "$name" "$HOME/.local/bin/$name"
+          done
+          popd
+          rm -rf "$workdir"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/nuclei" -update-templates -duc -silent
+          command -v testssl.sh >/dev/null && testssl.sh --version || true
+          command -v sslscan >/dev/null && sslscan --version || true
+          "$HOME/.local/bin/nuclei" -version
+          "$HOME/.local/bin/httpx" -version
+
+      - name: Configure hardened target
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-security -G Ninja \
+            -DCMAKE_C_COMPILER=gcc-14 \
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DJSPRONET_BUILD_TESTS=OFF \
+            -DJSPRONET_HTTP2=ON \
+            -DJSPRONET_COMPRESSION=zlib
+
+      - name: Build hardened policy target
+        run: |
+          set -euo pipefail
+          cmake --build build-security --target security_server_secure
+
+      - name: Run scanner pass
+        run: |
+          set -euo pipefail
+          bash scripts/security-scan.sh \
+            --server build-security/security_server_secure \
+            --workdir security-scan-report
+
+      - name: Upload scan report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: jspronet-security-scan-report
+          path: security-scan-report
+          if-no-files-found: ignore
+          retention-days: 30
+
+  notify-failure:
+    name: File security regression issue
+    needs: [external-stress, external-scanners]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.repository == 'alx-home/JSProNet' && (needs.external-stress.result != 'success' || needs.external-scanners.result == 'failure') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+
+    steps:
+      - name: Create or update the regression issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMMIT_SHA: ${{ github.sha }}
+          STRESS_RESULT: ${{ needs.external-stress.result }}
+          SCANNER_RESULT: ${{ needs.external-scanners.result }}
+        run: |
+          set -euo pipefail
+          gh label create security-regression --color d73a4a \
+            --description "Automated security verification failure" 2>/dev/null || true
+
+          body="Automated security verification failed on \`${COMMIT_SHA}\`.
+
+          - external stress suite: ${STRESS_RESULT}
+          - hardened scanners: ${SCANNER_RESULT}
+          - run: ${RUN_URL}
+
+          Download the workflow artifacts from the run for the full report, fix the finding, add a
+          regression test when applicable, and close this issue once a re-run is green."
+
+          existing="$(gh issue list --label security-regression --state open --limit 1 --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "Security verification failure" --label security-regression --body "$body"
+          fi

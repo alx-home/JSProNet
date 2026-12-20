@@ -73,6 +73,7 @@ jobs:
           - FuzzHttpRequestParser
           - FuzzWebSocketHandshake
           - FuzzWebSocketProtocol
+          - FuzzSecurityParsers
 
     defaults:
       run:
