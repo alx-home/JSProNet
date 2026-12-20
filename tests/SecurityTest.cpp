@@ -252,9 +252,13 @@ SetSocketTimeout(NativeSocket socket, int milliseconds) {
      sizeof(timeout)
    );
 #else
-   timeval timeout{};
-   timeout.tv_sec  = milliseconds / 1000;
-   timeout.tv_usec = (milliseconds % 1000) * 1000;
+   constexpr std::int64_t MILLIS_PER_SECOND = 1000;
+   constexpr std::int64_t MICROS_PER_MILLI  = 1000;
+   auto const             millis            = static_cast<std::int64_t>(milliseconds);
+   timeval                timeout{};
+   timeout.tv_sec = static_cast<decltype(timeout.tv_sec)>(millis / MILLIS_PER_SECOND);
+   timeout.tv_usec =
+     static_cast<decltype(timeout.tv_usec)>((millis % MILLIS_PER_SECOND) * MICROS_PER_MILLI);
    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 #endif
 }
@@ -264,7 +268,10 @@ class RawConnection {
 public:
    explicit RawConnection(std::uint16_t port)
       : socket_(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)) {
-      REQUIRE(SocketPlatform::Valid(socket_));
+      if (socket_ == SocketPlatform::INVALID) {
+         throw std::runtime_error("socket() failed");
+      }
+
       SetSocketTimeout(socket_, SOCKET_TIMEOUT_MS);
 
       sockaddr_in address{};
@@ -1426,7 +1433,7 @@ TEST_CASE(
    REQUIRE(HeaderFromWire(authorized, "X-Content-Type-Options") == "nosniff");
    auto const set_cookie = HeaderFromWire(authorized, "Set-Cookie");
    REQUIRE(set_cookie.has_value());
-   auto const session_id = CookieIdFrom(*set_cookie);
+   auto const session_id = CookieIdFrom(set_cookie.value_or(std::string{}));
    REQUIRE(policy->ValidateSession(session_id));
    REQUIRE(observed_peer == "127.0.0.1");
 

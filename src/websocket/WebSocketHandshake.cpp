@@ -440,6 +440,7 @@ WebSocketHandshake::NegotiateClientExtensions(HttpResponseMessage const& respons
          if (has_value || seen_server_no_takeover) {
             return invalid();
          }
+
          seen_server_no_takeover             = true;
          deflate.server_no_context_takeover_ = true;
       } else if (SameToken(name, "client_no_context_takeover")) {

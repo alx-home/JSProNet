@@ -73,6 +73,8 @@ SOFTWARE.
 
 #   include <algorithm>
 #   include <array>
+#   include <bit>
+#   include <cstdint>
 #   include <cstring>
 #   include <stdexcept>
 #   include <vector>
@@ -225,12 +227,42 @@ struct ServerGuard {
 #if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
 namespace {
 
+constexpr std::size_t OPENSSL_ERROR_BUFFER_BYTES = 256;
+constexpr std::size_t READ_CHUNK_BYTES           = 4096;
+constexpr std::size_t MAX_ALPN_PROTOCOL_BYTES    = 256;
+constexpr std::size_t KIB                        = 1024;
+constexpr std::size_t BIO_TEST_LIMIT_BYTES       = 64 * KIB * KIB;
+constexpr long        NOT_BEFORE_OFFSET_SECONDS  = -3600;
+constexpr long        SECONDS_PER_DAY            = 86'400L;
+constexpr long        CERTIFICATE_LIFETIME_DAYS  = 365;
+constexpr long        SERIAL_FIRST               = 10;
+constexpr long        SERIAL_SECOND              = 11;
+constexpr long        SERIAL_CLIENT_CA           = 20;
+constexpr long        SERIAL_CLIENT              = 21;
+constexpr long        SERIAL_POLICY              = 40;
+constexpr long        SERIAL_ALPN                = 30;
+
+/** @brief View a pointer as a pointer to another byte type without `reinterpret_cast`. */
+template <typename T, typename U>
+[[nodiscard]] T*
+BytePtr(U* pointer) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(pointer);
+   return std::bit_cast<T*>(raw);
+}
+
+/** @brief View an IPv4 socket address as the generic `sockaddr` the socket API takes. */
+sockaddr*
+SockAddr(sockaddr_in& address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(&address);
+   return std::bit_cast<sockaddr*>(raw);
+}
+
 [[noreturn]] void
 ThrowOpenSsl(char const* action) {
-   char                buffer[256]{};
-   unsigned long const code = ERR_get_error();
-   ERR_error_string_n(code, buffer, sizeof(buffer));
-   throw std::runtime_error(std::string{action} + ": " + buffer);
+   std::array<char, OPENSSL_ERROR_BUFFER_BYTES> buffer{};
+   unsigned long const                          code = ERR_get_error();
+   ERR_error_string_n(code, buffer.data(), buffer.size());
+   throw std::runtime_error(std::string{action} + ": " + buffer.data());
 }
 
 void
@@ -312,20 +344,14 @@ WriteSelfSigned(
 
    X509_set_version(cert, 2);
    ASN1_INTEGER_set(X509_get_serialNumber(cert), serial);
-   X509_gmtime_adj(X509_getm_notBefore(cert), -3600);
-   X509_gmtime_adj(X509_getm_notAfter(cert), 86400L * 365);
+   X509_gmtime_adj(X509_getm_notBefore(cert), NOT_BEFORE_OFFSET_SECONDS);
+   X509_gmtime_adj(X509_getm_notAfter(cert), SECONDS_PER_DAY * CERTIFICATE_LIFETIME_DAYS);
    X509_set_pubkey(cert, key);
 
    X509_NAME* name = X509_get_subject_name(cert);
    if (
      X509_NAME_add_entry_by_txt(
-       name,
-       "CN",
-       MBSTRING_ASC,
-       reinterpret_cast<unsigned char const*>(common_name.c_str()),
-       -1,
-       -1,
-       0
+       name, "CN", MBSTRING_ASC, BytePtr<unsigned char const>(common_name.c_str()), -1, -1, 0
      )
      != 1
    ) {
@@ -418,18 +444,12 @@ WriteClientCertificate(
 
    X509_set_version(cert, 2);
    ASN1_INTEGER_set(X509_get_serialNumber(cert), serial);
-   X509_gmtime_adj(X509_getm_notBefore(cert), -3600);
-   X509_gmtime_adj(X509_getm_notAfter(cert), 86400L * 365);
+   X509_gmtime_adj(X509_getm_notBefore(cert), NOT_BEFORE_OFFSET_SECONDS);
+   X509_gmtime_adj(X509_getm_notAfter(cert), SECONDS_PER_DAY * CERTIFICATE_LIFETIME_DAYS);
    X509_set_pubkey(cert, key);
    X509_NAME* name = X509_get_subject_name(cert);
    X509_NAME_add_entry_by_txt(
-     name,
-     "CN",
-     MBSTRING_ASC,
-     reinterpret_cast<unsigned char const*>(common_name.c_str()),
-     -1,
-     -1,
-     0
+     name, "CN", MBSTRING_ASC, BytePtr<unsigned char const>(common_name.c_str()), -1, -1, 0
    );
    X509_set_issuer_name(cert, X509_get_subject_name(ca_cert));
 
@@ -465,29 +485,29 @@ WriteClientCertificate(
 class OpenSslClient {
 public:
    struct Options {
-      int         min_version{TLS1_2_VERSION};
-      int         max_version{TLS1_3_VERSION};
-      std::string ca_file{};
-      std::string alpn{};
-      std::string client_cert{};
-      std::string client_key{};
-      std::string server_name{"localhost"};
-      bool        verify_peer{true};
+      int         min_version_{TLS1_2_VERSION};
+      int         max_version_{TLS1_3_VERSION};
+      std::string ca_file_{};
+      std::string alpn_{};
+      std::string client_cert_{};
+      std::string client_key_{};
+      std::string server_name_{"localhost"};
+      bool        verify_peer_{true};
    };
 
-   OpenSslClient(std::uint16_t port, Options const& options)
-      : options_{options} {
-      ctx_ = SSL_CTX_new(TLS_client_method());
+   OpenSslClient(std::uint16_t port, Options options)
+      : options_{std::move(options)}
+      , ctx_{SSL_CTX_new(TLS_client_method())} {
       if (ctx_ == nullptr) {
          ThrowOpenSsl("SSL_CTX_new");
       }
 
-      SSL_CTX_set_min_proto_version(ctx_, options_.min_version);
-      SSL_CTX_set_max_proto_version(ctx_, options_.max_version);
+      SSL_CTX_set_min_proto_version(ctx_, options_.min_version_);
+      SSL_CTX_set_max_proto_version(ctx_, options_.max_version_);
 
-      if (options_.verify_peer) {
-         if (!options_.ca_file.empty()) {
-            if (SSL_CTX_load_verify_locations(ctx_, options_.ca_file.c_str(), nullptr) != 1) {
+      if (options_.verify_peer_) {
+         if (!options_.ca_file_.empty()) {
+            if (SSL_CTX_load_verify_locations(ctx_, options_.ca_file_.c_str(), nullptr) != 1) {
                Cleanup();
                ThrowOpenSsl("SSL_CTX_load_verify_locations");
             }
@@ -498,19 +518,19 @@ public:
          SSL_CTX_set_verify(ctx_, SSL_VERIFY_NONE, nullptr);
       }
 
-      if (!options_.client_cert.empty()) {
+      if (!options_.client_cert_.empty()) {
          if (
-           SSL_CTX_use_certificate_chain_file(ctx_, options_.client_cert.c_str()) != 1
-           || SSL_CTX_use_PrivateKey_file(ctx_, options_.client_key.c_str(), SSL_FILETYPE_PEM) != 1
+           SSL_CTX_use_certificate_chain_file(ctx_, options_.client_cert_.c_str()) != 1
+           || SSL_CTX_use_PrivateKey_file(ctx_, options_.client_key_.c_str(), SSL_FILETYPE_PEM) != 1
          ) {
             Cleanup();
             ThrowOpenSsl("client certificate loading");
          }
       }
 
-      if (!options_.alpn.empty()) {
+      if (!options_.alpn_.empty()) {
          std::string      wire{};
-         std::string_view remaining{options_.alpn};
+         std::string_view remaining{options_.alpn_};
          while (!remaining.empty()) {
             auto const comma = remaining.find(',');
             auto const item  = remaining.substr(0, comma);
@@ -526,9 +546,7 @@ public:
          }
          if (
            SSL_CTX_set_alpn_protos(
-             ctx_,
-             reinterpret_cast<unsigned char const*>(wire.data()),
-             static_cast<unsigned int>(wire.size())
+             ctx_, BytePtr<unsigned char const>(wire.data()), static_cast<unsigned int>(wire.size())
            )
            != 0
          ) {
@@ -538,7 +556,7 @@ public:
       }
 
       fd_ = static_cast<transport::NativeSocket>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-      if (!transport::SocketPlatform::Valid(fd_)) {
+      if (fd_ == transport::SocketPlatform::INVALID) {
          Cleanup();
          throw std::runtime_error("socket() failed");
       }
@@ -547,7 +565,7 @@ public:
       address.sin_family      = AF_INET;
       address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       address.sin_port        = htons(port);
-      if (::connect(fd_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+      if (::connect(fd_, SockAddr(address), sizeof(address)) != 0) {
          Cleanup();
          throw std::runtime_error("connect() failed");
       }
@@ -565,10 +583,10 @@ public:
       }
 
       SSL_set_bio(ssl_, bio, bio);
-      if (!options_.server_name.empty()) {
-         SSL_set_tlsext_host_name(ssl_, options_.server_name.c_str());
+      if (!options_.server_name_.empty()) {
+         SSL_set_tlsext_host_name(ssl_, options_.server_name_.c_str());
 
-         if (options_.verify_peer && SSL_set1_host(ssl_, options_.server_name.c_str()) != 1) {
+         if (options_.verify_peer_ && SSL_set1_host(ssl_, options_.server_name_.c_str()) != 1) {
             Cleanup();
             ThrowOpenSsl("SSL_set1_host");
          }
@@ -579,6 +597,8 @@ public:
 
    OpenSslClient(OpenSslClient const&)            = delete;
    OpenSslClient& operator=(OpenSslClient const&) = delete;
+   OpenSslClient(OpenSslClient&&)                 = delete;
+   OpenSslClient& operator=(OpenSslClient&&)      = delete;
 
    /** @brief Perform the TLS handshake, returning false on failure. */
    bool Handshake() {
@@ -599,12 +619,15 @@ public:
          return {};
       }
 
-      X509_NAME* subject = X509_get_subject_name(peer);
-      char       buffer[256]{};
-      int const length = X509_NAME_get_text_by_NID(subject, NID_commonName, buffer, sizeof(buffer));
+      X509_NAME*                                   subject = X509_get_subject_name(peer);
+      std::array<char, OPENSSL_ERROR_BUFFER_BYTES> buffer{};
+      int const                                    length = X509_NAME_get_text_by_NID(
+        subject, NID_commonName, buffer.data(), static_cast<int>(buffer.size())
+      );
       X509_free(peer);
 
-      return length > 0 ? std::string{buffer, static_cast<std::size_t>(length)} : std::string{};
+      return length > 0 ? std::string{buffer.data(), static_cast<std::size_t>(length)}
+                        : std::string{};
    }
 
    [[nodiscard]] std::string NegotiatedProtocol() const {
@@ -616,9 +639,8 @@ public:
       unsigned int         length = 0;
       SSL_get0_alpn_selected(ssl_, &data, &length);
 
-      return data != nullptr && length > 0
-               ? std::string(reinterpret_cast<char const*>(data), length)
-               : std::string{};
+      return data != nullptr && length > 0 ? std::string(BytePtr<char const>(data), length)
+                                           : std::string{};
    }
 
    [[nodiscard]] int ProtocolVersion() const { return ssl_ != nullptr ? SSL_version(ssl_) : 0; }
@@ -637,8 +659,8 @@ public:
    }
 
    std::string ReadAll() {
-      std::string            response{};
-      std::array<char, 4096> chunk{};
+      std::string                        response{};
+      std::array<char, READ_CHUNK_BYTES> chunk{};
 
       for (;;) {
          int const received = SSL_read(ssl_, chunk.data(), static_cast<int>(chunk.size()));
@@ -654,8 +676,8 @@ public:
 
    /** @brief Read exactly `count` bytes, or fewer when the connection fails or closes. */
    std::string ReadBytes(std::size_t count) {
-      std::string            response{};
-      std::array<char, 4096> chunk{};
+      std::string                        response{};
+      std::array<char, READ_CHUNK_BYTES> chunk{};
       while (response.size() < count) {
          auto const wanted   = static_cast<int>(std::min(chunk.size(), count - response.size()));
          int const  received = SSL_read(ssl_, chunk.data(), wanted);
@@ -744,7 +766,7 @@ TEST_CASE(
    REQUIRE(port != 0);
 
    OpenSslClient::Options client_options{};
-   client_options.ca_file = cert_path.string();
+   client_options.ca_file_ = cert_path.string();
    OpenSslClient client{port, client_options};
    REQUIRE(client.Handshake());
    REQUIRE(client.ProtocolVersion() >= TLS1_2_VERSION);
@@ -768,9 +790,10 @@ TEST_CASE(
    );
    REQUIRE(StatusCodeOf(ok) == 200);
    REQUIRE(BodyOf(ok) == "secure /");
-   auto const cookie = HeaderOf(ok, "Set-Cookie");
+   auto const cookie       = HeaderOf(ok, "Set-Cookie");
+   auto const cookie_value = cookie.value_or(std::string{});
    REQUIRE(cookie.has_value());
-   REQUIRE(cookie->find("; Secure") != std::string::npos);
+   REQUIRE(cookie_value.find("; Secure") != std::string::npos);
 
    // ReloadTls succeeds with the same valid files.
    REQUIRE(policy->ReloadTls());
@@ -803,7 +826,7 @@ TEST_CASE("OpenSSL TLS version policy is enforced", "[security][tls][openssl]") 
    auto const        port = server->Port();
 
    OpenSslClient::Options client_options{};
-   client_options.ca_file = cert_path.string();
+   client_options.ca_file_ = cert_path.string();
 
    // TLS 1.2 and TLS 1.3 are accepted.
    {
@@ -814,8 +837,8 @@ TEST_CASE("OpenSSL TLS version policy is enforced", "[security][tls][openssl]") 
 
    // TLS 1.1 and below are refused by the server's minimum version.
    OpenSslClient::Options legacy = client_options;
-   legacy.min_version            = TLS1_VERSION;
-   legacy.max_version            = TLS1_1_VERSION;
+   legacy.min_version_           = TLS1_VERSION;
+   legacy.max_version_           = TLS1_1_VERSION;
    OpenSslClient legacy_client{port, legacy};
    REQUIRE_FALSE(legacy_client.Handshake());
 
@@ -835,8 +858,8 @@ TEST_CASE("OpenSSL TLS version policy is enforced", "[security][tls][openssl]") 
    auto const        strict_port = strict_server->Port();
 
    OpenSslClient::Options tls12_only = client_options;
-   tls12_only.min_version            = TLS1_2_VERSION;
-   tls12_only.max_version            = TLS1_2_VERSION;
+   tls12_only.min_version_           = TLS1_2_VERSION;
+   tls12_only.max_version_           = TLS1_2_VERSION;
    OpenSslClient refused{strict_port, tls12_only};
    REQUIRE_FALSE(refused.Handshake());
 }
@@ -846,7 +869,7 @@ TEST_CASE("OpenSSL certificate hot reload serves the new certificate", "[securit
    auto const          cert_path = directory.path_ / "server.crt";
    auto const          key_path  = directory.path_ / "server.key";
    auto const          trust     = directory.path_ / "trust.pem";
-   WriteSelfSigned(cert_path, key_path, "first", 10, true);
+   WriteSelfSigned(cert_path, key_path, "first", SERIAL_FIRST, true);
    std::filesystem::copy_file(cert_path, trust);
 
    auto tls = transport::MakeOpenSslTlsEngine(
@@ -872,8 +895,8 @@ TEST_CASE("OpenSSL certificate hot reload serves the new certificate", "[securit
    auto const              port = server->Port();
 
    OpenSslClient::Options client_options{};
-   client_options.ca_file     = trust.string();
-   client_options.verify_peer = true;
+   client_options.ca_file_     = trust.string();
+   client_options.verify_peer_ = true;
 
    {
       OpenSslClient before{port, client_options};
@@ -882,7 +905,7 @@ TEST_CASE("OpenSSL certificate hot reload serves the new certificate", "[securit
    }
 
    // Renew the certificate and swap it in without restarting the listener.
-   WriteSelfSigned(cert_path, key_path, "second", 11, true);
+   WriteSelfSigned(cert_path, key_path, "second", SERIAL_SECOND, true);
    std::filesystem::copy_file(cert_path, trust, std::filesystem::copy_options::overwrite_existing);
    REQUIRE(policy->ReloadTls());
 
@@ -914,8 +937,8 @@ TEST_CASE(
    auto const          ca_key      = directory.path_ / "ca.key";
    auto const          client_cert = directory.path_ / "client.crt";
    auto const          client_key  = directory.path_ / "client.key";
-   WriteSelfSigned(ca_cert, ca_key, "localhost", 20, true);
-   WriteClientCertificate(ca_cert, ca_key, client_cert, client_key, "efb-client", 21);
+   WriteSelfSigned(ca_cert, ca_key, "localhost", SERIAL_CLIENT_CA, true);
+   WriteClientCertificate(ca_cert, ca_key, client_cert, client_key, "efb-client", SERIAL_CLIENT);
 
    transport::SecurityOptions options{};
    options.exposure_      = transport::Exposure::DIRECT;
@@ -946,7 +969,7 @@ TEST_CASE(
    // Without a client certificate the connection is refused (handshake or first request fails).
    {
       OpenSslClient::Options no_cert{};
-      no_cert.ca_file = ca_cert.string();
+      no_cert.ca_file_ = ca_cert.string();
       OpenSslClient client{port, no_cert};
       bool const    ok =
         client.Handshake()
@@ -959,9 +982,9 @@ TEST_CASE(
    // With a certificate signed by the configured CA the request succeeds.
    {
       OpenSslClient::Options with_cert{};
-      with_cert.ca_file     = ca_cert.string();
-      with_cert.client_cert = client_cert.string();
-      with_cert.client_key  = client_key.string();
+      with_cert.ca_file_     = ca_cert.string();
+      with_cert.client_cert_ = client_cert.string();
+      with_cert.client_key_  = client_key.string();
       OpenSslClient client{port, with_cert};
       REQUIRE(client.Handshake());
       auto const response = client.Request(
@@ -977,7 +1000,7 @@ TEST_CASE("OpenSSL engine validates TLS policy settings", "[security][tls][opens
    TempDirectory const directory{"vfrnav-tls-policy"};
    auto const          cert_path = directory.path_ / "server.crt";
    auto const          key_path  = directory.path_ / "server.key";
-   WriteSelfSigned(cert_path, key_path, "localhost", 40, true);
+   WriteSelfSigned(cert_path, key_path, "localhost", SERIAL_POLICY, true);
 
    auto config = [&]() {
       return transport::OpenSslServerConfig{
@@ -1011,7 +1034,7 @@ TEST_CASE("OpenSSL engine validates TLS policy settings", "[security][tls][opens
    }
    {
       auto settings            = config();
-      settings.alpn_protocols_ = {std::string(256, 'a')};
+      settings.alpn_protocols_ = {std::string(MAX_ALPN_PROTOCOL_BYTES, 'a')};
       REQUIRE_THROWS_AS(transport::MakeOpenSslTlsEngine(settings), transport::TransportError);
    }
    {
@@ -1088,8 +1111,8 @@ TEST_CASE("OpenSSL engine validates TLS policy settings", "[security][tls][opens
       ServerGuard const guard{*server, running};
 
       OpenSslClient::Options client_options{};
-      client_options.ca_file = cert_path.string();
-      client_options.alpn    = "http/1.1";
+      client_options.ca_file_ = cert_path.string();
+      client_options.alpn_    = "http/1.1";
       OpenSslClient client{server->Port(), client_options};
       REQUIRE(client.Handshake());
       REQUIRE(client.NegotiatedProtocol().empty());
@@ -1109,11 +1132,11 @@ TEST_CASE("OpenSSL socket BIO handles direct control queries", "[security][tls][
    BIO* bio = jspronet_openssl_socket_bio(static_cast<transport::NativeSocket>(0));
    REQUIRE(bio != nullptr);
 
-   char buffer[1]{};
+   std::array<char, 1> buffer{};
    REQUIRE(BIO_read(bio, nullptr, 1) == 0);
-   REQUIRE(BIO_read(bio, buffer, 0) == 0);
+   REQUIRE(BIO_read(bio, buffer.data(), 0) == 0);
    REQUIRE(BIO_write(bio, nullptr, 1) == 0);
-   REQUIRE(BIO_write(bio, buffer, 0) == 0);
+   REQUIRE(BIO_write(bio, buffer.data(), 0) == 0);
    REQUIRE(BIO_ctrl(bio, BIO_CTRL_GET_CLOSE, 0, nullptr) == BIO_NOCLOSE);
    REQUIRE(BIO_ctrl(bio, BIO_CTRL_SET_CLOSE, BIO_NOCLOSE, nullptr) == BIO_NOCLOSE);
    REQUIRE(BIO_ctrl(bio, BIO_CTRL_FLUSH, 0, nullptr) == 1);
@@ -1124,15 +1147,17 @@ TEST_CASE("OpenSSL socket BIO handles direct control queries", "[security][tls][
 
 #   if !defined(_WIN32)
 TEST_CASE("OpenSSL socket BIO reports would-block reads and writes", "[security][tls][openssl]") {
-   int fds[2]{};
-   REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
-   int const flags = ::fcntl(fds[0], F_GETFL, 0);
+   std::array<int, 2> fds{};
+   REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds.data()) == 0);
+   using FcntlFn            = int (*)(int, int, ...);
+   FcntlFn const fcntl_call = &::fcntl;
+   int const     flags      = fcntl_call(fds.at(0), F_GETFL, 0);
    REQUIRE(flags != -1);
-   REQUIRE(::fcntl(fds[0], F_SETFL, flags | O_NONBLOCK) != -1);
+   REQUIRE(fcntl_call(fds.at(0), F_SETFL, flags | O_NONBLOCK) != -1);
 
-   BIO* bio = jspronet_openssl_socket_bio(static_cast<transport::NativeSocket>(fds[0]));
+   BIO* bio = jspronet_openssl_socket_bio(static_cast<transport::NativeSocket>(fds.at(0)));
    REQUIRE(bio != nullptr);
-   std::array<char, 4096> buffer{};
+   std::array<char, READ_CHUNK_BYTES> buffer{};
 
    REQUIRE(BIO_read(bio, buffer.data(), static_cast<int>(buffer.size())) == -1);
    REQUIRE(BIO_should_retry(bio) != 0);
@@ -1144,7 +1169,7 @@ TEST_CASE("OpenSSL socket BIO reports would-block reads and writes", "[security]
          break;
       }
       total += static_cast<std::size_t>(written);
-      if (total > 64 * 1024 * 1024) {
+      if (total > BIO_TEST_LIMIT_BYTES) {
          break;
       }
    }
@@ -1152,15 +1177,15 @@ TEST_CASE("OpenSSL socket BIO reports would-block reads and writes", "[security]
    REQUIRE(BIO_should_retry(bio) != 0);
 
    REQUIRE(BIO_free(bio) == 1);
-   ::close(fds[0]);
-   ::close(fds[1]);
+   ::close(fds.at(0));
+   ::close(fds.at(1));
 
-   int closed[2]{};
-   REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, closed) == 0);
-   BIO* bad_bio = jspronet_openssl_socket_bio(static_cast<transport::NativeSocket>(closed[0]));
+   std::array<int, 2> closed{};
+   REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, closed.data()) == 0);
+   BIO* bad_bio = jspronet_openssl_socket_bio(static_cast<transport::NativeSocket>(closed.at(0)));
    REQUIRE(bad_bio != nullptr);
-   ::close(closed[0]);
-   ::close(closed[1]);
+   ::close(closed.at(0));
+   ::close(closed.at(1));
    REQUIRE(BIO_read(bad_bio, buffer.data(), static_cast<int>(buffer.size())) == -1);
    REQUIRE(BIO_should_retry(bad_bio) == 0);
    REQUIRE(BIO_write(bad_bio, buffer.data(), static_cast<int>(buffer.size())) == -1);
@@ -1174,7 +1199,7 @@ TEST_CASE("OpenSSL ALPN negotiates HTTP/2 over TLS", "[security][tls][openssl][h
    TempDirectory const directory{"vfrnav-tls-alpn"};
    auto const          cert_path = directory.path_ / "server.crt";
    auto const          key_path  = directory.path_ / "server.key";
-   WriteSelfSigned(cert_path, key_path, "localhost", 30, true);
+   WriteSelfSigned(cert_path, key_path, "localhost", SERIAL_ALPN, true);
 
    transport::SecurityOptions options{};
    options.exposure_      = transport::Exposure::DIRECT;
@@ -1203,8 +1228,8 @@ TEST_CASE("OpenSSL ALPN negotiates HTTP/2 over TLS", "[security][tls][openssl][h
    auto const        port = server->Port();
 
    OpenSslClient::Options h2_options{};
-   h2_options.ca_file = cert_path.string();
-   h2_options.alpn    = "h2,http/1.1";
+   h2_options.ca_file_ = cert_path.string();
+   h2_options.alpn_    = "h2,http/1.1";
    OpenSslClient h2_client{port, h2_options};
    REQUIRE(h2_client.Handshake());
    REQUIRE(h2_client.NegotiatedProtocol() == "h2");
@@ -1215,12 +1240,12 @@ TEST_CASE("OpenSSL ALPN negotiates HTTP/2 over TLS", "[security][tls][openssl][h
    REQUIRE(h2_client.Write(std::string_view{"\x00\x00\x00\x04\x00\x00\x00\x00\x00", 9}));
    std::string const header = h2_client.ReadBytes(9);
    REQUIRE(header.size() == 9);
-   auto const frame_type = static_cast<unsigned char>(header[3]);
+   auto const frame_type = static_cast<unsigned char>(header.at(3));
    REQUIRE(frame_type == 0x04);  // SETTINGS
 
    OpenSslClient::Options h1_options{};
-   h1_options.ca_file = cert_path.string();
-   h1_options.alpn    = "http/1.1";
+   h1_options.ca_file_ = cert_path.string();
+   h1_options.alpn_    = "http/1.1";
    OpenSslClient h1_client{port, h1_options};
    REQUIRE(h1_client.Handshake());
    REQUIRE(h1_client.NegotiatedProtocol() == "http/1.1");

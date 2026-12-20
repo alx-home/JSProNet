@@ -182,23 +182,24 @@ public:
     * @throws TransportError with `ErrorCode::TIMEOUT` when the bound has already elapsed.
     */
    void BeforeRead(AsyncSocket& socket) {
-      if (!timeouts_) {
+      if (!timeouts_.has_value()) {
          return;
       }
+      auto const& configured = timeouts_.value();
 
       // While idle, every read is bounded afresh by the idle budget. A zero idle timeout means
       // "no idle bound": the header budget then starts with the wait, so a silent peer is still
       // bounded by it.
       if (phase_ == ReadPhase::IDLE) {
-         if (timeouts_->idle_ > Duration::zero()) {
-            socket.SetReadDeadline(timeouts_->idle_);
+         if (configured.idle_ > Duration::zero()) {
+            socket.SetReadDeadline(configured.idle_);
             return;
          }
 
          StartPhase(ReadPhase::HEADER);
       }
 
-      socket.SetReadDeadline(RemainingBudget(*timeouts_));
+      socket.SetReadDeadline(RemainingBudget(configured));
    }
 
    /** @brief Record that the first byte of the request arrived. */

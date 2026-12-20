@@ -179,7 +179,7 @@ TEST_CASE("WebSocketClient upgrades, exchanges text and binary messages", "[clie
    auto       read_text = stream->Read();
    auto const text      = ValueOf(read_text);
    REQUIRE(text.has_value());
-   REQUIRE(*text == "echo:hello");
+   REQUIRE(text.value_or(std::string{}) == "echo:hello");
    REQUIRE_FALSE(stream->LastMessageWasBinary());
 
    auto write_binary = stream->WriteBinary(std::string{"\x00\x01\xff", 3});
@@ -187,7 +187,7 @@ TEST_CASE("WebSocketClient upgrades, exchanges text and binary messages", "[clie
    auto       read_binary = stream->Read();
    auto const binary      = ValueOf(read_binary);
    REQUIRE(binary.has_value());
-   REQUIRE(*binary == std::string{"\x00\x01\xff", 3});
+   REQUIRE(binary.value_or(std::string{}) == std::string{"\x00\x01\xff", 3});
    REQUIRE(stream->LastMessageWasBinary());
 
    stream->Stop();
@@ -226,7 +226,7 @@ TEST_CASE("WebSocketClient keeps frame bytes that follow the 101 response", "[cl
    auto       read       = stream->Read();
    auto const text       = ValueOf(read);
    REQUIRE(text.has_value());
-   REQUIRE(*text == "early");
+   REQUIRE(text.value_or(std::string{}) == "early");
    stream->Stop();
 }
 
@@ -342,7 +342,7 @@ TEST_CASE(
    auto read = stream->Read();
    auto text = ValueOf(read);
    REQUIRE(text.has_value());
-   REQUIRE(*text == "secure-hello");
+   REQUIRE(text.value_or(std::string{}) == "secure-hello");
    stream->Stop();
 
    auto                              null_tls = std::make_shared<WsFakeTlsEngine>(false);

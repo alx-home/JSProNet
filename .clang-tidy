@@ -27,6 +27,10 @@ WarningsAsErrors: "*"
 CheckOptions:
   # clang-tidy only honours IgnoreMacros as a per-check option.
   - { key: bugprone-chained-comparison.IgnoreMacros, value: true }
+  # GNU ld `--wrap` requires the `__real_<symbol>` / `__wrap_<symbol>` names in the fault tests.
+  - { key: bugprone-reserved-identifier.AllowedIdentifiers, value: "__wrap_.*;__real_.*" }
+  - { key: cert-dcl37-c.AllowedIdentifiers, value: "__wrap_.*;__real_.*" }
+  - { key: cert-dcl51-cpp.AllowedIdentifiers, value: "__wrap_.*;__real_.*" }
   - { key: bugprone-lambda-function-name.IgnoreMacros, value: true }
   - { key: cppcoreguidelines-avoid-do-while.IgnoreMacros, value: true }
   - { key: cppcoreguidelines-avoid-goto.IgnoreMacros, value: true }
@@ -44,7 +48,7 @@ CheckOptions:
     }
   - {
       key: readability-identifier-naming.GlobalFunctionIgnoredRegexp,
-      value: "^module_init$|^module_update$|^module_deinit$",
+      value: "^module_init$|^module_update$|^module_deinit$|^__(real|wrap)_.*$",
     }
   - { key: readability-identifier-naming.MethodCase, value: CamelCase }
   - {

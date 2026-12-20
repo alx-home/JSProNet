@@ -169,9 +169,13 @@ SetSocketTimeout(transport::NativeSocket socket, int milliseconds) {
    auto const timeout = static_cast<DWORD>(milliseconds);
    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, BytePtr<char const>(&timeout), sizeof(timeout));
 #else
-   timeval timeout{};
-   timeout.tv_sec  = milliseconds / 1000;
-   timeout.tv_usec = (milliseconds % 1000) * 1000;
+   constexpr std::int64_t MILLIS_PER_SECOND = 1000;
+   constexpr std::int64_t MICROS_PER_MILLI  = 1000;
+   auto const             millis            = static_cast<std::int64_t>(milliseconds);
+   timeval                timeout{};
+   timeout.tv_sec = static_cast<decltype(timeout.tv_sec)>(millis / MILLIS_PER_SECOND);
+   timeout.tv_usec =
+     static_cast<decltype(timeout.tv_usec)>((millis % MILLIS_PER_SECOND) * MICROS_PER_MILLI);
    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 #endif
 }
@@ -185,7 +189,9 @@ public:
       address.sin_family      = AF_INET;
       address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       address.sin_port        = htons(port);
-      REQUIRE(connect(socket_, SockAddr(address), sizeof(address)) == 0);
+      if (connect(socket_, SockAddr(address), sizeof(address)) != 0) {
+         throw std::runtime_error("connect() failed");
+      }
    }
 
    /** @brief Connect to an IPv6 loopback or literal address. */
@@ -196,7 +202,9 @@ public:
       address.sin6_port   = htons(port);
       auto const text     = std::string{literal};
       REQUIRE(inet_pton(AF_INET6, text.c_str(), &address.sin6_addr) == 1);
-      REQUIRE(connect(socket_, SockAddr(address), sizeof(address)) == 0);
+      if (connect(socket_, SockAddr(address), sizeof(address)) != 0) {
+         throw std::runtime_error("connect() failed");
+      }
    }
 
    ~RawConnection() {
@@ -286,9 +294,12 @@ private:
    }
 
    void Open(int family) {
-      auto const socket = ::socket(family, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(socket));
-      socket_ = socket;
+      auto const raw = ::socket(family, SOCK_STREAM, IPPROTO_TCP);
+      if (raw == transport::SocketPlatform::INVALID) {
+         throw std::runtime_error("socket() failed");
+      }
+
+      socket_ = raw;
       SetSocketTimeout(socket_, RAW_SOCKET_TIMEOUT_MS);
    }
 
@@ -827,8 +838,11 @@ struct TestCertificate {
 
       X509_set_version(cert, 2);
       ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
-      X509_gmtime_adj(X509_getm_notBefore(cert), -3600);
-      X509_gmtime_adj(X509_getm_notAfter(cert), 86400L * 365);
+      constexpr long NOT_BEFORE_OFFSET_SECONDS = -3600;
+      constexpr long SECONDS_PER_DAY           = 86'400L;
+      constexpr long LIFETIME_DAYS             = 365;
+      X509_gmtime_adj(X509_getm_notBefore(cert), NOT_BEFORE_OFFSET_SECONDS);
+      X509_gmtime_adj(X509_getm_notAfter(cert), SECONDS_PER_DAY * LIFETIME_DAYS);
       X509_set_pubkey(cert, key);
       X509_NAME* name = X509_get_subject_name(cert);
       REQUIRE(
@@ -966,7 +980,7 @@ TEST_CASE("OpenSSL TLS engines secure HTTPS and WSS connections", "[features][tl
    auto read = stream->Read();
    auto echo = ValueOf(read);
    REQUIRE(echo.has_value());
-   REQUIRE(*echo == "hello over tls");
+   REQUIRE(echo.value_or(std::string{}) == "hello over tls");
 
    client.Stop();
    untrusted_client.Stop();

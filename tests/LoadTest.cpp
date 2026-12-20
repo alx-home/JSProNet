@@ -61,6 +61,8 @@ SOFTWARE.
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <span>
 #include <string>
@@ -75,7 +77,6 @@ SOFTWARE.
 #else
 #   include <arpa/inet.h>
 #   include <cerrno>
-#   include <dirent.h>
 #   include <netinet/in.h>
 #   include <sys/socket.h>
 #   include <unistd.h>
@@ -225,17 +226,10 @@ ResidentBytes() {
    }
    return 0;
 #else
-   auto* file = std::fopen("/proc/self/statm", "r");
-   if (!file) {
-      return 0;
-   }
-
-   long       total    = 0;
-   long       resident = 0;
-   auto const read     = std::fscanf(file, "%ld %ld", &total, &resident);
-   std::fclose(file);
-
-   if (read != 2) {
+   std::ifstream file{"/proc/self/statm"};
+   long          total    = 0;
+   long          resident = 0;
+   if (!(file >> total >> resident)) {
       return 0;
    }
 
@@ -257,21 +251,14 @@ DescriptorCount() {
    }
    return 0;
 #else
-   auto* directory = ::opendir("/proc/self/fd");
-   if (!directory) {
-      return 0;
+   std::error_code error{};
+   std::size_t     count = 0;
+   for (auto const& entry : std::filesystem::directory_iterator("/proc/self/fd", error)) {
+      (void)entry;
+      ++count;
    }
 
-   std::size_t count = 0;
-   while (auto* entry = ::readdir(directory)) {
-      auto const name = std::string_view{entry->d_name};
-      if (name != "." && name != "..") {
-         ++count;
-      }
-   }
-
-   ::closedir(directory);
-   return count;
+   return error ? 0 : count;
 #endif
 }
 
@@ -457,7 +444,7 @@ Connect(std::uint16_t port) {
    address.sin_port        = htons(port);
 
    auto const socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-   if (!transport::SocketPlatform::Valid(socket)) {
+   if (socket == transport::SocketPlatform::INVALID) {
       return transport::SocketPlatform::INVALID;
    }
 

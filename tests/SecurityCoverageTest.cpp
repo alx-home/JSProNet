@@ -551,13 +551,15 @@ TEST_CASE("RotatingLogSink rotates, flushes and survives failures", "[security][
 
 #ifndef _WIN32
    {
-      TempDirectory   dir{"jspronet-log-fail"};
-      auto const      path = dir.path_ / "access.log";
-      RotatingLogSink sink{path.string(), 10, 1};
-      sink.Write(std::string(15, 'z'));
+      TempDirectory         dir{"jspronet-log-fail"};
+      auto const            path            = dir.path_ / "access.log";
+      constexpr std::size_t SMALL_LOG_BYTES = 10;
+      constexpr std::size_t LARGE_LOG_BYTES = 15;
+      RotatingLogSink       sink{path.string(), SMALL_LOG_BYTES, 1};
+      sink.Write(std::string(LARGE_LOG_BYTES, 'z'));
       std::error_code error{};
       std::filesystem::remove_all(dir.path_, error);
-      sink.Write(std::string(15, 'q'));
+      sink.Write(std::string(LARGE_LOG_BYTES, 'q'));
       REQUIRE_FALSE(sink.Healthy());
       sink.Write("ignored");
       sink.Flush();
@@ -1327,7 +1329,8 @@ TEST_CASE("RotatingLogSink reports unwritable destinations", "[security][coverag
    // `/dev/full` fails every write once the stream buffer is flushed.
    RotatingLogSink full{"/dev/full", 0, 0};
    REQUIRE(full.Healthy());
-   full.Write(std::string(1024 * 1024, 'x'));
+   constexpr std::size_t KIB = 1024;
+   full.Write(std::string(KIB * KIB, 'x'));
    REQUIRE_FALSE(full.Healthy());
    full.Write("dropped");
    full.Flush();

@@ -882,14 +882,14 @@ TEST_CASE("HttpClient reports malformed responses from a raw server", "[client]"
 
    std::thread server_thread{[listener]() {
       transport::NativeSocket client = transport::SocketPlatform::INVALID;
-      for (int i = 0; i < RAW_SERVER_ACCEPT_POLLS && !transport::SocketPlatform::Valid(client);
+      for (int i = 0; i < RAW_SERVER_ACCEPT_POLLS && client == transport::SocketPlatform::INVALID;
            ++i) {
          client = transport::SocketPlatform::Accept(listener);
-         if (!transport::SocketPlatform::Valid(client)) {
+         if (client == transport::SocketPlatform::INVALID) {
             std::this_thread::sleep_for(1ms);
          }
       }
-      if (transport::SocketPlatform::Valid(client)) {
+      if (client != transport::SocketPlatform::INVALID) {
          // Accepted sockets are non-blocking: wait for readiness instead of assuming recv returns
          // the whole request at once, or the partial response can be sent and the socket closed
          // while the request is still unread - an RST that overtakes the response.
@@ -929,9 +929,13 @@ TEST_CASE("HttpClient reports malformed responses from a raw server", "[client]"
          // wait for it to close before releasing the socket: closing while the peer is still
          // reading can turn the orderly FIN into an RST that overtakes the response.
 #ifdef _WIN32
-         shutdown(client, SD_SEND);
+         using ShutdownFn                 = int (*)(SOCKET, int);
+         ShutdownFn const shutdown_socket = &::shutdown;
+         static_cast<void>(shutdown_socket(client, SD_SEND));
 #else
-         shutdown(client, SHUT_WR);
+         using ShutdownFn                 = int (*)(int, int);
+         ShutdownFn const shutdown_socket = &::shutdown;
+         static_cast<void>(shutdown_socket(client, SHUT_WR));
 #endif
          while (std::chrono::steady_clock::now() < deadline) {
             auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);

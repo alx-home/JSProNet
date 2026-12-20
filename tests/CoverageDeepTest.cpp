@@ -74,6 +74,7 @@ SOFTWARE.
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -98,6 +99,29 @@ using namespace std::chrono_literals;
 using namespace std::string_literals;
 
 using Clock = std::chrono::steady_clock;
+
+constexpr std::int64_t MILLIS_PER_SECOND        = 1000;
+constexpr std::int64_t MICROS_PER_MILLI         = 1000;
+constexpr std::size_t  LEGACY_SOCKET_TIMEOUT_MS = 2000;
+constexpr std::size_t  LEGACY_BUFFER_BYTES      = 1024;
+constexpr std::size_t  KIB                      = 1024;
+constexpr std::size_t  LARGE_PAYLOAD_KIB        = 600;
+
+/** @brief View a pointer as a pointer to another byte type without `reinterpret_cast`. */
+template <typename T, typename U>
+[[nodiscard]] T*
+BytePtr(U* pointer) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(pointer);
+   return std::bit_cast<T*>(raw);
+}
+
+/** @brief View a socket address as the generic `sockaddr` the socket API takes. */
+template <typename ADDRESS>
+[[nodiscard]] sockaddr*
+SockAddr(ADDRESS& address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(&address);
+   return std::bit_cast<sockaddr*>(raw);
+}
 
 constexpr std::chrono::milliseconds DEFAULT_PROMISE_BUDGET{5000};
 constexpr int                       SOCKET_TIMEOUT_MS = 5000;
@@ -192,9 +216,11 @@ SetSocketTimeout(transport::NativeSocket socket, int milliseconds) {
      sizeof(timeout)
    );
 #else
-   timeval timeout{};
-   timeout.tv_sec  = milliseconds / 1000;
-   timeout.tv_usec = (milliseconds % 1000) * 1000;
+   auto const millis = static_cast<std::int64_t>(milliseconds);
+   timeval    timeout{};
+   timeout.tv_sec = static_cast<decltype(timeout.tv_sec)>(millis / MILLIS_PER_SECOND);
+   timeout.tv_usec =
+     static_cast<decltype(timeout.tv_usec)>((millis % MILLIS_PER_SECOND) * MICROS_PER_MILLI);
    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 #endif
 }
@@ -267,16 +293,7 @@ public:
       address.sin_family      = AF_INET;
       address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       address.sin_port        = htons(port);
-      REQUIRE(
-        connect(
-          socket_,
-          reinterpret_cast<sockaddr*>(  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
-            &address
-          ),
-          sizeof(address)
-        )
-        == 0
-      );
+      REQUIRE(connect(socket_, SockAddr(address), sizeof(address)) == 0);
    }
 
    ~RawConnection() {
@@ -367,7 +384,10 @@ private:
 
    void Open(int family) {
       auto const handle = ::socket(family, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(handle));
+      if (handle == transport::SocketPlatform::INVALID) {
+         throw std::runtime_error("socket() failed");
+      }
+
       socket_ = handle;
       SetSocketTimeout(socket_, SOCKET_TIMEOUT_MS);
    }
@@ -610,9 +630,8 @@ brXH2QY=
 class TempPemFiles {
 public:
    TempPemFiles() {
-      static std::atomic<int> counter{0};
       dir_ = std::filesystem::temp_directory_path()
-             / ("jspronet-gap-" + std::to_string(counter.fetch_add(1)));
+             / ("jspronet-gap-" + std::to_string(PemCounter().fetch_add(1)));
       std::filesystem::create_directories(dir_);
       cert1_ = dir_ / "cert1.pem";
       key1_  = dir_ / "key1.pem";
@@ -629,6 +648,8 @@ public:
 
    TempPemFiles(TempPemFiles const&)            = delete;
    TempPemFiles& operator=(TempPemFiles const&) = delete;
+   TempPemFiles(TempPemFiles&&)                 = delete;
+   TempPemFiles& operator=(TempPemFiles&&)      = delete;
 
    std::filesystem::path dir_{};
    std::filesystem::path cert1_{};
@@ -636,6 +657,12 @@ public:
    std::filesystem::path cert2_{};
 
 private:
+   static std::atomic<int>& PemCounter() noexcept {
+      static std::shared_ptr<std::atomic<int>> const COUNTER =
+        std::make_shared<std::atomic<int>>(0);
+      return *COUNTER;
+   }
+
    static void Write(std::filesystem::path const& path, char const* text) {
       std::ofstream file{path, std::ios::binary};
       REQUIRE(file.good());
@@ -805,16 +832,22 @@ TEST_CASE("Over-limit TLS connections are dropped without a clear response", "[c
    ServerGuard const guard{*server, running};
 
    auto const client = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-   REQUIRE(transport::SocketPlatform::Valid(client));
+   if (client == transport::SocketPlatform::INVALID) {
+      throw std::runtime_error("socket() failed");
+   }
+
    sockaddr_in address{};
    address.sin_family      = AF_INET;
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
    address.sin_port        = htons(server->Port());
-   REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
-   SetSocketTimeout(client, 2000);
+   if (::connect(client, SockAddr(address), sizeof(address)) != 0) {
+      throw std::runtime_error("connect() failed");
+   }
 
-   std::array<char, 1024> buffer{};
-   auto const             count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
+   SetSocketTimeout(client, static_cast<int>(LEGACY_SOCKET_TIMEOUT_MS));
+
+   std::array<char, LEGACY_BUFFER_BYTES> buffer{};
+   auto const count = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
    transport::SocketPlatform::Close(client);
    REQUIRE(count <= 0);
 
@@ -943,7 +976,7 @@ TEST_CASE("ReadStream applies request and body budgets", "[coverage][streaming]"
       REQUIRE(send(pair.client_, text, 3, 0) == 3);
       auto chunk = ValueOf(body_read);
       REQUIRE(chunk.has_value());
-      REQUIRE(*chunk == "abc");
+      REQUIRE(chunk.value_or(std::string{}) == "abc");
       auto end = stream->Read();
       REQUIRE_FALSE(ValueOf(end).has_value());
    }
@@ -968,7 +1001,7 @@ TEST_CASE("ReadStream applies request and body budgets", "[coverage][streaming]"
       REQUIRE(send(pair.client_, text, 3, 0) == 3);
       auto chunk = ValueOf(pending);
       REQUIRE(chunk.has_value());
-      REQUIRE(*chunk == "xyz");
+      REQUIRE(chunk.value_or(std::string{}) == "xyz");
    }
 
    {
@@ -1375,7 +1408,7 @@ TEST_CASE("WebSocketStream::Connect honours custom extension headers", "[coverag
    auto read_first = stream->Read();
    auto text       = ValueOf(read_first);
    REQUIRE(text.has_value());
-   REQUIRE(*text == "hello");
+   REQUIRE(text.value_or(std::string{}) == "hello");
    REQUIRE_FALSE(stream->LastMessageWasBinary());
    auto read_second = stream->Read();
    auto binary      = ValueOf(read_second);
@@ -1448,7 +1481,7 @@ TEST_CASE(
    gate->Notify();
    SUCCEED("WebSocket queued-frame exhaustion is exercised on the Linux coverage build");
 #else
-   auto const payload = std::string(600 * 1024, 'y');
+   auto const payload = std::string(LARGE_PAYLOAD_KIB * KIB, 'y');
    auto       first   = stream->WriteText(payload);
    auto       second  = stream->WriteText(payload);
    auto       third   = stream->WriteText(payload);
@@ -2034,7 +2067,7 @@ TEST_CASE("ReadStream handles zero header budget and fragmented chunks", "[cover
       );
       auto chunk = ValueOf(first);
       REQUIRE(chunk.has_value());
-      REQUIRE(*chunk == "hello");
+      REQUIRE(chunk.value_or(std::string{}) == "hello");
       REQUIRE_FALSE(stream->Complete());
       auto       last = stream->Read();
       auto const zero = std::string_view{"0\r\n\r\n"};
@@ -2764,7 +2797,7 @@ TEST_CASE("WriteMany handles empty and oversized part lists", "[coverage][core]"
    ValueOf(write_empty);
 
    std::array<char, SMALL_IO_BYTES> received{};
-   auto const                       count = recv(pair.client_, received.data(), 64, 0);
+   auto const count = transport::SocketPlatform::Receive(pair.client_, received);
    REQUIRE(count == 3);
    REQUIRE(std::string{received.data(), 3} == "abc");
 
@@ -2912,7 +2945,7 @@ TEST_CASE("Transfer coding lists tolerate whitespace around commas", "[coverage]
    auto next   = stream->Read();
    auto chunk  = ValueOf(next);
    REQUIRE(chunk.has_value());
-   REQUIRE(*chunk == "a");
+   REQUIRE(chunk.value_or(std::string{}) == "a");
    auto done = stream->Read();
    REQUIRE_FALSE(ValueOf(done).has_value());
 }

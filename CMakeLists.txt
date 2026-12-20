@@ -13,8 +13,11 @@ project(JSProNet VERSION 2.0.0 LANGUAGES C CXX)
 option(JSPRONET_CLANG_TIDY "Run clang-tidy on JSProNet targets as part of compilation" ON)
 option(JSPRONET_CLANG_TIDY_STRICT "Treat clang-tidy diagnostics as build errors" ON)
 if(JSPRONET_CLANG_TIDY)
+    # Versioned names come first: a distribution's older unversioned clang-tidy (for example 18
+    # on Ubuntu 24.04) does not understand every option in `.clang-tidy`, while an installed
+    # clang-tidy-22 must win over it.
     find_program(JSPRONET_CLANG_TIDY_EXECUTABLE
-        NAMES clang-tidy clang-tidy-22 clang-tidy-21 clang-tidy-20 clang-tidy-19 clang-tidy-18)
+        NAMES clang-tidy-22 clang-tidy-21 clang-tidy-20 clang-tidy-19 clang-tidy-18 clang-tidy)
     if(NOT JSPRONET_CLANG_TIDY_EXECUTABLE)
         message(WARNING "JSPRONET_CLANG_TIDY=ON but clang-tidy was not found; disabling clang-tidy")
         set(JSPRONET_CLANG_TIDY OFF)

@@ -192,7 +192,7 @@ private:
    void SyncRegistrations(std::span<SocketPlatform::PollDescriptor> descriptors) {
       index_.clear();
       for (std::size_t i = 0; i < descriptors.size(); ++i) {
-         index_[static_cast<NativeSocket>(descriptors[i].fd)] = i;
+         index_[static_cast<NativeSocket>(descriptors.subspan(i).front().fd)] = i;
       }
 
       // Remove registrations that disappeared (closed sockets, completed waits).

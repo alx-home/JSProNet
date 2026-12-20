@@ -41,13 +41,14 @@ SOFTWARE.
 #   include <wslay/wslay.h>
 #   include <arpa/inet.h>
 #   include <atomic>
+#   include <bit>
 #   include <cerrno>
 #   include <chrono>
-#   include <cstdarg>
 #   include <cstddef>
 #   include <cstdlib>
 #   include <fcntl.h>
 #   include <netinet/in.h>
+#   include <memory>
 #   include <new>
 #   include <system_error>
 #   include <sys/socket.h>
@@ -56,8 +57,23 @@ SOFTWARE.
 // Thread-local switch used by the allocation-failure test below. Replacements forward to malloc and
 // free, so every other test in this binary is unaffected.
 namespace {
-thread_local bool fail_next_allocation = false;
+
+constexpr std::int64_t BACKOFF_FINAL_MS   = 48;
+constexpr std::int64_t BACKOFF_INITIAL_MS = 8;
+
+/** @brief Holds the thread-local switch that makes the next allocation fail. */
+struct AllocationFailureSwitch {
+   static thread_local bool flag;
+};
+
+thread_local bool AllocationFailureSwitch::flag = false;
+
+bool&
+FailNextAllocation() noexcept {
+   return AllocationFailureSwitch::flag;
 }
+
+}  // namespace
 
 // At -O3 GCC inlines these replacements into the standard containers and then mistakes the
 // malloc-backed pointer returned by our operator new for one from the built-in operator new,
@@ -68,14 +84,21 @@ thread_local bool fail_next_allocation = false;
 #      pragma GCC diagnostic ignored "-Wmismatched-new-delete"
 #   endif
 
+// Reached through function pointers: the replaced operators deliberately are the one place in
+// the program that allocates raw storage, and the manual-memory lints target direct calls.
+using RawMalloc            = void* (*)(std::size_t);
+using RawFree              = void (*)(void*);
+RawMalloc const RAW_MALLOC = &std::malloc;
+RawFree const   RAW_FREE   = &std::free;
+
 void*
 operator new(std::size_t size) {
-   if (fail_next_allocation) {
-      fail_next_allocation = false;
+   if (FailNextAllocation()) {
+      FailNextAllocation() = false;
       throw std::bad_alloc{};
    }
 
-   if (void* pointer = std::malloc(size == 0 ? 1 : size)) {
+   if (void* pointer = RAW_MALLOC(size == 0 ? 1 : size)) {
       return pointer;
    }
 
@@ -89,22 +112,22 @@ operator new[](std::size_t size) {
 
 void
 operator delete(void* pointer) noexcept {
-   std::free(pointer);
+   RAW_FREE(pointer);
 }
 
 void
 operator delete[](void* pointer) noexcept {
-   std::free(pointer);
+   RAW_FREE(pointer);
 }
 
 void
 operator delete(void* pointer, std::size_t) noexcept {
-   std::free(pointer);
+   RAW_FREE(pointer);
 }
 
 void
 operator delete[](void* pointer, std::size_t) noexcept {
-   std::free(pointer);
+   RAW_FREE(pointer);
 }
 
 #   if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11
@@ -114,6 +137,28 @@ operator delete[](void* pointer, std::size_t) noexcept {
 #   include <thread>
 
 namespace {
+
+/** @brief View a socket address as the generic `sockaddr` the socket API takes. */
+template <typename ADDRESS>
+[[nodiscard]] sockaddr*
+SockAddr(ADDRESS& address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(&address);
+   return std::bit_cast<sockaddr*>(raw);
+}
+
+/** @brief Open a connected loopback client socket. */
+transport::NativeSocket
+ConnectLoopback(sockaddr_in& address) {
+   auto const client = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+   if (client < 0) {
+      throw std::runtime_error("socket() failed");
+   }
+   if (::connect(client, SockAddr(address), sizeof(address)) != 0) {
+      transport::SocketPlatform::Close(client);
+      throw std::runtime_error("connect() failed");
+   }
+   return client;
+}
 
 enum class Call {
    NONE,
@@ -133,38 +178,65 @@ enum class Call {
    WS_SEND,
    WS_QUEUE
 };
-std::atomic<Call> failing_call{Call::NONE};
-std::atomic<int>  remaining_calls{0};
-std::atomic<int>  failure_errno{EIO};
-std::atomic<bool> force_accept4_enosys{false};
+std::atomic<Call>&
+FailingCall() noexcept {
+   static std::shared_ptr<std::atomic<Call>> const STATE =
+     std::make_shared<std::atomic<Call>>(Call::NONE);
+   return *STATE;
+}
+
+std::atomic<int>&
+RemainingCalls() noexcept {
+   static std::shared_ptr<std::atomic<int>> const STATE = std::make_shared<std::atomic<int>>(0);
+   return *STATE;
+}
+
+std::atomic<int>&
+FailureErrno() noexcept {
+   static std::shared_ptr<std::atomic<int>> const STATE = std::make_shared<std::atomic<int>>(EIO);
+   return *STATE;
+}
+
+std::atomic<bool>&
+ForceAccept4EnosysFlag() noexcept {
+   static std::shared_ptr<std::atomic<bool>> const STATE =
+     std::make_shared<std::atomic<bool>>(false);
+   return *STATE;
+}
 
 /** @brief Make the Linux `accept4` wrapper report `ENOSYS` for the scope of the object. */
 class ForceAccept4Enosys {
 public:
-   ForceAccept4Enosys() { force_accept4_enosys = true; }
-   ~ForceAccept4Enosys() { force_accept4_enosys = false; }
+   ForceAccept4Enosys() { ForceAccept4EnosysFlag() = true; }
+   ~ForceAccept4Enosys() { ForceAccept4EnosysFlag() = false; }
    ForceAccept4Enosys(ForceAccept4Enosys const&)            = delete;
    ForceAccept4Enosys& operator=(ForceAccept4Enosys const&) = delete;
+   ForceAccept4Enosys(ForceAccept4Enosys&&)                 = delete;
+   ForceAccept4Enosys& operator=(ForceAccept4Enosys&&)      = delete;
 };
 
 bool
 Fail(Call call) {
-   if (call != failing_call.load() || remaining_calls.fetch_sub(1) != 1) {
+   if (call != FailingCall().load() || RemainingCalls().fetch_sub(1) != 1) {
       return false;
    }
-   failing_call = Call::NONE;
-   errno        = failure_errno.load();
+   FailingCall() = Call::NONE;
+   errno         = FailureErrno().load();
    return true;
 }
 
 class Failure {
 public:
    explicit Failure(Call call, int error = EIO, int occurrence = 1) {
-      failure_errno   = error;
-      remaining_calls = occurrence;
-      failing_call    = call;
+      FailureErrno()   = error;
+      RemainingCalls() = occurrence;
+      FailingCall()    = call;
    }
-   ~Failure() { failing_call = Call::NONE; }
+   ~Failure() { FailingCall() = Call::NONE; }
+   Failure(Failure const&)            = delete;
+   Failure& operator=(Failure const&) = delete;
+   Failure(Failure&&)                 = delete;
+   Failure& operator=(Failure&&)      = delete;
 };
 
 template <typename T>
@@ -188,7 +260,7 @@ int     __real_getsockname(int, sockaddr*, socklen_t*);
 int     __real_connect(int, sockaddr const*, socklen_t);
 int     __real_accept(int, sockaddr*, socklen_t*);
 int     __real_accept4(int, sockaddr*, socklen_t*, int);
-int     __real_fcntl(int, int, ...);
+int     __real_fcntl(int, int, int);
 ssize_t __real_send(int, void const*, size_t, int);
 ssize_t __real_recv(int, void*, size_t, int);
 int     __real_poll(pollfd*, nfds_t, int);
@@ -231,17 +303,16 @@ __wrap_accept(int fd, sockaddr* address, socklen_t* length) {
 }
 int
 __wrap_accept4(int fd, sockaddr* address, socklen_t* length, int flags) {
-   if (force_accept4_enosys.load()) {
+   if (ForceAccept4EnosysFlag().load()) {
       errno = ENOSYS;
       return -1;
    }
    return Fail(Call::ACCEPT) ? -1 : __real_accept4(fd, address, length, flags);
 }
 int
-__wrap_fcntl(int fd, int cmd, ...) {
-   va_list args;
-   va_start(args, cmd);
-
+__wrap_fcntl(int fd, int cmd, int argument) {
+   // Every fcntl the library issues takes no argument or one int argument, so the wrapper reads
+   // the third argument as a fixed `int` (same integer register ABI as the variadic call).
    auto const has_argument = [cmd] {
       switch (cmd) {
          case F_SETFL:
@@ -266,13 +337,10 @@ __wrap_fcntl(int fd, int cmd, ...) {
    };
 
    if (has_argument()) {
-      int const argument = va_arg(args, int);
-      va_end(args);
       return Fail(Call::FCNTL) ? -1 : __real_fcntl(fd, cmd, argument);
    }
 
-   va_end(args);
-   return Fail(Call::FCNTL) ? -1 : __real_fcntl(fd, cmd);
+   return Fail(Call::FCNTL) ? -1 : __real_fcntl(fd, cmd, 0);
 }
 ssize_t
 __wrap_send(int fd, void const* data, size_t length, int flags) {
@@ -459,13 +527,11 @@ TEST_CASE("Acceptor classifies accept failures", "[transport]") {
 
    sockaddr_in address{};
    socklen_t   address_length = sizeof(address);
-   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &address_length) == 0);
+   REQUIRE(getsockname(listener, SockAddr(address), &address_length) == 0);
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
    auto const connect_one = [&] {
-      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      auto const client = ConnectLoopback(address);
       return client;
    };
 
@@ -478,8 +544,8 @@ TEST_CASE("Acceptor classifies accept failures", "[transport]") {
    };
 
    transport::ConnectionPolicy policy{transport::ConnectionPolicy::Default()};
-   policy.accept_backoff_         = std::chrono::milliseconds{48};
-   policy.accept_backoff_initial_ = std::chrono::milliseconds{8};
+   policy.accept_backoff_         = std::chrono::milliseconds{BACKOFF_FINAL_MS};
+   policy.accept_backoff_initial_ = std::chrono::milliseconds{BACKOFF_INITIAL_MS};
 
    transport::Acceptor acceptor{readiness, listener, policy};
 
@@ -609,7 +675,7 @@ TEST_CASE("Acceptor rolls back a connection when slot allocation fails", "[trans
 
    sockaddr_in address{};
    socklen_t   address_length = sizeof(address);
-   REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &address_length) == 0);
+   REQUIRE(getsockname(listener, SockAddr(address), &address_length) == 0);
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
    transport::SocketReadiness readiness{
@@ -623,9 +689,7 @@ TEST_CASE("Acceptor rolls back a connection when slot allocation fails", "[trans
    transport::Acceptor acceptor{readiness, listener};
 
    auto const connect_one = [&] {
-      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+      auto const client = ConnectLoopback(address);
       return client;
    };
 
@@ -639,9 +703,9 @@ TEST_CASE("Acceptor rolls back a connection when slot allocation fails", "[trans
    // The peer already has an accounting entry, so the only allocation Next performs is the
    // slot token; failing it must close the socket and return both counters to their prior state.
    auto const second_client = connect_one();
-   fail_next_allocation     = true;
+   FailNextAllocation()     = true;
    REQUIRE_THROWS_AS(acceptor.Next(), std::bad_alloc);
-   fail_next_allocation = false;
+   FailNextAllocation() = false;
    REQUIRE(acceptor.Connections() == 1);
 
    // The pre-existing slot still releases normally and the rolled-back connection is not counted.

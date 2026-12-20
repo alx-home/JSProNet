@@ -225,7 +225,7 @@ ConnectEndpointImpl(
    SocketPlatform::Socket socket{
      static_cast<NativeSocket>(::socket(family, SOCK_STREAM, IPPROTO_TCP))
    };
-   if (!SocketPlatform::Valid(socket.Get())) {
+   if (socket.Get() == SocketPlatform::INVALID) {
       last_error = SocketPlatform::LastError();
       co_return std::nullopt;
    }
@@ -237,8 +237,14 @@ ConnectEndpointImpl(
       co_return std::nullopt;
    }
 
+   auto const native = socket.Get();
+   if (native == SocketPlatform::INVALID) {
+      last_error = SocketPlatform::LastError();
+      co_return std::nullopt;
+   }
+
    auto const status =
-     ::connect(socket.Get(), AddressAs<sockaddr const>(&endpoint.address_), endpoint.length_);
+     ::connect(native, AddressAs<sockaddr const>(&endpoint.address_), endpoint.length_);
    if (status == 0) {
       co_return std::optional<NativeSocket>{socket.Release()};
    }

@@ -49,6 +49,7 @@ SOFTWARE.
 
 #if defined(__linux__)
 
+#   include <bit>
 #   include <cerrno>
 #   include <chrono>
 #   include <cstddef>
@@ -67,6 +68,20 @@ SOFTWARE.
 namespace {
 
 using namespace std::chrono_literals;
+
+constexpr std::size_t               COMPRESS_BODY_BYTES = 4096;
+constexpr std::uint16_t             HTTP_PORT           = 80;
+constexpr std::chrono::milliseconds CONNECT_TIMEOUT{500};
+constexpr std::chrono::milliseconds WAIT_BUDGET{5'000};
+constexpr int                       WSL_FAULT_QUEUE_ERROR = -500;
+
+/** @brief View a socket address as the generic `sockaddr` the socket API takes. */
+template <typename ADDRESS>
+[[nodiscard]] sockaddr*
+SockAddr(ADDRESS& address) noexcept {
+   auto const raw = std::bit_cast<std::uintptr_t>(&address);
+   return std::bit_cast<sockaddr*>(raw);
+}
 
 enum class Fault {
    NONE,
@@ -104,32 +119,44 @@ enum class Fault {
 #   endif
 };
 
-std::atomic<Fault> g_fault{Fault::NONE};
-std::atomic<int>   g_remaining{0};
+std::atomic<Fault>&
+ActiveFault() noexcept {
+   static std::shared_ptr<std::atomic<Fault>> const STATE =
+     std::make_shared<std::atomic<Fault>>(Fault::NONE);
+   return *STATE;
+}
+
+std::atomic<int>&
+RemainingFaults() noexcept {
+   static std::shared_ptr<std::atomic<int>> const STATE = std::make_shared<std::atomic<int>>(0);
+   return *STATE;
+}
 
 bool
 Consume(Fault fault) {
-   if (g_fault.load() != fault) {
+   if (ActiveFault().load() != fault) {
       return false;
    }
-   if (g_remaining.fetch_sub(1) != 1) {
+   if (RemainingFaults().fetch_sub(1) != 1) {
       return false;
    }
-   g_fault = Fault::NONE;
+   ActiveFault() = Fault::NONE;
    return true;
 }
 
 class FaultGuard {
 public:
    explicit FaultGuard(Fault fault, int occurrence = 1) {
-      g_remaining = occurrence;
-      g_fault     = fault;
+      RemainingFaults() = occurrence;
+      ActiveFault()     = fault;
    }
 
-   ~FaultGuard() { g_fault = Fault::NONE; }
+   ~FaultGuard() { ActiveFault() = Fault::NONE; }
 
    FaultGuard(FaultGuard const&)            = delete;
    FaultGuard& operator=(FaultGuard const&) = delete;
+   FaultGuard(FaultGuard&&)                 = delete;
+   FaultGuard& operator=(FaultGuard&&)      = delete;
 };
 
 }  // namespace
@@ -188,9 +215,8 @@ I7O/1e25vYoNET4T7zMJ1fAs
 class FaultTempFiles {
 public:
    FaultTempFiles() {
-      static std::atomic<int> counter{0};
       dir_ = std::filesystem::temp_directory_path()
-             / ("jspronet-fault-" + std::to_string(counter.fetch_add(1)));
+             / ("jspronet-fault-" + std::to_string(FaultFileCounter().fetch_add(1)));
       std::filesystem::create_directories(dir_);
       cert_ = dir_ / "cert.pem";
       key_  = dir_ / "key.pem";
@@ -205,12 +231,20 @@ public:
 
    FaultTempFiles(FaultTempFiles const&)            = delete;
    FaultTempFiles& operator=(FaultTempFiles const&) = delete;
+   FaultTempFiles(FaultTempFiles&&)                 = delete;
+   FaultTempFiles& operator=(FaultTempFiles&&)      = delete;
 
    std::filesystem::path dir_{};
    std::filesystem::path cert_{};
    std::filesystem::path key_{};
 
 private:
+   static std::atomic<int>& FaultFileCounter() noexcept {
+      static std::shared_ptr<std::atomic<int>> const COUNTER =
+        std::make_shared<std::atomic<int>>(0);
+      return *COUNTER;
+   }
+
    static void Write(std::filesystem::path const& path, char const* text) {
       std::ofstream file{path, std::ios::binary};
       REQUIRE(file.good());
@@ -277,10 +311,22 @@ __wrap_EVP_Digest(
 }
 
 namespace {
-addrinfo         g_fakeFirst{};
-addrinfo         g_fakeSecond{};
-addrinfo         g_fakeThird{};
-sockaddr_storage g_fakeAddress{};
+
+/** @brief Synthetic resolver results returned by the wrapped `getaddrinfo`. */
+struct FakeResolverResults {
+   addrinfo         first_{};
+   addrinfo         second_{};
+   addrinfo         third_{};
+   sockaddr_storage address_{};
+};
+
+FakeResolverResults&
+Fakes() noexcept {
+   static std::shared_ptr<FakeResolverResults> const RESULTS =
+     std::make_shared<FakeResolverResults>();
+   return *RESULTS;
+}
+
 }  // namespace
 
 int
@@ -297,32 +343,34 @@ __wrap_getaddrinfo(
       return EAI_FAIL;
    }
    if (Consume(Fault::GETADDRINFO_EMPTY)) {
-      g_fakeFirst            = addrinfo{};
-      g_fakeSecond           = addrinfo{};
-      g_fakeAddress          = sockaddr_storage{};
-      auto* address          = reinterpret_cast<sockaddr*>(&g_fakeAddress);
-      address->sa_family     = AF_INET;
-      g_fakeFirst.ai_family  = AF_INET;
-      g_fakeFirst.ai_addr    = address;
-      g_fakeFirst.ai_addrlen = sizeof(sockaddr_storage) + 1;
-      g_fakeFirst.ai_next    = &g_fakeSecond;
-      g_fakeSecond.ai_family = AF_INET;
-      g_fakeSecond.ai_addr   = nullptr;
+      auto& fakes             = Fakes();
+      fakes.first_            = addrinfo{};
+      fakes.second_           = addrinfo{};
+      fakes.address_          = sockaddr_storage{};
+      auto* address           = SockAddr(fakes.address_);
+      address->sa_family      = AF_INET;
+      fakes.first_.ai_family  = AF_INET;
+      fakes.first_.ai_addr    = address;
+      fakes.first_.ai_addrlen = sizeof(sockaddr_storage) + 1;
+      fakes.first_.ai_next    = &fakes.second_;
+      fakes.second_.ai_family = AF_INET;
+      fakes.second_.ai_addr   = nullptr;
       if (result != nullptr) {
-         *result = &g_fakeFirst;
+         *result = &fakes.first_;
       }
       return 0;
    }
    if (Consume(Fault::GETADDRINFO_UNSUPPORTED)) {
-      g_fakeThird            = addrinfo{};
-      g_fakeAddress          = sockaddr_storage{};
-      auto* address          = reinterpret_cast<sockaddr*>(&g_fakeAddress);
-      address->sa_family     = AF_UNIX;
-      g_fakeThird.ai_family  = AF_UNIX;
-      g_fakeThird.ai_addr    = address;
-      g_fakeThird.ai_addrlen = sizeof(sockaddr);
+      auto& fakes             = Fakes();
+      fakes.third_            = addrinfo{};
+      fakes.address_          = sockaddr_storage{};
+      auto* address           = SockAddr(fakes.address_);
+      address->sa_family      = AF_UNIX;
+      fakes.third_.ai_family  = AF_UNIX;
+      fakes.third_.ai_addr    = address;
+      fakes.third_.ai_addrlen = sizeof(sockaddr);
       if (result != nullptr) {
-         *result = &g_fakeThird;
+         *result = &fakes.third_;
       }
       return 0;
    }
@@ -331,7 +379,8 @@ __wrap_getaddrinfo(
 
 void
 __wrap_freeaddrinfo(addrinfo* value) {
-   if (value == &g_fakeFirst || value == &g_fakeSecond || value == &g_fakeThird) {
+   auto& fakes = Fakes();
+   if (value == &fakes.first_ || value == &fakes.second_ || value == &fakes.third_) {
       return;
    }
    __real_freeaddrinfo(value);
@@ -391,7 +440,7 @@ __wrap_epoll_wait(int fd, void* events, int max_events, int timeout) {
 
 int
 __wrap_wslay_event_queue_msg_ex(void* context, void const* message, unsigned char flags) {
-   return Consume(Fault::WS_QUEUE_EX) ? -500
+   return Consume(Fault::WS_QUEUE_EX) ? WSL_FAULT_QUEUE_ERROR
                                       : __real_wslay_event_queue_msg_ex(context, message, flags);
 }
 
@@ -626,7 +675,8 @@ TEST_CASE(
          FaultGuard                 guard{Fault::PTHREAD_NAME};
          transport::SocketReadiness readiness{pool};
          auto const                 deadline = std::chrono::steady_clock::now() + 2s;
-         while (g_fault.load() != Fault::NONE && std::chrono::steady_clock::now() < deadline) {
+         while (ActiveFault().load() != Fault::NONE
+                && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(1ms);
          }
          readiness.Stop();
@@ -638,7 +688,7 @@ TEST_CASE(
       transport::SocketPlatform platform;
       FaultGuard                guard{Fault::SEND};
       platform.Wake();
-      REQUIRE(g_fault.load() == Fault::NONE);
+      REQUIRE(ActiveFault().load() == Fault::NONE);
    }
 
    // The IPv6-only option is the second setsockopt call of an IPv6 listener.
@@ -679,9 +729,9 @@ TEST_CASE(
    {
       auto const backend = transport::MakeEpollBackend();
       std::array<transport::SocketPlatform::PollDescriptor, 1> descriptors{};
-      descriptors[0].fd      = backend->WakeSocket();
-      descriptors[0].events  = POLLIN;
-      descriptors[0].revents = 0;
+      descriptors.at(0).fd      = backend->WakeSocket();
+      descriptors.at(0).events  = POLLIN;
+      descriptors.at(0).revents = 0;
       {
          FaultGuard guard{Fault::EPOLL_WAIT_IO};
          REQUIRE(backend->Wait(descriptors, 0ms) < 0);
@@ -726,14 +776,18 @@ TEST_CASE("zlib and WebSocket deflate failures are reported", "[coverage][fault]
    {
       FaultGuard guard{Fault::DEFLATE_INIT};
       auto const encoded = transport::Compress(
-        transport::Encoding::GZIP, std::string(4096, 'a'), transport::CompressionPolicy::Default()
+        transport::Encoding::GZIP,
+        std::string(COMPRESS_BODY_BYTES, 'a'),
+        transport::CompressionPolicy::Default()
       );
       REQUIRE(encoded.empty());
    }
    {
       FaultGuard guard{Fault::DEFLATE_CALL};
       auto const encoded = transport::Compress(
-        transport::Encoding::GZIP, std::string(4096, 'a'), transport::CompressionPolicy::Default()
+        transport::Encoding::GZIP,
+        std::string(COMPRESS_BODY_BYTES, 'a'),
+        transport::CompressionPolicy::Default()
       );
       REQUIRE(encoded.empty());
    }
@@ -745,7 +799,8 @@ TEST_CASE("zlib and WebSocket deflate failures are reported", "[coverage][fault]
    }
    {
       FaultGuard guard{Fault::DEFLATE_CALL};
-      auto response = transport::HttpResponse::Text(transport::Status::OK, std::string(4096, 'a'));
+      auto       response =
+        transport::HttpResponse::Text(transport::Status::OK, std::string(COMPRESS_BODY_BYTES, 'a'));
       REQUIRE(
         transport::ApplyCompression(response, "gzip", transport::CompressionPolicy::Default())
         == transport::Encoding::NONE
@@ -753,7 +808,9 @@ TEST_CASE("zlib and WebSocket deflate failures are reported", "[coverage][fault]
    }
    {
       auto const encoded = transport::Compress(
-        transport::Encoding::GZIP, std::string(4096, 'a'), transport::CompressionPolicy::Default()
+        transport::Encoding::GZIP,
+        std::string(COMPRESS_BODY_BYTES, 'a'),
+        transport::CompressionPolicy::Default()
       );
       REQUIRE_FALSE(encoded.empty());
       FaultGuard guard{Fault::INFLATE_NOOP};
@@ -767,7 +824,7 @@ TEST_CASE("zlib and WebSocket deflate failures are reported", "[coverage][fault]
 #   if defined(COVERAGE_FAULT_BROTLI)
 TEST_CASE("Brotli failures are reported", "[coverage][fault][compression]") {
    auto const policy = transport::CompressionPolicy::Default();
-   auto const body   = std::string(4096, 'a');
+   auto const body   = std::string(COMPRESS_BODY_BYTES, 'a');
    {
       FaultGuard guard{Fault::BROTLI_BOUND};
       REQUIRE(transport::Compress(transport::Encoding::BROTLI, body, policy).empty());
@@ -797,7 +854,8 @@ TEST_CASE("TcpConnector reports resolver failures and unusable addresses", "[cov
 
    auto expect_dns = [&](Fault fault, std::string_view expected) {
       FaultGuard guard{fault};
-      auto       dial     = transport::TcpConnector::Connect(readiness, "fault.invalid", 80, 500ms);
+      auto       dial =
+        transport::TcpConnector::Connect(readiness, "fault.invalid", HTTP_PORT, CONNECT_TIMEOUT);
       auto const deadline = std::chrono::steady_clock::now() + 5s;
       while (!dial.Done() && std::chrono::steady_clock::now() < deadline) {
          std::this_thread::sleep_for(1ms);

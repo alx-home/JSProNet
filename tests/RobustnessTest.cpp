@@ -142,6 +142,22 @@ SockAddr(ADDRESS& address) noexcept {
    return std::bit_cast<sockaddr*>(raw);
 }
 
+/** @brief Open a connected IPv4 loopback client socket. */
+transport::NativeSocket
+ConnectClient(sockaddr_in& address) {
+   auto const client = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+   if (client == transport::SocketPlatform::INVALID) {
+      throw std::runtime_error("socket() failed");
+   }
+
+   if (::connect(client, SockAddr(address), sizeof(address)) != 0) {
+      transport::SocketPlatform::Close(client);
+      throw std::runtime_error("connect() failed");
+   }
+
+   return client;
+}
+
 /** @brief Build a request with a `Sec-WebSocket-Key` and return its computed accept value. */
 std::string
 AcceptFor(std::string_view key) {
@@ -560,9 +576,7 @@ TEST_CASE("Server enforces its timeouts and body limit against slow HTTP/1.1 pee
       address.sin_family      = AF_INET;
       address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       address.sin_port        = htons(server->Port());
-      auto const client       = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+      auto const client       = ConnectClient(address);
       return client;
    };
 
@@ -826,9 +840,7 @@ TEST_CASE("Acceptor drains its backlog and refuses past the ceiling", "[robustne
    transport::Acceptor acceptor{readiness, listener, policy};
 
    auto const connect_one = [&] {
-      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+      auto const client = ConnectClient(address);
       return client;
    };
 
@@ -961,9 +973,7 @@ TEST_CASE("Duplicate slot releases leave live connections counted", "[robustness
    transport::Acceptor acceptor{readiness, listener, policy};
 
    auto const connect_one = [&] {
-      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+      auto const client = ConnectClient(address);
       return client;
    };
 
@@ -1020,9 +1030,7 @@ TEST_CASE("Acceptor bounds the number of discarded connections per Next call", "
    constexpr std::size_t                COUNT = 65;
    std::vector<transport::NativeSocket> clients(COUNT, transport::SocketPlatform::INVALID);
    for (auto& client : clients) {
-      client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+      client = ConnectClient(address);
    }
 
    // The first call discards its bounded burst and reports EMPTY, leaving the rest queued.
@@ -1079,13 +1087,11 @@ TEST_CASE("Acceptor keys an IPv4-mapped IPv6 peer as IPv4", "[robustness]") {
 #endif
    REQUIRE(getsockname(listener, SockAddr(bound), &length) == 0);
 
-   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-   REQUIRE(transport::SocketPlatform::Valid(client));
    sockaddr_in address{};
    address.sin_family      = AF_INET;
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
    address.sin_port        = bound.sin6_port;
-   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+   auto const client       = ConnectClient(address);
 
    transport::Acceptor acceptor{readiness, listener};
    auto const          result = acceptor.Next();
@@ -1184,9 +1190,7 @@ TEST_CASE("Concurrent releases decrement every connection exactly once", "[robus
    slots.reserve(COUNT);
    for (std::size_t i = 0; i < COUNT; ++i) {
       // Connect and accept one at a time so the pending backlog stays tiny on every platform.
-      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+      auto const client = ConnectClient(address);
       clients.push_back(client);
 
       auto const result = acceptor.Next();
@@ -1266,9 +1270,7 @@ TEST_CASE("An over-limit connection is closed when shedding is not wanted", "[ro
 
    transport::Acceptor acceptor{readiness, listener, policy};
 
-   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-   REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+   auto const client = ConnectClient(address);
 
    // The single pending connection is over the ceiling, so it is closed and the drain ends
    // EMPTY.
@@ -1325,9 +1327,7 @@ TEST_CASE("Server answers a request, honours Connection: close and drains", "[se
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
    address.sin_port        = htons(server->Port());
 
-   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-   REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+   auto const client = ConnectClient(address);
 
    auto const exchange_once = [&](std::string_view request) {
       std::size_t sent = 0;
@@ -1405,9 +1405,7 @@ TEST_CASE("Several pollers share the listener and each serves its own connection
 
    constexpr std::size_t CONNECTIONS = 8;
    for (std::size_t i = 0; i < CONNECTIONS; ++i) {
-      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+      auto const client = ConnectClient(address);
 
       auto const target  = "/shard-" + std::to_string(i);
       auto const request = "GET " + target + " HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
@@ -1803,9 +1801,7 @@ TEST_CASE("A custom TLS engine can replace the transport for every connection", 
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
    address.sin_port        = htons(server->Port());
 
-   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-   REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+   auto const client = ConnectClient(address);
 
    constexpr std::string_view request{"GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"};
    REQUIRE(
@@ -1903,9 +1899,7 @@ TEST_CASE("Metrics count real traffic through the server", "[observability]") {
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
    address.sin_port        = htons(server->Port());
 
-   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-   REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+   auto const client = ConnectClient(address);
 
    // One exchange on one connection.
    std::array<char, 4096> const request{"GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"};
@@ -2133,9 +2127,7 @@ TEST_CASE("Stop closes live connections and body reads are handed over once", "[
    address.sin_port        = htons(server->Port());
 
    // One connection is left open on purpose so `Stop()` has something to force closed.
-   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-   REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+   auto const client = ConnectClient(address);
 
    auto const started = std::chrono::steady_clock::now();
    while (server->Connections() == 0 && (std::chrono::steady_clock::now() - started) < LONG_WAIT) {
@@ -2154,7 +2146,7 @@ TEST_CASE("Stop closes live connections and body reads are handed over once", "[
    auto const closed_deadline = std::chrono::steady_clock::now() + LONG_WAIT;
    int        received        = 1;
    while (std::chrono::steady_clock::now() < closed_deadline) {
-      received = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
+      received = static_cast<int>(recv(client, buffer.data(), static_cast<int>(buffer.size()), 0));
       if (received <= 0) {
          break;
       }
@@ -2209,9 +2201,7 @@ TEST_CASE("An upgrade handler owns the stream and its messages reach only it", "
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
    address.sin_port        = htons(server->Port());
 
-   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-   REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+   auto const client = ConnectClient(address);
 
    auto const send_all = [&](std::string_view bytes) {
       std::size_t sent = 0;
@@ -2302,9 +2292,7 @@ TEST_CASE("A blocking handler does not stall the accept loop", "[server]") {
    address.sin_port        = htons(server->Port());
 
    auto const connect_one = [&] {
-      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+      auto const client = ConnectClient(address);
       return client;
    };
 
@@ -2381,9 +2369,7 @@ TEST_CASE("Dropping the server handle while a handler runs is safe", "[server]")
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
    address.sin_port        = htons(server->Port());
 
-   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-   REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+   auto const client = ConnectClient(address);
 
    std::string const request = "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
    REQUIRE(send(client, request.data(), static_cast<int>(request.size()), 0) > 0);
@@ -2423,9 +2409,7 @@ TEST_CASE("A HEAD response carries the headers of a GET and no body", "[server]"
    address.sin_port        = htons(server->Port());
 
    auto const exchange = [&](std::string_view request) {
-      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+      auto const client = ConnectClient(address);
 
       std::size_t sent = 0;
       while (sent < request.size()) {
@@ -2586,9 +2570,7 @@ TEST_CASE("Two requests arriving in one segment are both answered", "[server]") 
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
    address.sin_port        = htons(server->Port());
 
-   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-   REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+   auto const client = ConnectClient(address);
 
    // Both requests in a single write: request two's bytes are already in the socket when the
    // parser finishes request one, so they land in `remaining_`.
@@ -2651,9 +2633,7 @@ TEST_CASE("Requests without a valid Host are refused", "[server]") {
    address.sin_port        = htons(server->Port());
 
    auto const status_for = [&](std::string_view request) {
-      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+      auto const client = ConnectClient(address);
       transport::SocketPlatform::Nonblocking(client);
 
       std::size_t sent = 0;
@@ -2737,9 +2717,7 @@ TEST_CASE("An authority outside allowed_hosts_ is refused", "[server]") {
    address.sin_port        = htons(server->Port());
 
    auto const status_for = [&](std::string_view request) {
-      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+      auto const client = ConnectClient(address);
 
       std::string const text{request};
       REQUIRE(
@@ -2813,9 +2791,7 @@ TEST_CASE("A cross-site WebSocket upgrade is refused", "[server]") {
    address.sin_port        = htons(server->Port());
 
    auto const status_for = [&](std::string_view request) {
-      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+      auto const client = ConnectClient(address);
 
       std::string const text{request};
       REQUIRE(
@@ -2923,9 +2899,7 @@ TEST_CASE("The access log reports every exchange", "[observability]") {
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
    address.sin_port        = htons(server->Port());
 
-   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-   REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+   auto const client = ConnectClient(address);
    transport::SocketPlatform::Nonblocking(client);
 
    auto const exchange = [&](std::string_view request) {
@@ -3018,9 +2992,7 @@ TEST_CASE("A peer that disconnects without a request is not a server failure", "
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
    address.sin_port        = htons(server->Port());
 
-   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-   REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+   auto const client = ConnectClient(address);
    transport::SocketPlatform::Close(client);
 
    // The connection has to be released even though nothing was ever read from it.
@@ -3057,9 +3029,7 @@ TEST_CASE("The handler pool is sized from ServerConfig::threads_", "[server]") {
       address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       address.sin_port        = htons(server->Port());
 
-      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+      auto const client = ConnectClient(address);
 
       std::string const request = "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
       REQUIRE(
@@ -3106,9 +3076,7 @@ TEST_CASE("Acceptor enforces the per-peer ceiling and treats zero as unlimited",
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
    auto const connect_one = [&] {
-      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+      auto const client = ConnectClient(address);
       return client;
    };
 
@@ -3188,9 +3156,7 @@ TEST_CASE("WebSocket origin checks accept only what they are configured to", "[s
       address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       address.sin_port        = htons(server->Port());
 
-      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+      auto const client = ConnectClient(address);
 
       std::string request = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
                             "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
@@ -3274,9 +3240,7 @@ TEST_CASE("IPv6 bracket literals are compared as bracketed authorities", "[serve
    address.sin_port        = htons(server->Port());
 
    auto const status_for = [&](std::string_view host) {
-      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+      auto const client = ConnectClient(address);
 
       std::string const request =
         "GET / HTTP/1.1\r\nHost: " + std::string{host} + "\r\nConnection: close\r\n\r\n";
@@ -3329,9 +3293,7 @@ TEST_CASE("A throwing access log never breaks the response", "[observability]") 
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
    address.sin_port        = htons(server->Port());
 
-   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-   REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+   auto const client = ConnectClient(address);
 
    std::string const request = "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
    REQUIRE(
@@ -3382,9 +3344,7 @@ TEST_CASE("Drain reports connections still open when its deadline expires", "[se
    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
    address.sin_port        = htons(server->Port());
 
-   auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-   REQUIRE(transport::SocketPlatform::Valid(client));
-   REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+   auto const client = ConnectClient(address);
 
    std::string const request = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
    REQUIRE(
@@ -3524,9 +3484,7 @@ TEST_CASE("A shed connection does not release the slot it never held", "[server]
    address.sin_port        = htons(server->Port());
 
    auto const connect_one = [&] {
-      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+      auto const client = ConnectClient(address);
       transport::SocketPlatform::Nonblocking(client);
       return client;
    };
@@ -3642,9 +3600,7 @@ TEST_CASE("Over-limit refusals beyond the pending cap are dropped and counted", 
    address.sin_port        = htons(server->Port());
 
    auto const connect_one = [&] {
-      auto const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client));
-      REQUIRE(connect(client, SockAddr(address), sizeof(address)) == 0);
+      auto const client = ConnectClient(address);
       transport::SocketPlatform::Nonblocking(client);
       return client;
    };

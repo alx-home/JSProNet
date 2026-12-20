@@ -67,7 +67,8 @@ SOFTWARE.
 
 #   include <windows.h>
 #else
-#   include <time.h>
+#   include <ctime>
+#   include <fstream>
 
 #   include <arpa/inet.h>
 #   include <sched.h>
@@ -405,7 +406,7 @@ public:
 
       address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       client_                 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      if (!transport::SocketPlatform::Valid(client_)) {
+      if (client_ == transport::SocketPlatform::INVALID) {
          throw std::runtime_error("socket failed");
       }
 
@@ -929,6 +930,10 @@ SelectPerformanceCpu() noexcept {
    }
 }
 #else
+namespace {
+constexpr int MEASUREMENT_NICE_LEVEL = -5;
+}  // namespace
+
 /**
  * @brief Scheduler capacity of one CPU as sysfs reports it, or -1 when it is not exposed.
  *
@@ -938,20 +943,18 @@ SelectPerformanceCpu() noexcept {
  */
 long
 CpuCapacity(int cpu) noexcept {
-   char path[96]{};
-   std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
-   std::FILE* const file = std::fopen(path, "r");
-   if (!file) {
+   try {
+      std::ifstream file{"/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpu_capacity"};
+      long          value = -1;
+
+      if (!(file >> value)) {
+         value = -1;
+      }
+
+      return value;
+   } catch (...) {
       return -1;
    }
-
-   long value = -1;
-   if (std::fscanf(file, "%ld", &value) != 1) {
-      value = -1;
-   }
-
-   std::fclose(file);
-   return value;
 }
 #endif
 
@@ -1003,7 +1006,7 @@ PinMeasurementThread() noexcept {
 
    // Lowering the nice value usually needs a privilege; when it is refused the thread stays at
    // normal priority, which only costs some preemption noise.
-   static_cast<void>(setpriority(PRIO_PROCESS, 0, -5));
+   static_cast<void>(setpriority(PRIO_PROCESS, 0, MEASUREMENT_NICE_LEVEL));
    return static_cast<std::uint32_t>(chosen);
 #endif
 }

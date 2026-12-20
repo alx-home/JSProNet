@@ -79,6 +79,8 @@ public:
 
    OpenSslTransport(OpenSslTransport const&)            = delete;
    OpenSslTransport& operator=(OpenSslTransport const&) = delete;
+   OpenSslTransport(OpenSslTransport&&)                 = delete;
+   OpenSslTransport& operator=(OpenSslTransport&&)      = delete;
 
    Promise<std::size_t>           Read(std::span<char> buffer) noexcept(false) override;
    Promise<std::string>           ReadString() noexcept(false) override;

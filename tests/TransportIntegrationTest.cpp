@@ -103,8 +103,15 @@ public:
       REQUIRE(getsockname(listener_.value_, SockAddr(address), &length) == 0);
       address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       client_.value_          = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      REQUIRE(transport::SocketPlatform::Valid(client_.value_));
-      REQUIRE(connect(client_.value_, SockAddr(address), sizeof(address)) == 0);
+
+      if (client_.value_ == transport::SocketPlatform::INVALID) {
+         throw std::runtime_error("socket() failed");
+      }
+
+      if (::connect(client_.value_, SockAddr(address), sizeof(address)) != 0) {
+         throw std::runtime_error("connect() failed");
+      }
+
       server_.value_ = transport::SocketPlatform::Accept(listener_.value_);
       REQUIRE(transport::SocketPlatform::Valid(server_.value_));
    }

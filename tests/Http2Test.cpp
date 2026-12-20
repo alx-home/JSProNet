@@ -71,6 +71,7 @@ using ssize_t = SSIZE_T;
 #   include <optional>
 #   include <set>
 #   include <span>
+#   include <stdexcept>
 #   include <string>
 #   include <string_view>
 #   include <utility>
@@ -428,8 +429,15 @@ Connect(transport::Server& server) {
    address.sin_port        = htons(server.Port());
 
    auto const socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-   REQUIRE(transport::SocketPlatform::Valid(socket));
-   REQUIRE(connect(socket, SockAddr(address), sizeof(address)) == 0);
+   if (socket == transport::SocketPlatform::INVALID) {
+      throw std::runtime_error("socket() failed");
+   }
+
+   if (::connect(socket, SockAddr(address), sizeof(address)) != 0) {
+      transport::SocketPlatform::Close(socket);
+      throw std::runtime_error("connect() failed");
+   }
+
    transport::SocketPlatform::Nonblocking(socket);
 
    return socket;
