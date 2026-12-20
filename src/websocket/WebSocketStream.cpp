@@ -232,28 +232,52 @@ WebSocketStream::ReadImpl(std::shared_ptr<WebSocketStream> self) {
          }
       }
 
-      std::string control{};
+      std::string        control{};
+      std::exception_ptr failure{};
       {
          std::scoped_lock lock{self->protocol_mutex_};
-         auto             messages = self->protocol_.Feed(std::span<char const>{input});
-         // The frame type travels with the message: a relay has to forward a binary payload as a
-         // binary frame, and the bytes alone cannot tell it that.
-         auto const& types = self->protocol_.MessageTypes();
-         for (std::size_t i = 0; i < messages.size(); ++i) {
-            self->received_.push_back(
-              IncomingMessage{
-                .data_   = std::move(messages[i]),
-                .binary_ = i < types.size() && types[i],
-              }
-            );
+         try {
+            auto messages = self->protocol_.Feed(std::span<char const>{input});
+            // The frame type travels with the message: a relay has to forward a binary payload
+            // as a binary frame, and the bytes alone cannot tell it that.
+            auto const types = self->protocol_.MessageTypes();
+            for (std::size_t i = 0; i < messages.size(); ++i) {
+               self->received_.push_back(
+                 IncomingMessage{
+                   .data_   = std::move(messages[i]),
+                   .binary_ = i < types.size() && types[i],
+                 }
+               );
+            }
+         } catch (...) {
+            failure = std::current_exception();
          }
 
-         control = self->protocol_.TakeOutput();
+         // Even when feeding failed (oversized message, protocol error) wslay queues the close
+         // frame the peer is owed (for instance 1009 Message Too Big). Take it now so it can be
+         // written before the connection is torn down.
+         try {
+            control = self->protocol_.TakeOutput();
+         } catch (...) {
+            if (!failure) {
+               failure = std::current_exception();
+            }
+         }
       }
 
       input.clear();
       if (!control.empty()) {
-         co_await self->QueueFrame(std::move(control));
+         try {
+            co_await self->QueueFrame(std::move(control));
+         } catch (...) {
+            if (!failure) {
+               failure = std::current_exception();
+            }
+         }
+      }
+
+      if (failure) {
+         std::rethrow_exception(failure);
       }
    }
    auto message = std::move(self->received_.front());

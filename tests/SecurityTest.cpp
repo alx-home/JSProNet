@@ -244,13 +244,25 @@ public:
    RawConnection(RawConnection const&)            = delete;
    RawConnection& operator=(RawConnection const&) = delete;
 
-   void Send(std::string_view data) {
+   /**
+    * @brief Send bytes, returning false if the peer has already closed or reset the connection.
+    *
+    * A server that rejects an oversized message closes the socket while the client is still
+    * sending; on Linux the kernel may answer the remaining writes with RST, so a write failure is
+    * a legitimate outcome of a hostile send and not a test failure.
+    */
+   bool TrySend(std::string_view data) {
       while (!data.empty()) {
          auto const sent = send(socket_, data.data(), static_cast<int>(data.size()), 0);
-         REQUIRE(sent > 0);
+         if (sent <= 0) {
+            return false;
+         }
          data.remove_prefix(static_cast<std::size_t>(sent));
       }
+      return true;
    }
+
+   void Send(std::string_view data) { REQUIRE(TrySend(data)); }
 
    std::string ReadResponse() {
       for (;;) {
@@ -1552,11 +1564,15 @@ TEST_CASE(
    REQUIRE(static_cast<unsigned char>(echo_head[1]) == 4);
    REQUIRE(ws.ReadBytes(4) == "ping");
 
-   // One byte over the listener's ws_message_bytes_ closes the connection without an echo.
+   // One byte over the listener's ws_message_bytes_ closes the connection without an echo. The
+   // server may reset the connection while this write is still in flight (the frame header alone
+   // exceeds the limit, so it does not wait for the remaining megabyte), hence TrySend.
    auto const oversized = MaskedTextFrame(std::string(HardenedLimits().ws_message_bytes_ + 1, 'y'));
-   ws.Send(oversized);
+   static_cast<void>(ws.TrySend(oversized));
    auto const remainder = ws.ReadUntilClosed();
    REQUIRE(remainder.find("yyyy") == std::string::npos);
+   // No payload byte is ever echoed: the only thing that may follow is a close frame (1009).
+   REQUIRE(remainder.find("\x81") == std::string::npos);
 
    // The listener survives the hostile peer.
    RawConnection probe{port};
