@@ -49,9 +49,6 @@ namespace transport {
 #if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
 namespace {
 
-/** @brief Largest decompressed message accepted, matching wslay's receive ceiling. */
-constexpr std::size_t MAX_INFLATED_BYTES = 16 * 1024 * 1024;
-
 /** @brief Tail of a deflated message per RFC 7692 7.2.1, stripped on send and restored on receive.
  */
 constexpr std::array<char, 4> DEFLATE_TAIL{'\x00', '\x00', '\xff', '\xff'};
@@ -61,12 +58,17 @@ constexpr std::array<char, 4> DEFLATE_TAIL{'\x00', '\x00', '\xff', '\xff'};
 
 class WebSocketProtocol::Impl {
 public:
-   /** @brief Create the framing context for the requested role. */
-   explicit Impl(WebSocketProtocol::Role role)
+   /** @brief Create the framing context for the requested role and message ceiling. */
+   explicit Impl(
+     WebSocketProtocol::Role role,
+     std::size_t             max_message_bytes = WebSocketProtocol::DEFAULT_MAX_MESSAGE_BYTES
+   )
 #if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
       : role_{role}
 #endif
-   {
+      , max_message_bytes_{
+          max_message_bytes == 0 ? WebSocketProtocol::DEFAULT_MAX_MESSAGE_BYTES : max_message_bytes
+        } {
       wslay_event_callbacks callbacks{};
       callbacks.recv_callback        = Receive;
       callbacks.send_callback        = Send;
@@ -82,7 +84,7 @@ public:
          );
       }
 
-      wslay_event_config_set_max_recv_msg_length(context_, 16 * 1024 * 1024);
+      wslay_event_config_set_max_recv_msg_length(context_, max_message_bytes_);
    }
 
    /** @brief Free the wslay context. */
@@ -309,7 +311,7 @@ private:
 
          auto const produced = chunk.size() - inflater_.avail_out;
          output.append(reinterpret_cast<char const*>(chunk.data()), produced);
-         if (output.size() > MAX_INFLATED_BYTES) {
+         if (output.size() > max_message_bytes_) {
             throw std::runtime_error("WebSocket decompressed message is too large");
          }
 
@@ -500,6 +502,7 @@ private:
    bool                    deflater_ready_{false};
    bool                    inflater_ready_{false};
 #endif
+   std::size_t              max_message_bytes_{WebSocketProtocol::DEFAULT_MAX_MESSAGE_BYTES};
    wslay_event_context_ptr  context_{};
    std::span<char const>    input_{};
    std::vector<std::string> messages_{};
@@ -513,6 +516,9 @@ WebSocketProtocol::WebSocketProtocol()
 
 WebSocketProtocol::WebSocketProtocol(Role role)
    : impl_(std::make_unique<Impl>(role)) {}
+
+WebSocketProtocol::WebSocketProtocol(Role role, std::size_t max_message_bytes)
+   : impl_(std::make_unique<Impl>(role, max_message_bytes)) {}
 
 WebSocketProtocol::~WebSocketProtocol() = default;
 

@@ -25,6 +25,8 @@ SOFTWARE.
 #include <jspronet/core/SocketPlatform.h>
 #include <jspronet/server/Security.h>
 #include <jspronet/server/Server.h>
+#include <jspronet/websocket/WebSocketProtocol.h>
+#include <jspronet/websocket/WebSocketStream.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -277,7 +279,58 @@ public:
       return ReadResponse();
    }
 
+   /** @brief Read bytes until `marker` is found (inclusive), keeping the remainder buffered. */
+   std::string ReadUntil(std::string_view marker) {
+      for (;;) {
+         auto const found = buffer_.find(marker);
+         if (found != std::string::npos) {
+            auto const end = found + marker.size();
+            auto       out = buffer_.substr(0, end);
+            buffer_.erase(0, end);
+            return out;
+         }
+
+         if (!Fill()) {
+            auto out = std::exchange(buffer_, {});
+            return out;
+         }
+      }
+   }
+
+   /** @brief Read exactly `count` bytes, or what remains before EOF. */
+   std::string ReadBytes(std::size_t count) {
+      while (buffer_.size() < count) {
+         if (!Fill()) {
+            break;
+         }
+      }
+
+      auto const length = std::min(count, buffer_.size());
+      auto       out    = buffer_.substr(0, length);
+      buffer_.erase(0, length);
+      return out;
+   }
+
+   /** @brief Read until the peer closes the connection (or the receive timeout fires). */
+   std::string ReadUntilClosed() {
+      while (Fill()) {
+      }
+
+      return std::exchange(buffer_, {});
+   }
+
 private:
+   bool Fill() {
+      std::array<char, 4096> chunk{};
+      auto const             count = recv(socket_, chunk.data(), static_cast<int>(chunk.size()), 0);
+      if (count <= 0) {
+         return false;
+      }
+
+      buffer_.append(chunk.data(), static_cast<std::size_t>(count));
+      return true;
+   }
+
    NativeSocket socket_{SocketPlatform::INVALID};
    std::string  buffer_{};
 };
@@ -646,10 +699,20 @@ TEST_CASE("The rate limiter is a bounded per-key token bucket", "[security]") {
 TEST_CASE("Client identity honours X-Forwarded-For only from trusted proxies", "[security]") {
    SecurityPolicy proxy{ProxyOptions()};
 
+   // A single trusted proxy appends the client address on the right; a client-supplied prefix
+   // on the left is ignored (right-most hop selected).
    auto const forwarded = proxy.ClientKey(
      MakeRequest(Method::GET, "/", {{"X-Forwarded-For", "203.0.113.7, 198.51.100.1"}}), "127.0.0.1"
    );
-   REQUIRE(forwarded == "203.0.113.7");
+   REQUIRE(forwarded == "198.51.100.1");
+
+   // Spoofed prefix: attacker sets "1.2.3.4" client-side; the proxy appends the real address.
+   REQUIRE(
+     proxy.ClientKey(
+       MakeRequest(Method::GET, "/", {{"X-Forwarded-For", "1.2.3.4, 203.0.113.9"}}), "127.0.0.1"
+     )
+     == "203.0.113.9"
+   );
 
    // A peer that is not the configured proxy cannot choose its identity.
    REQUIRE(
@@ -658,9 +721,58 @@ TEST_CASE("Client identity honours X-Forwarded-For only from trusted proxies", "
      )
      == "203.0.113.9"
    );
+
+   // Non-IP entries are rejected in favour of the peer.
    REQUIRE(
      proxy.ClientKey(
        MakeRequest(Method::GET, "/", {{"X-Forwarded-For", "bad value; drop"}}), "127.0.0.1"
+     )
+     == "127.0.0.1"
+   );
+   REQUIRE(
+     proxy.ClientKey(
+       MakeRequest(Method::GET, "/", {{"X-Forwarded-For", "203.0.113.7"}}), "127.0.0.1"
+     )
+     == "203.0.113.7"
+   );
+
+   // IPv6 clients are aggregated to their /64 so one host cannot rotate addresses to evade limits.
+   REQUIRE(
+     proxy.ClientKey(
+       MakeRequest(Method::GET, "/", {{"X-Forwarded-For", "2001:db8:abcd:1::1"}}), "127.0.0.1"
+     )
+     == "2001:db8:abcd:1::/64"
+   );
+   REQUIRE(
+     proxy.ClientKey(
+       MakeRequest(Method::GET, "/", {{"X-Forwarded-For", "2001:db8:abcd:1:ffff:1:2:3"}}),
+       "127.0.0.1"
+     )
+     == "2001:db8:abcd:1::/64"
+   );
+   // IPv4-mapped IPv6 is reported as the IPv4 address.
+   REQUIRE(
+     proxy.ClientKey(
+       MakeRequest(Method::GET, "/", {{"X-Forwarded-For", "::ffff:203.0.113.7"}}), "127.0.0.1"
+     )
+     == "203.0.113.7"
+   );
+
+   // Two chained trusted proxies: select the hop each appended.
+   SecurityOptions chained_options     = ProxyOptions();
+   chained_options.trusted_proxy_hops_ = 2;
+   SecurityPolicy chained{chained_options};
+   REQUIRE(
+     chained.ClientKey(
+       MakeRequest(Method::GET, "/", {{"X-Forwarded-For", "10.0.0.5, 203.0.113.7, 198.51.100.1"}}),
+       "127.0.0.1"
+     )
+     == "203.0.113.7"
+   );
+   // Not enough entries for the configured hop count: fall back to the peer.
+   REQUIRE(
+     chained.ClientKey(
+       MakeRequest(Method::GET, "/", {{"X-Forwarded-For", "203.0.113.7"}}), "127.0.0.1"
      )
      == "127.0.0.1"
    );
@@ -835,6 +947,169 @@ TEST_CASE("The guard produces hardened refusal statuses and quotas", "[security]
    REQUIRE(other_unauthorized->status_ == Status::UNAUTHORIZED);
 }
 
+TEST_CASE("Secrets can be rotated without dropping the previous one", "[security]") {
+   SecurityPolicy policy{ProxyOptions()};
+   REQUIRE(policy.ActiveSecretCount() == 1);
+   REQUIRE(policy.CheckSecret(PROXY_SECRET));
+
+   auto const new_secret = std::string{"fedcba9876543210-new-secret"};
+   policy.RotateSecret(new_secret);
+   REQUIRE(policy.ActiveSecretCount() == 2);
+   REQUIRE(policy.CheckSecret(new_secret));
+   REQUIRE(policy.CheckSecret(PROXY_SECRET));
+   REQUIRE(policy.GetStats().secrets_rotated_ == 1);
+
+   // A second rotation drops the first previous secret.
+   auto const third = std::string{"0123456789abcdef-third-secret"};
+   policy.RotateSecret(third);
+   REQUIRE(policy.ActiveSecretCount() == 2);
+   REQUIRE(policy.CheckSecret(third));
+   REQUIRE(policy.CheckSecret(new_secret));
+   REQUIRE_FALSE(policy.CheckSecret(PROXY_SECRET));
+
+   // Rotated secrets are accepted on both header and bearer paths.
+   REQUIRE(policy.HasValidSecret(MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", third}})));
+   REQUIRE(policy.HasValidSecret(
+     MakeRequest(Method::GET, "/", {{"Authorization", "Bearer " + new_secret}})
+   ));
+   REQUIRE_FALSE(
+     policy.HasValidSecret(MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", PROXY_SECRET}}))
+   );
+
+   // Too-short secrets are refused and leave the state untouched.
+   REQUIRE_THROWS_AS(policy.RotateSecret("short"), std::invalid_argument);
+   REQUIRE(policy.ActiveSecretCount() == 2);
+   REQUIRE(policy.CheckSecret(third));
+}
+
+TEST_CASE("Bans and automatic banning block clients with 403", "[security]") {
+   SecurityOptions options{};
+   options.exposure_            = Exposure::REVERSE_PROXY;
+   options.allowed_hosts_       = {"vfrnav.example.com"};
+   options.shared_secret_       = PROXY_SECRET;
+   options.port_                = 8080;
+   options.request_burst_       = 100;
+   options.requests_per_second_ = 100;
+   options.auto_ban_threshold_  = 3;
+   options.auto_ban_duration_   = std::chrono::seconds{60};
+   options.auto_ban_window_     = std::chrono::seconds{60};
+   SecurityPolicy policy{options};
+
+   // Manual ban/unban.
+   policy.Ban("198.51.100.5", std::chrono::seconds{30});
+   REQUIRE(policy.IsBanned("198.51.100.5"));
+   REQUIRE(policy.BannedCount() == 1);
+
+   auto const banned = policy.Guard(MakeRequest(Method::GET, "/"), "198.51.100.5", false);
+   REQUIRE(banned.has_value());
+   REQUIRE(banned->status_ == Status::FORBIDDEN);
+   REQUIRE(policy.GetStats().banned_refusals_ == 1);
+
+   policy.Unban("198.51.100.5");
+   REQUIRE_FALSE(policy.IsBanned("198.51.100.5"));
+   auto const after_unban = policy.Guard(MakeRequest(Method::GET, "/"), "198.51.100.5", false);
+   REQUIRE(after_unban.has_value());
+   REQUIRE(after_unban->status_ == Status::UNAUTHORIZED);
+
+   // Automatic ban after repeated authentication failures from one client.
+   for (int i = 0; i < 3; ++i) {
+      auto const refused = policy.Guard(MakeRequest(Method::GET, "/"), "203.0.113.20", false);
+      REQUIRE(refused.has_value());
+      REQUIRE(refused->status_ == Status::UNAUTHORIZED);
+   }
+
+   REQUIRE(policy.IsBanned("203.0.113.20"));
+   auto const auto_banned = policy.Guard(MakeRequest(Method::GET, "/"), "203.0.113.20", false);
+   REQUIRE(auto_banned.has_value());
+   REQUIRE(auto_banned->status_ == Status::FORBIDDEN);
+
+   // A different client is unaffected.
+   auto const other = policy.Guard(MakeRequest(Method::GET, "/"), "203.0.113.21", false);
+   REQUIRE(other.has_value());
+   REQUIRE(other->status_ == Status::UNAUTHORIZED);
+
+   // Stats reflect the decisions.
+   auto const stats = policy.GetStats();
+   REQUIRE(stats.auth_failures_ >= 4);
+   REQUIRE(stats.banned_refusals_ >= 2);
+
+   // Bans expire on the clock.
+   auto const start = SecurityPolicy::Clock::now();
+   policy.Ban("192.0.2.1", std::chrono::seconds{5});
+   REQUIRE(policy.IsBanned("192.0.2.1", start));
+   REQUIRE_FALSE(policy.IsBanned("192.0.2.1", start + std::chrono::seconds{10}));
+}
+
+TEST_CASE("Security options customise headers and session caps", "[security]") {
+   SecurityOptions options{};
+   options.exposure_                = Exposure::REVERSE_PROXY;
+   options.allowed_hosts_           = {"vfrnav.example.com"};
+   options.shared_secret_           = PROXY_SECRET;
+   options.port_                    = 8080;
+   options.content_security_policy_ = "default-src 'none'";
+   options.session_absolute_ttl_    = std::chrono::seconds{60};
+   options.session_ttl_             = std::chrono::seconds{50};
+   SecurityPolicy policy{options};
+
+   auto response = HttpResponse::Text(Status::OK, "ok");
+   policy.Harden(response, "req-1");
+   REQUIRE(HeaderValue(response, "Content-Security-Policy") == "default-src 'none'");
+
+   // Absolute lifetime caps sliding renewal.
+   auto const session = policy.IssueSession();
+   auto const start   = SecurityPolicy::Clock::now();
+   REQUIRE(policy.ValidateSession(session, start));
+   REQUIRE(policy.ValidateSession(session, start + std::chrono::seconds{40}));
+   REQUIRE_FALSE(policy.ValidateSession(session, start + std::chrono::seconds{61}));
+
+   // HSTS is configurable for DIRECT.
+   SecurityOptions direct{};
+   direct.exposure_                  = Exposure::DIRECT;
+   direct.allowed_hosts_             = {"vfrnav.example.com"};
+   direct.shared_secret_             = PROXY_SECRET;
+   direct.port_                      = 8443;
+   direct.tls_                       = std::make_shared<StubTlsEngine>();
+   direct.strict_transport_security_ = "max-age=63072000; includeSubDomains; preload";
+   SecurityPolicy direct_policy{direct};
+   auto           direct_response = HttpResponse::Text(Status::OK, "ok");
+   direct_policy.Harden(direct_response, "req-2");
+   REQUIRE(
+     HeaderValue(direct_response, "Strict-Transport-Security")
+     == "max-age=63072000; includeSubDomains; preload"
+   );
+}
+
+TEST_CASE("Proxy-injected header is only trusted from a trusted proxy", "[security]") {
+   SecurityOptions options = ProxyOptions();
+   SecurityPolicy  policy{options};
+
+   // From the loopback proxy: accepted.
+   REQUIRE(
+     policy
+       .Authorize(
+         MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", PROXY_SECRET}}), "127.0.0.1", false
+       )
+       .allowed_
+   );
+
+   // From a direct peer (backend port exposed by misconfiguration): ignored even if it matches,
+   // so a direct client cannot bypass bearer/query requirements with the proxy header.
+   auto const direct_header = policy.Authorize(
+     MakeRequest(Method::GET, "/", {{"X-JSProNet-Auth", PROXY_SECRET}}), "203.0.113.50", false
+   );
+   REQUIRE_FALSE(direct_header.allowed_);
+   REQUIRE(direct_header.status_ == Status::UNAUTHORIZED);
+
+   // Bearer/query tokens still work from any peer (they are explicit client credentials).
+   REQUIRE(policy
+             .Authorize(
+               MakeRequest(Method::GET, "/", {{"Authorization", "Bearer " + PROXY_SECRET}}),
+               "203.0.113.50",
+               false
+             )
+             .allowed_);
+}
+
 TEST_CASE("Secure configures a hardened listener", "[security]") {
    ServerConfig config{};
 
@@ -919,7 +1194,7 @@ TEST_CASE(
    });
 
    auto const        running = server.Run();
-   ServerGuard const guard{server, running};
+   ServerGuard const guard{.server_ = server, .running_ = running};
    auto const        port = server.Port();
    REQUIRE(port != 0);
 
@@ -1048,7 +1323,7 @@ TEST_CASE(
    });
 
    auto const        running = server.Run();
-   ServerGuard const guard{server, running};
+   ServerGuard const guard{.server_ = server, .running_ = running};
    auto const        port = server.Port();
 
    auto const post = [port](std::string const& request) {
@@ -1101,4 +1376,185 @@ TEST_CASE(
      "Sec-WebSocket-Version: 13\r\n\r\n"
    );
    REQUIRE(StatusCodeOf(no_session) == 401);
+}
+
+namespace {
+
+/** @brief Build one masked client text frame (client-to-server frames must be masked). */
+std::string
+MaskedTextFrame(std::string_view payload) {
+   static constexpr std::array<std::uint8_t, 4> MASK{0x11, 0x22, 0x33, 0x44};
+   std::string                                  frame{};
+   frame.push_back(static_cast<char>(0x81));
+   auto const size = payload.size();
+   if (size <= 125) {
+      frame.push_back(static_cast<char>(0x80u | size));
+   } else if (size <= 0xffff) {
+      frame.push_back(static_cast<char>(0x80u | 126u));
+      frame.push_back(static_cast<char>((size >> 8) & 0xff));
+      frame.push_back(static_cast<char>(size & 0xff));
+   } else {
+      frame.push_back(static_cast<char>(0x80u | 127u));
+      for (int shift = 56; shift >= 0; shift -= 8) {
+         frame.push_back(static_cast<char>((static_cast<std::uint64_t>(size) >> shift) & 0xff));
+      }
+   }
+
+   frame.append(reinterpret_cast<char const*>(MASK.data()), MASK.size());
+   for (std::size_t i = 0; i < size; ++i) {
+      frame.push_back(static_cast<char>(static_cast<unsigned char>(payload[i]) ^ MASK[i % 4]));
+   }
+
+   return frame;
+}
+
+}  // namespace
+
+TEST_CASE("WebSocketProtocol enforces a configured maximum message size", "[security]") {
+   using Role = WebSocketProtocol::Role;
+
+   // Exactly at the limit: accepted.
+   WebSocketProtocol accepting{Role::SERVER, 64};
+   auto const        exact    = MaskedTextFrame(std::string(64, 'a'));
+   auto const        messages = accepting.Feed(std::span<char const>{exact});
+   REQUIRE(messages.size() == 1);
+   REQUIRE(messages[0] == std::string(64, 'a'));
+
+   // One byte over the limit: the peer is told 1009 (message too big) and input stops.
+   WebSocketProtocol rejecting{Role::SERVER, 64};
+   auto const        over = MaskedTextFrame(std::string(65, 'a'));
+   REQUIRE(rejecting.Feed(std::span<char const>{over}).empty());
+   REQUIRE_FALSE(rejecting.WantsInput());
+   auto const close = rejecting.TakeOutput();
+   REQUIRE(close.size() >= 4);
+   REQUIRE(static_cast<unsigned char>(close[0]) == 0x88);
+   REQUIRE(static_cast<unsigned char>(close[2]) == 0x03);
+   REQUIRE(static_cast<unsigned char>(close[3]) == 0xf1);
+
+   // Zero falls back to the default 16 MiB ceiling rather than disabling the limit.
+   WebSocketProtocol fallback{Role::SERVER, 0};
+   REQUIRE(fallback.Feed(std::span<char const>{exact}).size() == 1);
+}
+
+#if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
+TEST_CASE("permessage-deflate inflation is bounded by the message limit", "[security][deflate]") {
+   using Role = WebSocketProtocol::Role;
+
+   WebSocketDeflate const config{
+     .enabled_                    = true,
+     .client_no_context_takeover_ = true,
+     .server_no_context_takeover_ = true,
+   };
+
+   // A small compressed frame that inflates far beyond the server's 256-byte ceiling.
+   WebSocketProtocol client{Role::CLIENT};
+   WebSocketProtocol server{Role::SERVER, 256};
+   client.EnableDeflate(config);
+   server.EnableDeflate(config);
+
+   auto const payload = std::string(4096, 'a');
+   client.QueueText(payload);
+   auto const wire = client.TakeOutput();
+   REQUIRE(wire.size() < 256);  // below the wire limit: only the inflated size trips it
+
+   REQUIRE_THROWS_AS(server.Feed(std::span<char const>{wire}), std::runtime_error);
+
+   // A payload within the limit still round-trips.
+   WebSocketProtocol small_client{Role::CLIENT};
+   WebSocketProtocol small_server{Role::SERVER, 256};
+   small_client.EnableDeflate(config);
+   small_server.EnableDeflate(config);
+   small_client.QueueText(std::string(200, 'b'));
+   auto const received = small_server.Feed(std::span<char const>{small_client.TakeOutput()});
+   REQUIRE(received.size() == 1);
+   REQUIRE(received[0] == std::string(200, 'b'));
+}
+#endif
+
+TEST_CASE(
+  "A hardened listener's WebSocket stream enforces message and output limits",
+  "[security][integration]"
+) {
+   SecurityOptions options{};
+   options.port_ = 0;
+
+   ServerConfig config{};
+   auto const   policy = Secure(config, options);
+   REQUIRE(config.limits_.ws_message_bytes_ == HardenedLimits().ws_message_bytes_);
+
+   auto const server_owner = Server::Create(config);
+   Server&    server       = *server_owner;
+   server.OnRequest([](Server::Request const&) {
+      return HttpResponse::Text(Status::OK, "alive");
+   });
+   server.OnUpgrade([](Server::Request const& request, std::shared_ptr<AsyncSocket> socket) {
+      auto body = [request, socket]() -> Promise<void> {
+         auto stream =
+           co_await WebSocketStream::Accept(socket, request.Raw(), request.ConfiguredLimits());
+
+         // Outgoing message above the listener limit is rejected, not queued.
+         bool oversized_rejected = false;
+         try {
+            co_await stream->WriteText(
+              std::string(request.ConfiguredLimits().ws_message_bytes_ + 1, 'x')
+            );
+         } catch (std::exception const&) {
+            oversized_rejected = true;
+         }
+
+         co_await stream->WriteText(oversized_rejected ? "OUT-REJECTED" : "OUT-ACCEPTED");
+
+         try {
+            while (auto message = co_await stream->Read()) {
+               co_await stream->WriteText(*message);
+            }
+         } catch (std::exception const&) {
+            // An oversized inbound message tears the stream down; that is the intended outcome.
+         }
+      };
+      return Promise<void>{std::move(body)};
+   });
+
+   auto const        running = server.Run();
+   ServerGuard const guard{.server_ = server, .running_ = running};
+   auto const        port = server.Port();
+   REQUIRE(port != 0);
+
+   RawConnection ws{port};
+   ws.Send(
+     "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+     "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+   );
+   auto const handshake = ws.ReadUntil("\r\n\r\n");
+   REQUIRE(handshake.starts_with("HTTP/1.1 101"));
+
+   // First frame: the server reports its oversized write was rejected.
+   auto const control = ws.ReadBytes(2);
+   REQUIRE(control.size() == 2);
+   REQUIRE(static_cast<unsigned char>(control[0]) == 0x81);
+   auto const control_length = static_cast<unsigned char>(control[1]);
+   REQUIRE(control_length == std::string_view{"OUT-REJECTED"}.size());
+   auto const control_payload = ws.ReadBytes(control_length);
+   REQUIRE(control_payload == "OUT-REJECTED");
+
+   // A message inside the limit is echoed.
+   ws.Send(MaskedTextFrame("ping"));
+   auto const echo_head = ws.ReadBytes(2);
+   REQUIRE(echo_head.size() == 2);
+   REQUIRE(static_cast<unsigned char>(echo_head[0]) == 0x81);
+   REQUIRE(static_cast<unsigned char>(echo_head[1]) == 4);
+   REQUIRE(ws.ReadBytes(4) == "ping");
+
+   // One byte over the listener's ws_message_bytes_ closes the connection without an echo.
+   auto const oversized = MaskedTextFrame(std::string(HardenedLimits().ws_message_bytes_ + 1, 'y'));
+   ws.Send(oversized);
+   auto const remainder = ws.ReadUntilClosed();
+   REQUIRE(remainder.find("yyyy") == std::string::npos);
+
+   // The listener survives the hostile peer.
+   RawConnection probe{port};
+   auto const    alive =
+     probe.Request("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+   REQUIRE(StatusCodeOf(alive) == 200);
+   REQUIRE(BodyOf(alive) == "alive");
 }

@@ -79,6 +79,32 @@ jobs:
             --server build-security/security_server \
             --workdir security-stress-report
 
+      - name: Build hardened policy target
+        run: |
+          set -euo pipefail
+          cmake --build build-security --target security_server_secure
+
+      - name: Run hardened policy probes
+        run: |
+          set -euo pipefail
+          SECRET="$(python3 -c 'import os; print(os.urandom(24).hex())')"
+          mkdir -p security-stress-report
+          ./build-security/security_server_secure --port 18081 --secret "$SECRET" --quiet \
+            > security-stress-report/secure-server.out 2> security-stress-report/secure-server.err &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+          for _ in $(seq 1 50); do
+            if grep -q listening security-stress-report/secure-server.out 2>/dev/null; then
+              break
+            fi
+            sleep 0.1
+          done
+          python3 scripts/security_probes_secure.py --port 18081 --secret "$SECRET"
+          if grep -qF "$SECRET" security-stress-report/secure-server.err; then
+            echo "secret leaked into server logs" >&2
+            exit 1
+          fi
+
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

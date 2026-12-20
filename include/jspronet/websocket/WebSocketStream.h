@@ -50,11 +50,23 @@ public:
      std::shared_ptr<AsyncSocket> socket,
      std::string                  input,
      WebSocketProtocol::Role      role    = WebSocketProtocol::Role::SERVER,
-     WebSocketDeflate             deflate = {}
+     WebSocketDeflate             deflate = {},
+     Limits                       limits  = Limits::Default()
    );
-   /** @brief Validate and write the upgrade, keeping already-received frame bytes for Read. */
-   static Promise<std::shared_ptr<WebSocketStream>>
-   Accept(std::shared_ptr<AsyncSocket> socket, HttpRequest request);
+   /**
+    * @brief Validate and write the upgrade, keeping already-received frame bytes for Read.
+    *
+    * @param socket Adopted connection.
+    * @param request Parsed upgrade request.
+    * @param limits Size limits for the stream: `ws_message_bytes_` bounds incoming and outgoing
+    *        messages (including the inflated size after `permessage-deflate`), `ws_output_bytes_`
+    *        bounds the queued plus in-flight output. Defaults to `Limits::Default()`.
+    */
+   static Promise<std::shared_ptr<WebSocketStream>> Accept(
+     std::shared_ptr<AsyncSocket> socket,
+     HttpRequest                  request,
+     Limits                       limits = Limits::Default()
+   );
 
    /**
     * @brief Perform a client WebSocket upgrade over an already-connected socket.
@@ -103,7 +115,7 @@ public:
 private:
    /** @brief Send the opening handshake before exposing the stream to the caller. */
    static Promise<std::shared_ptr<WebSocketStream>>
-   AcceptImpl(std::shared_ptr<AsyncSocket> socket, HttpRequest request);
+   AcceptImpl(std::shared_ptr<AsyncSocket> socket, HttpRequest request, Limits limits);
    static Promise<std::shared_ptr<WebSocketStream>> ConnectImpl(
      std::shared_ptr<AsyncSocket>                     socket,
      std::string                                      host,
@@ -131,6 +143,7 @@ private:
       std::shared_ptr<promise::Reject>        reject_{};
    };
    std::shared_ptr<AsyncSocket> socket_;
+   Limits                       limits_{};
    WebSocketProtocol            protocol_;
    std::mutex                   protocol_mutex_{};
    std::string                  initial_input_;

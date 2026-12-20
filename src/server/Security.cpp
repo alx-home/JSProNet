@@ -35,6 +35,7 @@ SOFTWARE.
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -257,15 +258,49 @@ IsLoopbackOrigin(std::string_view origin) noexcept {
 }
 
 bool
-ValidClientToken(std::string_view candidate) noexcept {
+IsIpLiteral(std::string_view candidate) noexcept {
    if (candidate.empty() || candidate.size() > 64) {
       return false;
    }
 
-   return std::ranges::all_of(candidate, [](char character) {
-      auto const c = static_cast<unsigned char>(character);
-      return std::isalnum(c) != 0 || c == ':' || c == '.' || c == '-' || c == '_' || c == '%';
-   });
+   std::string const text{candidate};
+   in_addr           v4{};
+   if (inet_pton(AF_INET, text.c_str(), &v4) == 1) {
+      return true;
+   }
+
+   in6_addr v6{};
+   return inet_pton(AF_INET6, text.c_str(), &v6) == 1;
+}
+
+/** @brief Aggregate IPv6 clients to their /64 prefix; leave IPv4 addresses untouched. */
+std::string
+NormalizeClientAddress(std::string_view candidate) {
+   std::string const text{candidate};
+   in6_addr          v6{};
+   if (text.find(':') == std::string::npos || inet_pton(AF_INET6, text.c_str(), &v6) != 1) {
+      return text;
+   }
+
+   // IPv4-mapped IPv6 (`::ffff:a.b.c.d`) is reported as the IPv4 address it carries.
+   static constexpr std::array<std::uint8_t, 12> MAPPED_PREFIX{
+     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff
+   };
+   if (std::equal(MAPPED_PREFIX.begin(), MAPPED_PREFIX.end(), std::begin(v6.s6_addr))) {
+      std::array<char, INET_ADDRSTRLEN> text4{};
+      if (inet_ntop(AF_INET, &v6.s6_addr[12], text4.data(), text4.size()) != nullptr) {
+         return text4.data();
+      }
+   }
+
+   std::array<std::uint8_t, 16> masked{};
+   std::copy_n(v6.s6_addr, 8, masked.begin());
+   std::array<char, INET6_ADDRSTRLEN> text6{};
+   if (inet_ntop(AF_INET6, masked.data(), text6.data(), text6.size()) == nullptr) {
+      return text;
+   }
+
+   return std::string{text6.data()} + "/64";
 }
 
 std::string
@@ -672,6 +707,14 @@ SecurityPolicy::SecurityPolicy(SecurityOptions options) noexcept(false) {
       options.session_ttl_ = std::chrono::seconds{12 * 60 * 60};
    }
 
+   if (options.trusted_proxy_hops_ == 0) {
+      options.trusted_proxy_hops_ = 1;
+   }
+
+   if (options.max_banned_clients_ == 0) {
+      options.max_banned_clients_ = 1;
+   }
+
    options_ = std::move(options);
    secret_  = options_.exposure_ == Exposure::LOCAL ? local_token_ : options_.shared_secret_;
 
@@ -699,13 +742,69 @@ SecurityPolicy::SecurityPolicy(SecurityOptions options) noexcept(false) {
 
 bool
 SecurityPolicy::CheckSecret(std::string_view candidate) const noexcept {
-   return !secret_.empty() && ConstantTimeEquals(candidate, secret_);
+   if (candidate.empty()) {
+      return false;
+   }
+
+   try {
+      std::scoped_lock lock{secret_mutex_};
+      bool             matched = !secret_.empty() && ConstantTimeEquals(candidate, secret_);
+      for (auto const& previous : previous_secrets_) {
+         matched = (!previous.empty() && ConstantTimeEquals(candidate, previous)) || matched;
+      }
+
+      return matched;
+   } catch (...) {
+      return false;
+   }
+}
+
+void
+SecurityPolicy::RotateSecret(std::string newSecret) noexcept(false) {
+   if (newSecret.size() < MIN_SECRET_LENGTH) {
+      throw std::invalid_argument(
+        "SecurityPolicy::RotateSecret requires at least " + std::to_string(MIN_SECRET_LENGTH)
+        + " characters"
+      );
+   }
+
+   std::scoped_lock lock{secret_mutex_};
+   if (!secret_.empty()) {
+      if (previous_secrets_.size() >= 1) {
+         previous_secrets_.erase(previous_secrets_.begin());
+      }
+      previous_secrets_.push_back(secret_);
+   }
+
+   secret_ = std::move(newSecret);
+   secrets_rotated_.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::size_t
+SecurityPolicy::ActiveSecretCount() const noexcept {
+   std::scoped_lock lock{secret_mutex_};
+   return 1 + previous_secrets_.size();
+}
+
+bool
+SecurityPolicy::IsTrustedProxy(std::string_view peer) const noexcept {
+   if (peer.empty() || options_.trusted_proxies_.empty()) {
+      return false;
+   }
+
+   return std::ranges::any_of(options_.trusted_proxies_, [peer](std::string const& candidate) {
+      return AsciiIEquals(candidate, peer);
+   });
 }
 
 std::optional<std::string>
-SecurityPolicy::SecretFromRequest(HttpRequest const& request) const {
+SecurityPolicy::SecretFromRequest(HttpRequest const& request, std::string_view peer) const {
+   // In REVERSE_PROXY the proxy-injected header only proves anything when it came from a trusted
+   // proxy; a direct client reaching the loopback listener could otherwise set it itself.
    if (auto const header = request.Get(options_.secret_header_)) {
-      if (!header->empty() && CheckSecret(*header)) {
+      bool const header_allowed =
+        options_.exposure_ != Exposure::REVERSE_PROXY || IsTrustedProxy(peer);
+      if (header_allowed && !header->empty() && CheckSecret(*header)) {
          return std::string{*header};
       }
    }
@@ -728,10 +827,158 @@ SecurityPolicy::SecretFromRequest(HttpRequest const& request) const {
 bool
 SecurityPolicy::HasValidSecret(HttpRequest const& request) const noexcept {
    try {
-      return SecretFromRequest(request).has_value();
+      if (auto const header = request.Get(options_.secret_header_)) {
+         if (!header->empty() && CheckSecret(*header)) {
+            return true;
+         }
+      }
+
+      if (auto const bearer = BearerToken(request)) {
+         if (!bearer->empty() && CheckSecret(*bearer)) {
+            return true;
+         }
+      }
+
+      if (auto const query = QueryValue(request.target_, options_.token_query_param_)) {
+         if (!query->empty() && CheckSecret(*query)) {
+            return true;
+         }
+      }
+
+      return false;
    } catch (...) {
       return false;
    }
+}
+
+void
+SecurityPolicy::Ban(std::string_view client, std::chrono::seconds duration) {
+   if (client.empty() || duration.count() <= 0) {
+      return;
+   }
+
+   auto const       now = Clock::now();
+   std::scoped_lock lock{ban_mutex_};
+   PurgeExpiredBans(now);
+
+   if (bans_.size() >= options_.max_banned_clients_ && !bans_.contains(std::string{client})) {
+      auto oldest = bans_.begin();
+
+      for (auto it = std::next(bans_.begin()); it != bans_.end(); ++it) {
+         if (it->second < oldest->second) {
+            oldest = it;
+         }
+      }
+
+      if (oldest != bans_.end()) {
+         bans_.erase(oldest);
+      }
+   }
+
+   bans_.insert_or_assign(std::string{client}, now + duration);
+   auth_failures_.erase(std::string{client});
+}
+
+void
+SecurityPolicy::Unban(std::string_view client) noexcept {
+   try {
+      std::scoped_lock lock{ban_mutex_};
+
+      bans_.erase(std::string{client});
+      auth_failures_.erase(std::string{client});
+   } catch (...) {
+   }
+}
+
+bool
+SecurityPolicy::IsBanned(std::string_view client) const {
+   return IsBanned(client, Clock::now());
+}
+
+bool
+SecurityPolicy::IsBanned(std::string_view client, Clock::time_point now) const {
+   std::scoped_lock lock{ban_mutex_};
+   auto const       it = bans_.find(std::string{client});
+   if (it == bans_.end()) {
+      return false;
+   }
+
+   if (it->second <= now) {
+      bans_.erase(it);
+      return false;
+   }
+
+   return true;
+}
+
+std::size_t
+SecurityPolicy::BannedCount() const noexcept {
+   try {
+      std::scoped_lock lock{ban_mutex_};
+      return bans_.size();
+   } catch (...) {
+      return 0;
+   }
+}
+
+void
+SecurityPolicy::PurgeExpiredBans(Clock::time_point now) const noexcept {
+   for (auto it = bans_.begin(); it != bans_.end();) {
+      if (it->second <= now) {
+         it = bans_.erase(it);
+      } else {
+         ++it;
+      }
+   }
+
+   for (auto it = auth_failures_.begin(); it != auth_failures_.end();) {
+      if (it->second.window_start_ + options_.auto_ban_window_ <= now) {
+         it = auth_failures_.erase(it);
+      } else {
+         ++it;
+      }
+   }
+}
+
+void
+SecurityPolicy::RecordAuthFailure(std::string_view client) const noexcept {
+   auth_failures_total_.fetch_add(1, std::memory_order_relaxed);
+   if (options_.auto_ban_threshold_ == 0 || client.empty()) {
+      return;
+   }
+
+   try {
+      auto const       now = Clock::now();
+      std::scoped_lock lock{ban_mutex_};
+      PurgeExpiredBans(now);
+
+      auto& window = auth_failures_[std::string{client}];
+      if (window.count_ == 0) {
+         window.window_start_ = now;
+      }
+
+      ++window.count_;
+      if (window.count_ >= options_.auto_ban_threshold_) {
+         // Bans are written directly: `Ban()` takes the same mutex.
+         bans_.insert_or_assign(std::string{client}, now + options_.auto_ban_duration_);
+         auth_failures_.erase(std::string{client});
+      }
+   } catch (...) {
+   }
+}
+
+SecurityPolicy::Stats
+SecurityPolicy::GetStats() const noexcept {
+   Stats stats{};
+   stats.requests_allowed_ = requests_allowed_.load(std::memory_order_relaxed);
+   stats.auth_failures_    = auth_failures_total_.load(std::memory_order_relaxed);
+   stats.origin_refusals_  = origin_refusals_.load(std::memory_order_relaxed);
+   stats.rate_limited_     = rate_limited_.load(std::memory_order_relaxed);
+   stats.banned_refusals_  = banned_refusals_.load(std::memory_order_relaxed);
+   stats.secrets_rotated_  = secrets_rotated_.load(std::memory_order_relaxed);
+   stats.active_sessions_  = SessionCount();
+   stats.banned_clients_   = BannedCount();
+   return stats;
 }
 
 std::string
@@ -741,7 +988,10 @@ SecurityPolicy::IssueSession() const noexcept(false) {
 
    std::scoped_lock lock{session_mutex_};
    for (auto it = sessions_.begin(); it != sessions_.end();) {
-      if (it->second.expires_at_ <= now) {
+      bool const expired =
+        it->second.expires_at_ <= now
+        || (options_.session_absolute_ttl_.count() > 0 && it->second.created_at_ + options_.session_absolute_ttl_ <= now);
+      if (expired) {
          it = sessions_.erase(it);
       } else {
          ++it;
@@ -759,7 +1009,7 @@ SecurityPolicy::IssueSession() const noexcept(false) {
       }
    }
 
-   sessions_.emplace(id, Session{.expires_at_ = now + options_.session_ttl_});
+   sessions_.emplace(id, Session{.expires_at_ = now + options_.session_ttl_, .created_at_ = now});
    return id;
 }
 
@@ -775,31 +1025,28 @@ SecurityPolicy::ValidateSession(std::string_view id, Clock::time_point now) cons
    }
 
    std::scoped_lock lock{session_mutex_};
-   for (auto it = sessions_.begin(); it != sessions_.end(); ++it) {
-      if (ConstantTimeEquals(it->first, id)) {
-         if (it->second.expires_at_ <= now) {
-            sessions_.erase(it);
-            return false;
-         }
-
-         it->second.expires_at_ = now + options_.session_ttl_;
-         return true;
-      }
+   auto const       it = sessions_.find(std::string{id});
+   if (it == sessions_.end()) {
+      return false;
    }
 
-   return false;
+   bool const expired =
+     it->second.expires_at_ <= now
+     || (options_.session_absolute_ttl_.count() > 0 && it->second.created_at_ + options_.session_absolute_ttl_ <= now);
+   if (expired) {
+      sessions_.erase(it);
+      return false;
+   }
+
+   it->second.expires_at_ = now + options_.session_ttl_;
+   return true;
 }
 
 void
 SecurityPolicy::RevokeSession(std::string_view id) noexcept {
    try {
       std::scoped_lock lock{session_mutex_};
-      for (auto it = sessions_.begin(); it != sessions_.end(); ++it) {
-         if (ConstantTimeEquals(it->first, id)) {
-            sessions_.erase(it);
-            return;
-         }
-      }
+      sessions_.erase(std::string{id});
    } catch (...) {
    }
 }
@@ -853,10 +1100,11 @@ SecurityPolicy::Authorize(
   std::string_view   peer,
   bool               upgrade
 ) const noexcept(false) {
-   static_cast<void>(peer);
    Authorization result{};
 
-   auto const header    = request.Get(options_.secret_header_);
+   bool const header_allowed =
+     options_.exposure_ != Exposure::REVERSE_PROXY || IsTrustedProxy(peer);
+   auto const header    = header_allowed ? request.Get(options_.secret_header_) : std::nullopt;
    bool const header_ok = header && !header->empty() && CheckSecret(*header);
    auto const bearer    = BearerToken(request);
    bool const bearer_ok = bearer && !bearer->empty() && CheckSecret(*bearer);
@@ -878,6 +1126,7 @@ SecurityPolicy::Authorize(
    if (upgrade) {
       if (has_origin) {
          if (!OriginAllowed(request)) {
+            origin_refusals_.fetch_add(1, std::memory_order_relaxed);
             result.allowed_ = false;
             result.status_  = Status::FORBIDDEN;
             result.reason_  = "Forbidden origin";
@@ -893,12 +1142,15 @@ SecurityPolicy::Authorize(
 
    if (RequiresSecret()) {
       if (!any_credential_ok) {
+         auth_failures_total_.fetch_add(1, std::memory_order_relaxed);
+         RecordAuthFailure(ClientKey(request, peer));
          result.allowed_ = false;
          result.status_  = Status::UNAUTHORIZED;
          result.reason_  = "Unauthorized";
          return result;
       }
 
+      requests_allowed_.fetch_add(1, std::memory_order_relaxed);
       result.allowed_ = true;
       result.status_  = Status::OK;
       return result;
@@ -913,6 +1165,8 @@ SecurityPolicy::Authorize(
         !has_origin && options_.allow_originless_upgrades_ && !any_presented;
 
       if (!originless_client) {
+         auth_failures_total_.fetch_add(1, std::memory_order_relaxed);
+         RecordAuthFailure(ClientKey(request, peer));
          result.allowed_ = false;
          result.status_  = Status::UNAUTHORIZED;
          result.reason_  = "Unauthorized";
@@ -920,35 +1174,62 @@ SecurityPolicy::Authorize(
       }
    }
 
+   requests_allowed_.fetch_add(1, std::memory_order_relaxed);
    result.allowed_ = true;
    result.status_  = Status::OK;
    return result;
 }
 
 std::string
-SecurityPolicy::ClientKey(HttpRequest const& request, std::string_view peer) const {
-   if (options_.exposure_ == Exposure::REVERSE_PROXY && !options_.trusted_proxies_.empty()) {
-      bool const trusted =
-        !peer.empty()
-        && std::ranges::any_of(options_.trusted_proxies_, [peer](std::string const& candidate) {
-              return AsciiIEquals(candidate, peer);
-           });
+SecurityPolicy::ForwardedClientKey(HttpRequest const& request, std::string_view peer) const {
+   auto const forwarded = request.Get("X-Forwarded-For");
+   if (!forwarded) {
+      return peer.empty() ? std::string{"unknown"} : std::string{peer};
+   }
 
-      if (!trusted) {
-         return peer.empty() ? std::string{"unknown"} : std::string{peer};
+   // Walk from the right: the entries appended by the nearest trusted proxies are the last ones.
+   // A client-supplied prefix sits on the left and is ignored.
+   std::vector<std::string_view> entries{};
+   auto                          remaining = *forwarded;
+   while (!remaining.empty()) {
+      auto const comma = remaining.find(',');
+      auto const entry = Trim(remaining.substr(0, comma));
+      if (!entry.empty()) {
+         entries.push_back(entry);
       }
 
-      if (auto const forwarded = request.Get("X-Forwarded-For")) {
-         auto const first = Trim(forwarded->substr(0, forwarded->find(',')));
-         if (ValidClientToken(first)) {
-            return std::string{first};
-         }
+      if (comma == std::string_view::npos) {
+         break;
       }
 
+      remaining.remove_prefix(comma + 1);
+   }
+
+   auto const hops =
+     options_.trusted_proxy_hops_ == 0 ? std::size_t{1} : options_.trusted_proxy_hops_;
+   if (entries.size() < hops) {
       return peer.empty() ? std::string{"proxy"} : std::string{peer};
    }
 
-   return peer.empty() ? std::string{"unknown"} : std::string{peer};
+   auto const selected = entries[entries.size() - hops];
+   if (!IsIpLiteral(selected)) {
+      return peer.empty() ? std::string{"proxy"} : std::string{peer};
+   }
+
+   return NormalizeClientAddress(selected);
+}
+
+std::string
+SecurityPolicy::ClientKey(HttpRequest const& request, std::string_view peer) const {
+   if (options_.exposure_ == Exposure::REVERSE_PROXY && !options_.trusted_proxies_.empty()) {
+      if (!IsTrustedProxy(peer)) {
+         return peer.empty() ? std::string{"unknown"} : NormalizeClientAddress(peer);
+      }
+
+      return ForwardedClientKey(request, peer);
+   }
+
+   return peer.empty() ? std::string{"unknown"} : NormalizeClientAddress(peer);
 }
 
 SecurityPolicy::RateDecision
@@ -1024,7 +1305,11 @@ SecurityPolicy::Harden(HttpResponse& response, std::string_view request_id, bool
    response.SetHeader("X-Content-Type-Options", "nosniff");
    response.SetHeader("X-Frame-Options", "DENY");
    response.SetHeader("Referrer-Policy", "no-referrer");
-   response.SetHeader("Content-Security-Policy", std::string{CONTENT_SECURITY_POLICY});
+   response.SetHeader(
+     "Content-Security-Policy",
+     options_.content_security_policy_.empty() ? std::string{CONTENT_SECURITY_POLICY}
+                                               : options_.content_security_policy_
+   );
    response.SetHeader("Permissions-Policy", std::string{PERMISSIONS_POLICY_VALUE});
    response.SetHeader("Cross-Origin-Opener-Policy", "same-origin");
    response.SetHeader("Cross-Origin-Resource-Policy", "same-origin");
@@ -1037,8 +1322,8 @@ SecurityPolicy::Harden(HttpResponse& response, std::string_view request_id, bool
       response.SetHeader("X-Request-Id", std::string{request_id});
    }
 
-   if (IsTls()) {
-      response.SetHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+   if (IsTls() && !options_.strict_transport_security_.empty()) {
+      response.SetHeader("Strict-Transport-Security", options_.strict_transport_security_);
    }
 }
 
@@ -1119,8 +1404,19 @@ SecurityPolicy::Guard(HttpRequest const& request, std::string_view peer, bool up
 
    auto const client = ClientKey(request, peer);
 
+   if (IsBanned(client)) {
+      banned_refusals_.fetch_add(1, std::memory_order_relaxed);
+      auto response = HttpResponse::Text(Status::FORBIDDEN, "Forbidden");
+      if (upgrade) {
+         response.SetHeader("Connection", "close");
+      }
+
+      return finalize(std::move(response));
+   }
+
    auto const client_rate = CheckRate(client);
    if (!client_rate.allowed_) {
+      rate_limited_.fetch_add(1, std::memory_order_relaxed);
       auto response = HttpResponse::Text(Status::TOO_MANY_REQUESTS, "Too Many Requests");
       response.SetHeader(
         "Retry-After", std::to_string(std::max<std::uint32_t>(1, client_rate.retry_after_s_))
@@ -1132,6 +1428,7 @@ SecurityPolicy::Guard(HttpRequest const& request, std::string_view peer, bool up
    if (upgrade) {
       auto const upgrade_rate = CheckRate(client + "|upgrade");
       if (!upgrade_rate.allowed_) {
+         rate_limited_.fetch_add(1, std::memory_order_relaxed);
          auto response = HttpResponse::Text(Status::TOO_MANY_REQUESTS, "Too Many Requests");
 
          response.SetHeader(
@@ -1172,7 +1469,8 @@ SecurityPolicy::Filter(HttpRequest const& request, HttpResponse& response, std::
          bool const valid_cookie = existing && ValidateSession(*existing);
 
          if (!valid_cookie) {
-            bool const mint = options_.exposure_ == Exposure::LOCAL || HasValidSecret(request);
+            bool const mint =
+              options_.exposure_ == Exposure::LOCAL || SecretFromRequest(request, peer).has_value();
 
             if (mint) {
                response.SetHeader("Set-Cookie", SessionCookie(IssueSession()));

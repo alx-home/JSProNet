@@ -74,10 +74,22 @@ public:
       CLIENT,
    };
 
+   /** @brief Default largest accepted message, in bytes, when no explicit limit is given. */
+   static constexpr std::size_t DEFAULT_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+
    /** @brief Initialize the WebSocket framing state for a server endpoint. */
    WebSocketProtocol();
    /** @brief Initialize the WebSocket framing state for the given role. */
    explicit WebSocketProtocol(Role role);
+   /**
+    * @brief Initialize the WebSocket framing state with an explicit message ceiling.
+    *
+    * @param role Which side of the connection frames are built for.
+    * @param max_message_bytes Largest accepted incoming message, in bytes, applied to the wire
+    *        payload (wslay receive limit) and to the inflated size after `permessage-deflate`.
+    *        Zero selects `DEFAULT_MAX_MESSAGE_BYTES`.
+    */
+   WebSocketProtocol(Role role, std::size_t max_message_bytes);
    /** @brief Release the wslay context. */
    ~WebSocketProtocol();
    /** @brief Transfer ownership of the wslay context. */

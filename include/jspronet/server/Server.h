@@ -314,7 +314,8 @@ public:
         HttpRequest                     request,
         std::shared_ptr<PlainTransport> transport,
         std::size_t                     body_bytes,
-        std::string                     peer = {}
+        std::string                     peer   = {},
+        struct Limits                   limits = Limits::Default()
       );
 
       /** @brief Parsed request metadata and headers. */
@@ -322,6 +323,14 @@ public:
 
       /** @brief Raw peer address text, e.g. `127.0.0.1`; empty for a synthetic request. */
       [[nodiscard]] std::string_view Peer() const noexcept { return peer_; }
+
+      /**
+       * @brief Size limits configured on the listener that accepted this request.
+       *
+       * Pass them to `WebSocketStream::Accept(socket, request.Raw(), request.ConfiguredLimits())`
+       * so the upgraded stream enforces the same message and output caps as the listener.
+       */
+      [[nodiscard]] Limits const& ConfiguredLimits() const noexcept { return limits_; }
 
       /** @brief Request method. */
       [[nodiscard]] Method Method() const noexcept { return request_.method_; }
@@ -380,6 +389,7 @@ public:
       std::shared_ptr<PlainTransport> transport_;
       std::size_t                     body_bytes_{};
       std::string                     peer_{};
+      Limits                          limits_{};
       bool                            body_consumed_{};
    };
 

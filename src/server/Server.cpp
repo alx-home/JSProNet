@@ -562,9 +562,10 @@ struct Server::State {
          }
       }
 
-      auto response = on_request_
-                        ? on_request_(Server::Request{request, nullptr, 0, std::string{peer}})
-                        : HttpResponse::Text(Status::NOT_FOUND, "Not Found");
+      auto response =
+        on_request_
+          ? on_request_(Server::Request{request, nullptr, 0, std::string{peer}, config_.limits_})
+          : HttpResponse::Text(Status::NOT_FOUND, "Not Found");
 
       if (config_.response_filter_) {
          try {
@@ -616,12 +617,14 @@ Server::Request::Request(
   HttpRequest                     request,
   std::shared_ptr<PlainTransport> transport,
   std::size_t                     body_bytes,
-  std::string                     peer
+  std::string                     peer,
+  struct Limits                   limits
 )
    : request_{std::move(request)}
    , transport_{std::move(transport)}
    , body_bytes_{body_bytes}
-   , peer_{std::move(peer)} {}
+   , peer_{std::move(peer)}
+   , limits_{limits} {}
 
 std::string_view
 Server::Request::Path() const noexcept {
@@ -1116,7 +1119,7 @@ Server::ExchangeStreamingBody(
    }
 
    auto const    request_copy = stream->Headers();
-   Request const wrapped{request_copy, nullptr, 0, peer};
+   Request const wrapped{request_copy, nullptr, 0, peer, state->config_.limits_};
 
    std::optional<TransportError> handler_failure{};
    HttpResponse                  response{};
@@ -1230,7 +1233,7 @@ Server::TryUpgradeStreamingBody(
       }
    }
 
-   Request const wrapped{stream->TakeUpgradeRequest(), nullptr, 0, peer};
+   Request const wrapped{stream->TakeUpgradeRequest(), nullptr, 0, peer, state->config_.limits_};
    co_await state->on_upgrade_(wrapped, socket);
    co_return std::optional<ExchangeOutcome>{ExchangeOutcome{}};
 }
@@ -1328,7 +1331,7 @@ Server::ExchangeUpgradeBody(
       }
    }
 
-   Request const wrapped{request, nullptr, 0, peer};
+   Request const wrapped{request, nullptr, 0, peer, state->config_.limits_};
    co_await state->on_upgrade_(wrapped, socket);
    co_return ExchangeOutcome{};
 }
@@ -1468,8 +1471,9 @@ Server::RespondBody(
          }
       }
 
-      response = state->on_request_ ? state->on_request_(Request{request, nullptr, 0, peer})
-                                    : HttpResponse::Text(Status::NOT_FOUND, "Not Found");
+      response = state->on_request_
+                   ? state->on_request_(Request{request, nullptr, 0, peer, state->config_.limits_})
+                   : HttpResponse::Text(Status::NOT_FOUND, "Not Found");
    } catch (...) {
       response = HttpResponse::Text(Status::INTERNAL_SERVER_ERROR, "Internal Server Error");
    }

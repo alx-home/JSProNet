@@ -508,6 +508,10 @@ if(JSPRONET_BUILD_TESTS)
     # harness it is a long-running binary, not a Catch2 test, so CTest never runs it.
     add_executable(security_server tests/SecurityServer.cpp)
     target_link_libraries(security_server PRIVATE JSProNet)
+    # Same external suite, but the target goes through `transport::Secure` so the hardened policy
+    # layer (reverse-proxy profile) is what the probes exercise.
+    add_executable(security_server_secure tests/SecurityServerSecure.cpp)
+    target_link_libraries(security_server_secure PRIVATE JSProNet)
     # Fault injection wraps libc symbols, which needs GNU ld's `--wrap`: the suite only does real
     # work on Linux. The target is still created everywhere so the source has a compile command in
     # the compilation database - a file with no entry is analysed with guessed flags, and the whole

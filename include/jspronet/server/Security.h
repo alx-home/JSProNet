@@ -32,6 +32,7 @@ SOFTWARE.
 #include <jspronet/http/HttpResponse.h>
 #include <jspronet/server/Server.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -144,6 +145,10 @@ struct SecurityOptions {
    /** @brief Peers whose `X-Forwarded-For` is honoured. Empty defaults to loopback peers in
     *  `REVERSE_PROXY`; never trusted in `DIRECT` or `LOCAL`. */
    std::vector<std::string> trusted_proxies_{};
+   /** @brief Number of trusted proxies that append to `X-Forwarded-For`. The client address is
+    *  selected that many hops from the right, so client-supplied entries on the left are ignored.
+    *  Defaults to 1 (a single reverse proxy). */
+   std::size_t trusted_proxy_hops_{1};
    /** @brief Operator secret. At least 16 characters and required for `REVERSE_PROXY`/`DIRECT`. */
    std::string shared_secret_{};
    /** @brief TLS engine to install. Required (and must report `Secured()`) for `DIRECT`. */
@@ -168,6 +173,21 @@ struct SecurityOptions {
    std::size_t max_rate_limit_clients_{1024};
    /** @brief Session lifetime; slid forward on every use. */
    std::chrono::seconds session_ttl_{12 * 60 * 60};
+   /** @brief Absolute session lifetime, regardless of activity; zero disables the cap. */
+   std::chrono::seconds session_absolute_ttl_{24 * 60 * 60};
+   /** @brief Override for the `Content-Security-Policy` header; empty keeps the safe default. */
+   std::string content_security_policy_{};
+   /** @brief `Strict-Transport-Security` value sent by the `DIRECT` profile. */
+   std::string strict_transport_security_{"max-age=31536000; includeSubDomains"};
+   /** @brief Number of authentication failures within the ban window after which a client is
+    *  auto-banned. Zero disables automatic banning. */
+   std::size_t auto_ban_threshold_{0};
+   /** @brief Duration of an automatic ban. */
+   std::chrono::seconds auto_ban_duration_{15 * 60};
+   /** @brief Window in which authentication failures are counted for auto-banning. */
+   std::chrono::seconds auto_ban_window_{5 * 60};
+   /** @brief Upper bound on tracked banned clients. */
+   std::size_t max_banned_clients_{1024};
    /** @brief Whether the policy emits structured JSON access log lines. */
    bool log_access_{true};
    /** @brief Send `Cache-Control: no-store` on every response. */
@@ -222,11 +242,53 @@ public:
     */
    [[nodiscard]] std::string_view LocalToken() const noexcept { return local_token_; }
 
-   /** @brief Constant-time check against the active secret. */
+   /** @brief Constant-time check against the active secret or any retained previous secret. */
    [[nodiscard]] bool CheckSecret(std::string_view candidate) const noexcept;
 
-   /** @brief Whether the request carries a valid shared secret (header, bearer or query token). */
+   /**
+    * @brief Replace the active secret, keeping the previous one accepted until rotated out.
+    *
+    * At most the current secret plus one previous are accepted, so an operator can roll a proxy
+    * and the backend without dropping in-flight clients. Sessions already issued stay valid.
+    *
+    * @throws std::invalid_argument when `newSecret` is shorter than 16 characters.
+    */
+   void RotateSecret(std::string newSecret) noexcept(false);
+   /** @brief Number of secrets currently accepted (1 normally, 2 right after a rotation). */
+   [[nodiscard]] std::size_t ActiveSecretCount() const noexcept;
+
+   /**
+    * @brief Whether the request carries a valid shared secret (header, bearer or query token).
+    *
+    * Advisory helper: it does not apply the trusted-proxy restriction `Authorize` enforces on the
+    * proxy-injected header. Use `Authorize` for admission decisions.
+    */
    [[nodiscard]] bool HasValidSecret(HttpRequest const& request) const noexcept;
+
+   /** @brief Ban a client key (`ClientKey`) for `duration`. */
+   void Ban(std::string_view client, std::chrono::seconds duration);
+   /** @brief Remove a client ban, if present. */
+   void Unban(std::string_view client) noexcept;
+   /** @brief Whether a client key is currently banned. */
+   [[nodiscard]] bool IsBanned(std::string_view client) const;
+   /** @brief Whether a client key is banned at an explicit time (tests). */
+   [[nodiscard]] bool IsBanned(std::string_view client, Clock::time_point now) const;
+   /** @brief Number of tracked bans. */
+   [[nodiscard]] std::size_t BannedCount() const noexcept;
+
+   /** @brief Security counters for metrics/monitoring. */
+   struct Stats {
+      std::uint64_t requests_allowed_{};
+      std::uint64_t auth_failures_{};
+      std::uint64_t origin_refusals_{};
+      std::uint64_t rate_limited_{};
+      std::uint64_t banned_refusals_{};
+      std::uint64_t secrets_rotated_{};
+      std::size_t   active_sessions_{};
+      std::size_t   banned_clients_{};
+   };
+   /** @brief Snapshot of the security counters. */
+   [[nodiscard]] Stats GetStats() const noexcept;
 
    /** @brief Issue an opaque session identifier (256-bit, hex). */
    [[nodiscard]] std::string IssueSession() const noexcept(false);
@@ -271,8 +333,10 @@ public:
    /**
     * @brief Client identity used for rate limiting and logs.
     *
-    * The first `X-Forwarded-For` entry is used when the peer is in `trusted_proxies_`;
-    * otherwise the peer itself.
+    * When the peer is in `trusted_proxies_`, the client address is taken `trusted_proxy_hops_`
+    * entries from the right of `X-Forwarded-For` (each entry must be an IP literal); otherwise
+    * the peer itself. IPv6 addresses are aggregated to their /64 prefix so a single host cannot
+    * rotate through its address space to evade limits.
     */
    [[nodiscard]] std::string ClientKey(HttpRequest const& request, std::string_view peer) const;
 
@@ -357,6 +421,7 @@ public:
 private:
    struct Session {
       Clock::time_point expires_at_{};
+      Clock::time_point created_at_{};
    };
 
    struct Bucket {
@@ -364,19 +429,42 @@ private:
       Clock::time_point updated_{};
    };
 
-   [[nodiscard]] std::optional<std::string> SecretFromRequest(HttpRequest const& request) const;
+   struct FailureWindow {
+      std::size_t       count_{0};
+      Clock::time_point window_start_{};
+   };
 
-   SecurityOptions                                  options_;
-   std::string                                      secret_;
-   std::string                                      local_token_;
-   std::vector<std::string>                         allowed_origins_;
-   bool                                             explicit_origins_{false};
-   mutable std::mutex                               session_mutex_;
+   [[nodiscard]] std::optional<std::string>
+   SecretFromRequest(HttpRequest const& request, std::string_view peer) const;
+
+   [[nodiscard]] bool IsTrustedProxy(std::string_view peer) const noexcept;
+   [[nodiscard]] std::string
+        ForwardedClientKey(HttpRequest const& request, std::string_view peer) const;
+   void RecordAuthFailure(std::string_view client) const noexcept;
+   void PurgeExpiredBans(Clock::time_point now) const noexcept;
+
+   SecurityOptions                                            options_;
+   std::string                                                secret_;
+   std::vector<std::string>                                   previous_secrets_{};
+   std::string                                                local_token_;
+   std::vector<std::string>                                   allowed_origins_;
+   bool                                                       explicit_origins_{false};
+   mutable std::mutex                                         session_mutex_;
    mutable std::unordered_map<std::string, Session> sessions_;
-   mutable std::mutex                               rate_mutex_;
-   mutable std::unordered_map<std::string, Bucket>  buckets_;
-   mutable std::mutex                               log_mutex_;
-   std::function<void(std::string_view)>            log_sink_{};
+   mutable std::mutex                                         rate_mutex_;
+   mutable std::unordered_map<std::string, Bucket>            buckets_;
+   mutable std::mutex                                         ban_mutex_;
+   mutable std::unordered_map<std::string, Clock::time_point> bans_;
+   mutable std::unordered_map<std::string, FailureWindow>     auth_failures_;
+   mutable std::mutex                                         secret_mutex_;
+   mutable std::mutex                                         log_mutex_;
+   std::function<void(std::string_view)>                      log_sink_{};
+   mutable std::atomic<std::uint64_t>                         requests_allowed_{0};
+   mutable std::atomic<std::uint64_t>                         auth_failures_total_{0};
+   mutable std::atomic<std::uint64_t>                         origin_refusals_{0};
+   mutable std::atomic<std::uint64_t>                         rate_limited_{0};
+   mutable std::atomic<std::uint64_t>                         banned_refusals_{0};
+   mutable std::atomic<std::uint64_t>                         secrets_rotated_{0};
 };
 
 /**

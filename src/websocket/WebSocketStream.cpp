@@ -67,10 +67,12 @@ WebSocketStream::WebSocketStream(
   std::shared_ptr<AsyncSocket> socket,
   std::string                  input,
   WebSocketProtocol::Role      role,
-  WebSocketDeflate             deflate
+  WebSocketDeflate             deflate,
+  Limits                       limits
 )
    : socket_(std::move(socket))
-   , protocol_(role)
+   , limits_(limits)
+   , protocol_(role, limits.ws_message_bytes_)
    , initial_input_(std::move(input)) {
    if (deflate.enabled_) {
       protocol_.EnableDeflate(deflate);
@@ -118,10 +120,9 @@ WebSocketStream::ConnectImpl(
 ) {
 #if defined(JSPRONET_HAS_WS_DEFLATE) && JSPRONET_HAS_WS_DEFLATE
    if (permessage_deflate) {
-      bool const custom =
-        std::any_of(extra_headers.begin(), extra_headers.end(), [](auto const& header) {
-           return SameHeaderName(header.first, "Sec-WebSocket-Extensions");
-        });
+      bool const custom = std::ranges::any_of(extra_headers, [](auto const& header) {
+         return SameHeaderName(header.first, "Sec-WebSocket-Extensions");
+      });
 
       if (!custom) {
          extra_headers.emplace_back("Sec-WebSocket-Extensions", "permessage-deflate");
@@ -166,7 +167,8 @@ WebSocketStream::ConnectImpl(
         std::move(socket),
         std::move(leftover),
         WebSocketProtocol::Role::CLIENT,
-        deflate
+        deflate,
+        limits
       );
       co_return stream;
    } catch (...) {
@@ -177,22 +179,28 @@ WebSocketStream::ConnectImpl(
 }
 
 Promise<std::shared_ptr<WebSocketStream>>
-WebSocketStream::Accept(std::shared_ptr<AsyncSocket> socket, HttpRequest request) {
-   return Promise<std::shared_ptr<WebSocketStream>>{[socket  = std::move(socket),
-                                                     request = std::move(request)]() mutable {
-      return AcceptImpl(std::move(socket), std::move(request));
-   }};
+WebSocketStream::Accept(std::shared_ptr<AsyncSocket> socket, HttpRequest request, Limits limits) {
+   return Promise<std::shared_ptr<WebSocketStream>>{
+     [socket = std::move(socket), request = std::move(request), limits]() mutable {
+        return AcceptImpl(std::move(socket), std::move(request), limits);
+     }
+   };
 }
 
 Promise<std::shared_ptr<WebSocketStream>>
-WebSocketStream::AcceptImpl(std::shared_ptr<AsyncSocket> socket, HttpRequest request) {
+WebSocketStream::AcceptImpl(
+  std::shared_ptr<AsyncSocket> socket,
+  HttpRequest                  request,
+  Limits                       limits
+) {
    auto negotiated = WebSocketHandshake::AcceptWithExtensions(request);
    auto stream     = std::make_shared<WebSocketStream>(
      UpgradeKey{},
      std::move(socket),
      std::move(request.remaining_),
      WebSocketProtocol::Role::SERVER,
-     negotiated.deflate_
+     negotiated.deflate_,
+     limits
    );
 
    co_await stream->socket_->Write(std::move(negotiated.response_));
@@ -261,11 +269,25 @@ WebSocketStream::LastMessageWasBinary() const noexcept {
 
 Promise<void>
 WebSocketStream::WriteText(std::string_view message) {
+   if (limits_.ws_message_bytes_ != 0 && message.size() > limits_.ws_message_bytes_) {
+      auto [promise, _, reject] = Promise<void>::Create();
+
+      (*reject)(std::make_exception_ptr(std::runtime_error("WebSocket message exceeds limit")));
+
+      return std::move(promise);
+   }
+
    std::string frame;
-   {
+   try {
       std::scoped_lock lock{protocol_mutex_};
       protocol_.QueueText(message);
       frame = protocol_.TakeOutput();
+   } catch (...) {
+      auto [promise, _, reject] = Promise<void>::Create();
+
+      (*reject)(std::current_exception());
+
+      return std::move(promise);
    }
 
    return QueueFrame(std::move(frame));
@@ -273,11 +295,25 @@ WebSocketStream::WriteText(std::string_view message) {
 
 Promise<void>
 WebSocketStream::WriteBinary(std::string_view message) {
+   if (limits_.ws_message_bytes_ != 0 && message.size() > limits_.ws_message_bytes_) {
+      auto [promise, _, reject] = Promise<void>::Create();
+
+      (*reject)(std::make_exception_ptr(std::runtime_error("WebSocket message exceeds limit")));
+
+      return std::move(promise);
+   }
+
    std::string frame;
-   {
+   try {
       std::scoped_lock lock{protocol_mutex_};
       protocol_.QueueBinary(message);
       frame = protocol_.TakeOutput();
+   } catch (...) {
+      auto [promise, _, reject] = Promise<void>::Create();
+
+      (*reject)(std::current_exception());
+
+      return std::move(promise);
    }
 
    return QueueFrame(std::move(frame));
@@ -294,13 +330,14 @@ WebSocketStream::QueueFrame(std::string frame) {
    std::exception_ptr failure{};
    bool               start_writing{false};
    {
-      std::scoped_lock      lock{output_mutex_};
-      constexpr std::size_t MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
+      std::scoped_lock lock{output_mutex_};
+      auto const       max_output_bytes =
+        limits_.ws_output_bytes_ == 0 ? std::size_t{2 * 1024 * 1024} : limits_.ws_output_bytes_;
 
       if (stopped_) {
          failure = std::make_exception_ptr(std::runtime_error("WebSocket is stopped"));
       } else if (
-        (frame.size() > MAX_OUTPUT_BYTES) || (output_size_ > (MAX_OUTPUT_BYTES - frame.size()))
+        (frame.size() > max_output_bytes) || (output_size_ > (max_output_bytes - frame.size()))
       ) {
          failure =
            std::make_exception_ptr(std::runtime_error("WebSocket output queue limit exceeded"));
