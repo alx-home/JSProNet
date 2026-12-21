@@ -51,7 +51,7 @@ jobs:
           # gcc-14/g++-14 explicitly: ubuntu-24.04's default g++ is 13, which lacks the C++23
           # deducing-this support JSProCpp (a dependency) relies on. libssl-dev supplies the SHA-1
           # used by the WebSocket handshake on Linux.
-          sudo apt-get update
+          sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update failed (a configured repository is unavailable)"
           sudo apt-get install -y \
             cmake ninja-build gcc-14 g++-14 libssl-dev zlib1g-dev \
             nghttp2-client slowhttptest nikto nmap python3 curl
@@ -237,7 +237,7 @@ jobs:
       - name: Install scanners
         run: |
           set -euo pipefail
-          sudo apt-get update
+          sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update failed (a configured repository is unavailable)"
           sudo apt-get install -y \
             cmake ninja-build gcc-14 g++-14 libssl-dev zlib1g-dev \
             nghttp2-client curl python3 openssl dnsutils nmap unzip

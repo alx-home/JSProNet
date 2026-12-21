@@ -44,7 +44,7 @@
 </p>
 
 <p align="center">
-Wait on sockets with one shared poller, read requests with <code>co_await</code>, answer with <code>HttpResponse</code>, and upgrade to a <code>WebSocketStream</code> — built on llhttp and wslay instead of Boost.
+Wait on sockets through a readiness poller, read requests with <code>co_await</code>, answer with <code>HttpResponse</code>, and upgrade to a <code>WebSocketStream</code> — built on llhttp and wslay instead of Boost.
 </p>
 
 ```cpp
@@ -88,7 +88,7 @@ This library brings that experience to C++ on top of [JSProCpp](https://github.c
 
 - **Promise‑native I/O** (every accept wait, read, write and upgrade is a `Promise` you can `co_await` or chain)
 - **One call to serve** (`Server` owns the listener, the worker pool, keep-alive, deadlines, connection caps and graceful drain)
-- **One poller thread** (`SocketReadiness` waits on every socket with `poll` or `WSAPoll`; your `Pool` runs the continuations)
+- **A dedicated poller** (`SocketReadiness` waits on sockets with `poll`/`WSAPoll` or Linux `epoll`; your `Pool` runs the continuations, and `ServerConfig::pollers_` can shard connections over several pollers)
 - **Small dependencies** ([llhttp](https://github.com/nodejs/llhttp) for HTTP/1.1, [wslay](https://github.com/tatsuhiro-t/wslay) for WebSocket frames, the operating system for SHA‑1 — no Boost; OpenSSL is only linked when the optional TLS backend is enabled, and Windows uses the built-in Schannel provider)
 - **Bounded by default** (runtime-configurable header, body and message size limits, per-phase deadlines, 2 MiB of WebSocket output backpressure)
 - **Typed surface** (`Status`, `Method` and `Header` enums instead of status lines and string comparisons; `ErrorCode` errors you can switch on)
@@ -111,7 +111,7 @@ The promise layer costs little because it does little: a wait that can be satisf
 | Request body streaming | `Server::OnRequest(StreamingRequestHandler)` + `RequestStream`: read fixed-length or chunked uploads chunk by chunk instead of buffering them whole |
 | Routing and query strings | `Router`: method + `/users/:id` / wildcard patterns, path parameters, `405` with `Allow`; `ParseQuery`/`QueryValue` and `Request::Query` percent-decode parameters |
 | Cookies and sessions | `Cookie`/`ParseCookies`/`FindCookie`, `HttpResponse::AddCookie`; `SessionStore` with random 256-bit IDs, expiry, `HttpOnly`/`SameSite` cookies and in-memory data; `SecurityPolicy` sessions use the pluggable `ISessionStore` (default `InMemorySessionStore`) for shared/multi-instance deployments |
-| Built-in TLS backends | `OpenSslTlsEngine` / `OpenSslClientTlsEngine` built when `JSPRONET_TLS` finds OpenSSL; on Windows `SchannelTlsEngine` / `SchannelClientTlsEngine` built with the native Windows Schannel backend (`JSPRONET_SCHANNEL`); all support SNI/ALPN/hostname verification, configurable TLS version and cipher policy, mutual TLS and certificate hot reload (`ReloadTls`); `NullTlsEngine` stays the default |
+| Built-in TLS backends | `OpenSslTlsEngine` / `OpenSslClientTlsEngine` built when `JSPRONET_TLS` finds OpenSSL; on Windows `SchannelTlsEngine` / `SchannelClientTlsEngine` built with the native Windows Schannel backend (`JSPRONET_SCHANNEL`); client engines send SNI, offer ALPN and verify the hostname; server engines support configurable TLS version policy, mutual TLS on OpenSSL, ALPN and certificate hot reload (`ReloadTls`); `NullTlsEngine` stays the default |
 | Security hardening | **`transport::Secure` + `SecurityPolicy`**: `LOCAL` / `REVERSE_PROXY` / `DIRECT` profiles, shared-secret / bearer / query-token / session authentication, constant-time comparisons, origin checks, per-client rate limiting, auto-ban, hardened headers/CSP/HSTS, request IDs, JSON access logs and bootstrap session cookies - see [Security policy and internet exposure](#security-policy-and-internet-exposure) |
 | Rotating access logs | `RotatingLogSink`: size-based rotation and retention for the JSON access log (`log_file_`, `log_max_bytes_`, `log_max_files_`); write failures degrade to `Healthy() == false` without throwing |
 | PROXY protocol | `ServerConfig::proxy_protocol_` reads a HAProxy PROXY protocol v1 header from the load balancer and uses its client address for policy, rate limiting and logs |
@@ -120,11 +120,11 @@ The promise layer costs little because it does little: a wait that can be satisf
 | JSON | Not bundled: parse and serialize bodies with [alx-home/json](https://github.com/alx-home/json), a C++20 typed JSON library with reflection |
 | Promise-based sockets | `AsyncSocket::Read`, `Write`, `Stop`, with one read and one write in flight |
 | Promise runtime | JSProCpp promises with a single control block for a resolver and its handles, inline value storage, an allocation-free condition variable, lazy `CVPromise`/`StatePromise` wait cycles and contended-only mutex waiters |
-| Shared readiness poller | `SocketReadiness::Wait(socket, Event::READ, deadline)`, `Cancel`, `Stop` |
+| Shared readiness poller | `SocketReadiness::Wait(socket, Event::READ[, deadline])`, `Cancel`, `Stop`, and `Retain()` for a lease that outlives the facade |
 | Accept loop | `Acceptor`: backlog draining, `EMFILE` back-off, connection ceiling with 503 shedding |
 | HTTP/1.1 requests | `HttpRequestReader::Read` → `HttpRequest` (typed method, target, version, headers, upgrade flag, leftover bytes) |
 | HTTP responses | `HttpResponse::Text`/`Json`/`Empty`/`Redirect` with a byte-accurate `Content-Length` |
-| WebSocket server streams | `WebSocketStream::Accept`, `Read`, `WriteText`, `Stop`, `Stopped` |
+| WebSocket server streams | `WebSocketStream::Accept`, `Read`, `WriteText`, `WriteBinary`, `Stop`, `Stopped`, with optional `permessage-deflate` |
 | Socket-free protocol pieces | `HttpRequestParser`, `WebSocketHandshake::Accept`, `WebSocketProtocol` |
 | Pluggable transport | `ITransport` / `PlainTransport`, injected per connection through `ITlsEngine` |
 | Observability | `Metrics` counters (always on), `Metrics::Sink`, `LogSink`, injectable `Clock` |
@@ -135,11 +135,11 @@ The promise layer costs little because it does little: a wait that can be satisf
 | HTTP/2 client | **`HttpClient`** / **`Http2ClientConnection`**: multiplexed streams, negotiated via ALPN `h2` or cleartext prior knowledge |
 | WebSocket client | **`WebSocketClient`** / `WebSocketStream::Connect`: `ws://`/`wss://` upgrade, masked client frames, text and binary |
 | HTTP conformance | `HEAD` returns `GET` headers with no body on both protocols; `Expect: 100-continue`; `Date`; request smuggling rejected |
-| I/O backends | `IIoBackend`: portable `poll`/`WSAPoll`, or `epoll` on Linux |
+| I/O backends | `IIoBackend`: portable `poll`/`WSAPoll`, `epoll` on Linux (the default there), and a Windows I/O completion-port transport (`ServerConfig::proactor_threads_`) |
 | TLS seam | `ServerConfig::tls_` (`ITlsEngine`) and `HttpClientConfig::tls_` (`IClientTlsEngine`): null engines by default (no TLS library linked); optional OpenSSL backend, or your own engine |
 | Runtime limits | `Limits`, `Timeouts`, `ConnectionPolicy` - all configurable, no rebuild |
 | Benchmarks | `transport_benchmark`: wall-clock **and** CPU time per operation, calibrated cycles, per-core throughput; README results refreshed on every push by the [Benchmark workflow](.github/workflows/benchmark.yml) |
-| Platforms | Windows (Winsock 2, `WSAPoll`, BCrypt) and Linux (`poll`, OpenSSL libcrypto); server listens on IPv4, client dials IPv4/IPv6 |
+| Platforms | Windows (Winsock 2, `WSAPoll`/IOCP, BCrypt/Schannel) and Linux (`poll`/`epoll`, OpenSSL libcrypto); the server listens on IPv4 or IPv6 literals, the client dials IPv4 and IPv6 |
 
 ## Contents
 
@@ -251,8 +251,10 @@ target_link_libraries(your_target PRIVATE alx-home::jspronet)
 
 - `JSPRONET_BUILD_TESTS` builds the Catch2 tests. It exists only when `JSProNet` is the top-level project, where it defaults to `BUILD_TESTING` (`ON` unless you turn it off). As a subproject, the tests are not built unless you set it to `ON`.
 - `JSPRONET_BUILD_EXAMPLES` (default `OFF`) builds the targets under [examples/](examples/README.md) (`jspronet_example_rest_api` and `jspronet_example_websocket_client`). The examples follow the same clang-tidy/clangd settings as the library when those checks are enabled.
-- `JSPRONET_CLANG_TIDY` (default `ON`) runs `clang-tidy` on every JSProNet translation unit as part of the normal compilation, through CMake's `CXX_CLANG_TIDY` target property and the repository's `.clang-tidy`; fetched dependencies are not linted. If no `clang-tidy` executable is found, configure prints a warning and skips it. `JSPRONET_CLANG_TIDY_EXECUTABLE` overrides the auto-detected binary (searched as `clang-tidy`, `clang-tidy-22` … `clang-tidy-18`). `JSPRONET_CLANG_TIDY_STRICT=ON` makes findings fail the build; it defaults to `ON`. The GitHub test workflows install `clang-tidy` and compile with the option enabled.
-- `JSPRONET_COMPRESSION` (`none`/`zlib`/`zlib-ng`), `JSPRONET_BROTLI` and `JSPRONET_HTTP2` add content coding and HTTP/2 (over TLS through ALPN `h2` and cleartext `h2c`); see [Compression](#compression) and [HTTP/2](#http2).
+- `JSPRONET_CLANG_TIDY` (default `ON`) runs `clang-tidy` on every JSProNet translation unit as part of the normal compilation, through CMake's `CXX_CLANG_TIDY` target property and the repository's `.clang-tidy`; fetched dependencies are not linted. Only LLVM 22 or newer is accepted (older binaries are treated as unavailable and disable the check). If no `clang-tidy` executable is found, configure prints a warning and skips it. `JSPRONET_CLANG_TIDY_EXECUTABLE` overrides the auto-detected binary (searched as `clang-tidy-22`, then `clang-tidy`). `JSPRONET_CLANG_TIDY_STRICT=ON` makes findings fail the build; it defaults to `ON`. The GitHub test workflows install `clang-tidy` and compile with the option enabled.
+- `JSPRONET_CLANGD` (default `ON`) runs `clangd --check` on every JSProNet translation unit as a build dependency, so editor diagnostics fail the build the same way `clang-tidy` findings do. It needs LLVM 22 or newer and a Ninja or Makefiles generator (for `compile_commands.json`); `JSPRONET_CLANGD_EXECUTABLE` overrides the auto-detected binary.
+- `JSPRONET_COMPRESSION` (`none`/`zlib`/`zlib-ng`), `JSPRONET_BROTLI`, `JSPRONET_WS_DEFLATE` (default `ON`) and `JSPRONET_HTTP2` control content coding, WebSocket `permessage-deflate` and HTTP/2 (over TLS through ALPN `h2` and cleartext `h2c`); see [Compression](#compression) and [HTTP/2](#http2).
+- `JSPRONET_TLS` (default `ON`, OpenSSL when found) and `JSPRONET_SCHANNEL` (default `ON` on Windows) enable the built-in TLS backends; see [Built-in TLS](#built-in-tls-openssl-and-schannel).
 - `JSPROCPP_FETCH_BUILD_TOOLS`, `JSPROCPP_BUILD_TOOLS_GIT_REPOSITORY`, `JSPROCPP_BUILD_TOOLS_GIT_TAG`, `JSPROCPP_FETCH_CPP_UTILS`, `JSPROCPP_CPP_UTILS_GIT_REPOSITORY` and `JSPROCPP_CPP_UTILS_GIT_TAG` apply when `JSProNet` fetches JSProCpp (see the [JSProCpp README](https://github.com/alx-home/JSProCpp#useful-cache-variables)).
 - CMake's `FETCHCONTENT_SOURCE_DIR_<NAME>` variables point a dependency at a local checkout for offline or mirrored builds: `JSPROCPP`, `LLHTTP`, `WSLAY`, `NGHTTP2` and `CATCH2`, plus JSProCpp's `ALX_HOME_BUILD_TOOLS` and `ALX_HOME_CPP_UTILS`. For the standalone [examples/](examples/README.md) build, add `JSPRONET` and `JSON` (alx-home/json's own dependency names are `BUILD_TOOLS` and `CPP_UTILS`). A local llhttp checkout needs the release layout (a `release/*` branch, which contains the generated C sources).
 
@@ -341,10 +343,23 @@ running.WaitDone();                     // or co_await it from a coroutine
 | `port_` | `8080` | Listen port; `0` picks an ephemeral one, readable through `server->Port()` |
 | `threads_` | `4` | Handler threads. Rounded up to the nearest supported size (1, 2, 4, 8, 16); accepting runs on its own thread regardless |
 | `proactor_threads_` | `0` | Windows only: replace the poller with an I/O completion port using this many threads. `0` keeps the reactor |
+| `listen_address_` | `"127.0.0.1"` | IPv4 or IPv6 literal the listener binds to; `0.0.0.0` opens every IPv4 interface, `::` is dual-stack where the OS supports it |
+| `pollers_` | `1` | Number of poller threads, each with its own `SocketReadiness`; connections are assigned round-robin |
 | `limits_` | `Limits::Default()` | Header, body, trailer, WebSocket and read-buffer sizes |
 | `timeouts_` | `Timeouts::Default()` | Request-header, body, write-stall, idle and total deadlines |
-| `policy_` | `ConnectionPolicy::Default()` | Connection ceiling, per-peer cap, accept back-off, 503 shedding |
-| `keep_alive_` | `true` | Reuse a connection when the peer allows it |
+| `policy_` | `ConnectionPolicy::Default()` | Connection ceiling, per-peer cap, accept back-off/initial back-off, 503 shedding, pending-refusal cap and its `keep_alive_` flag |
+| `keep_alive_` | `true` | Reuse an HTTP/1.1 connection when the peer allows it |
+| `tls_` | `MakeNullTlsEngine()` | TLS engine for accepted connections; null means plain TCP |
+| `metrics_` | `make_shared<Metrics>()` | Counters shared with every poller and session |
+| `clock_` | `MakeSystemClock()` | Time source for every deadline and readiness wait |
+| `log_` | null | Optional `LogSink` for library diagnostics; see [Observability](#observability) |
+| `access_log_` | null | Per-exchange callback with status, bytes, keep-alive and peer |
+| `request_guard_`, `response_filter_` | null | Admission and response hooks installed by `transport::Secure` |
+| `compression_` | `CompressionPolicy::Default()` | Response content coding |
+| `http2_` | `true` | With `JSPRONET_HTTP2=ON`: accept cleartext `h2c` prior knowledge alongside HTTP/1.1; `Secure` sets it to `false` |
+| `proxy_protocol_` | `false` | Require a HAProxy PROXY protocol v1 header on every admitted connection |
+| `max_in_flight_requests_` | `0` | Maximum concurrent handler executions; `0` is unlimited, excess work gets `503` with `Retry-After: 1` |
+| `allowed_hosts_`, `allowed_origins_`, `require_same_origin_` | empty / empty / `true` | `Host` allow-list and WebSocket `Origin` enforcement |
 
 `Request` exposes the parsed request rather than the raw struct, with case-insensitive header lookup:
 

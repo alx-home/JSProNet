@@ -101,7 +101,7 @@ jobs:
       - name: Install build tools
         run: |
           set -euo pipefail
-          sudo apt-get update
+          sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update failed (a configured repository is unavailable)"
           sudo apt-get install -y cmake ninja-build clang libssl-dev
 
       - name: Configure with fuzzers
@@ -184,7 +184,7 @@ jobs:
       - name: Install build tools
         run: |
           set -euo pipefail
-          sudo apt-get update
+          sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update failed (a configured repository is unavailable)"
           sudo apt-get install -y cmake ninja-build clang libssl-dev
 
       - name: Configure
@@ -301,7 +301,7 @@ jobs:
       - name: Install build tools
         run: |
           set -euo pipefail
-          sudo apt-get update
+          sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update failed (a configured repository is unavailable)"
           sudo apt-get install -y cmake ninja-build clang libssl-dev
 
       - name: Configure with ASan and UBSan

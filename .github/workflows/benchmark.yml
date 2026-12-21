@@ -48,7 +48,7 @@ jobs:
       - name: Install build tools
         run: |
           set -euo pipefail
-          sudo apt-get update
+          sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update failed (a configured repository is unavailable)"
           sudo apt-get install -y cmake ninja-build gcc-14 g++-14 libssl-dev zlib1g-dev python3
 
       - name: Configure Release

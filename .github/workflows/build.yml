@@ -40,7 +40,7 @@ jobs:
           # source. Compression is enabled so the coverage run measures `Compression.cpp` for real:
           # with no coder compiled in, negotiation and application code is unreachable and the
           # SonarQube new-code coverage drops by about six points on those lines alone.
-          sudo apt-get update
+          sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update failed (a configured repository is unavailable)"
           sudo apt-get install -y cmake ninja-build gcc-14 g++-14 libssl-dev zlib1g-dev curl gnupg
           # Ubuntu 24.04's `clang-tidy` package is 18.x, which lacks options used by `.clang-tidy`
           # (`bugprone-chained-comparison.IgnoreMacros`, `AllowedIdentifiers`) and therefore reports
@@ -50,7 +50,7 @@ jobs:
             sudo gpg --dearmor --yes -o /etc/apt/trusted.gpg.d/apt.llvm.org.gpg
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" |
             sudo tee /etc/apt/sources.list.d/llvm-22.list > /dev/null
-          sudo apt-get update
+          sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update failed (a configured repository is unavailable)"
           sudo apt-get install -y clang-tidy-22 clangd-22
 
       - name: Configure Debug with coverage
@@ -109,7 +109,7 @@ jobs:
       - name: Install test and coverage tools
         run: |
           set -euo pipefail
-          sudo apt-get update
+          sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update failed (a configured repository is unavailable)"
           sudo apt-get install -y cmake gcc-14
           python3 -m venv .venv
           source .venv/bin/activate
@@ -224,7 +224,7 @@ jobs:
       - name: Install build tools
         run: |
           set -euo pipefail
-          sudo apt-get update
+          sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update failed (a configured repository is unavailable)"
           sudo apt-get install -y cmake ninja-build gcc-14 g++-14 libssl-dev
 
       - name: Configure Release
@@ -277,7 +277,7 @@ jobs:
       - name: Install build tools
         run: |
           set -euo pipefail
-          sudo apt-get update
+          sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update failed (a configured repository is unavailable)"
           sudo apt-get install -y cmake ninja-build clang-20 libssl-dev
 
       - name: Configure Release
@@ -332,7 +332,7 @@ jobs:
       - name: Install build tools
         run: |
           set -euo pipefail
-          sudo apt-get update
+          sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update failed (a configured repository is unavailable)"
           sudo apt-get install -y cmake ninja-build gcc-14 g++-14 libssl-dev zlib1g-dev
 
       - name: Configure with compression and HTTP/2
@@ -381,7 +381,7 @@ jobs:
       - name: Install build tools
         run: |
           set -euo pipefail
-          sudo apt-get update
+          sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update failed (a configured repository is unavailable)"
           sudo apt-get install -y cmake ninja-build gcc-14 g++-14 libssl-dev
 
       - name: Relax ASLR for ThreadSanitizer
