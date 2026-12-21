@@ -1,5 +1,5 @@
 {
-  "commit": "c318143f008bb036dfe4d80e2637f999b5f3c884",
+  "commit": "40554b5951e288fbfb6fa1b3e9314648b310f0f5",
   "metrics": {
     "AsyncSocket read, data already buffered": {
       "cpu_ns": 6953.3,
@@ -173,6 +173,6 @@
   "runner": "GitHub Actions ubuntu-24.04 (GCC 14, Release)",
   "socket_tolerance_percent": 35.0,
   "tolerance_percent": 20.0,
-  "updated_at": "2026-12-21T01:27:19Z",
+  "updated_at": "2026-12-21T13:03:15Z",
   "version": 1
 }
