@@ -81,7 +81,7 @@ int main() {
 
 ## Why this library exists
 
-Boost.Asio and Boost.Beast can do almost anything, but they are large, and combining their executors and strands with your own threads makes multithreaded code and clean shutdown hard to get right.  
+Boost.Asio and Boost.Beast can do almost anything, but they are large, and combining their executors and strands with your own threads makes multithreaded code and clean shutdown hard to get right.
 JavaScript servers, on the other hand, read like a story: await a request, write a response, await the next message.
 
 This library brings that experience to C++ on top of [JSProCpp](https://github.com/alx-home/JSProCpp) promises:
@@ -89,7 +89,7 @@ This library brings that experience to C++ on top of [JSProCpp](https://github.c
 - **Promise‑native I/O** (every accept wait, read, write and upgrade is a `Promise` you can `co_await` or chain)
 - **One call to serve** (`Server` owns the listener, the worker pool, keep-alive, deadlines, connection caps and graceful drain)
 - **A dedicated poller** (`SocketReadiness` waits on sockets with `poll`/`WSAPoll` or Linux `epoll`; your `Pool` runs the continuations, and `ServerConfig::pollers_` can shard connections over several pollers)
-- **Small dependencies** ([llhttp](https://github.com/nodejs/llhttp) for HTTP/1.1, [wslay](https://github.com/tatsuhiro-t/wslay) for WebSocket frames, the operating system for SHA‑1 — no Boost; OpenSSL is only linked when the optional TLS backend is enabled, and Windows uses the built-in Schannel provider)
+- **Small dependencies** ([llhttp](https://github.com/nodejs/llhttp) for HTTP/1.1, [wslay](https://github.com/tatsuhiro-t/wslay) for WebSocket frames, BCrypt on Windows or OpenSSL libcrypto on Linux for SHA‑1 — no Boost; OpenSSL `libssl` and Brotli are only linked when the optional TLS backend or coder is enabled and found, zlib for response or WebSocket compression, nghttp2 for HTTP/2, and Windows uses the built-in Schannel provider)
 - **Bounded by default** (runtime-configurable header, body and message size limits, per-phase deadlines, 2 MiB of WebSocket output backpressure)
 - **Typed surface** (`Status`, `Method` and `Header` enums instead of status lines and string comparisons; `ErrorCode` errors you can switch on)
 - **Customizable by design** (an `ITransport` seam: TLS, a test double, or an in-memory pipe is a class you write, not a build flag)
@@ -127,7 +127,7 @@ The promise layer costs little because it does little: a wait that can be satisf
 | WebSocket server streams | `WebSocketStream::Accept`, `Read`, `WriteText`, `WriteBinary`, `Stop`, `Stopped`, with optional `permessage-deflate` |
 | Socket-free protocol pieces | `HttpRequestParser`, `WebSocketHandshake::Accept`, `WebSocketProtocol` |
 | Pluggable transport | `ITransport` / `PlainTransport`, injected per connection through `ITlsEngine` |
-| Observability | `Metrics` counters (always on when configured), `Metrics::Sink`, `LogSink`, injectable `Clock` |
+| Observability | `Metrics` counters, `Metrics::Sink`, `LogSink`, injectable `Clock` (see [Observability](#observability) for which counters are maintained) |
 | Content coding | `CompressionPolicy`: gzip (zlib or zlib-ng) and optional brotli, RFC 9110 negotiation, `Vary` |
 | Static files | `StaticFiles`: MIME by extension, embedded or mapped resources, mount prefix, SPA fallback, `Cache-Control` |
 | HTTP/2 | `JSPRONET_HTTP2`: HTTP/2 through nghttp2 over TLS (ALPN `h2`) and cleartext `h2c` on the same port as HTTP/1.1, multiplexed streams |
@@ -136,7 +136,7 @@ The promise layer costs little because it does little: a wait that can be satisf
 | WebSocket client | **`WebSocketClient`** / `WebSocketStream::Connect`: `ws://`/`wss://` upgrade, masked client frames, text and binary, optional `permessage-deflate` |
 | HTTP conformance | `HEAD` returns `GET` headers with no body on both protocols; `Expect: 100-continue`; generated `Date` on non-1xx responses; request smuggling rejected |
 | I/O backends | `IIoBackend`: portable `poll`/`WSAPoll`, `epoll` on Linux (the default there), and a Windows I/O completion-port transport (`ServerConfig::proactor_threads_`) |
-| TLS seam | `ServerConfig::tls_` (`ITlsEngine`) and `HttpClientConfig::tls_` (`IClientTlsEngine`): null engines by default (no TLS library linked); optional OpenSSL backend, or your own engine |
+| TLS seam | `ServerConfig::tls_` (`ITlsEngine`) and `HttpClientConfig::tls_` (`IClientTlsEngine`): null engines by default (no connection is secured); optional OpenSSL/Schannel backends when built, or your own engine |
 | Runtime limits | `Limits`, `Timeouts`, `ConnectionPolicy` - all configurable, no rebuild |
 | Benchmarks | `transport_benchmark`: wall-clock **and** CPU time per operation, calibrated cycles, per-core throughput; README results refreshed on every push by the [Benchmark workflow](.github/workflows/benchmark.yml) |
 | Platforms | Windows (Winsock 2, `WSAPoll`/IOCP, BCrypt/Schannel) and Linux (`poll`/`epoll`, OpenSSL libcrypto); the server listens on IPv4 or IPv6 literals, the client dials IPv4 and IPv6 |
@@ -181,7 +181,7 @@ Every asynchronous call returns a JSProCpp `Promise`, and completions run on the
 | Type | Thread safety |
 | --- | --- |
 | `SocketReadiness` | `Wait`, `Cancel` and `Stop` from any thread. Waits complete on a pool worker. |
-| `AsyncSocket` | `Read`, `Write` and `Stop` from any thread. One `Read` and one `Write` may be in flight at the same time; a second concurrent call of the same kind rejects with `std::logic_error`. |
+| `AsyncSocket` | `Read`, `Write`, `WriteMany` and `Stop` from any thread. One `Read` and one `Write` may be in flight at the same time; a second concurrent call of the same direction fails with `std::logic_error` (`A socket operation is already in progress`) when the operation starts. |
 | `HttpRequestReader` | Keeps no state between calls. While it runs, it is the socket's reader. |
 | `WebSocketStream` | `WriteText`, `Stop` and `Stopped` from any thread. `Read` is not guarded: keep a single reader. |
 | `HttpRequestParser`, `WebSocketProtocol` | Not synchronized: one instance per connection, with calls serialized by its owner (`WebSocketStream` does this for you). |
@@ -761,8 +761,8 @@ std::uint16_t BoundPort(transport::NativeSocket listener) {
 
 - `Read()` resolves with the bytes available, up to 16 KiB per call, or with an empty string at EOF.
 - `Write(bytes)` resolves once every byte is sent. On Linux, sends use `MSG_NOSIGNAL`, so a closed peer is an error rather than a `SIGPIPE`.
-- One `Read` and one `Write` may be in flight at the same time. A second concurrent call of the same kind rejects with `A socket operation is already in progress`.
-- `Stop()` cancels pending waits and makes later calls reject with `Socket is stopped`. The handle is closed when the last `std::shared_ptr` is released.
+- One `Read` and one `Write` may be in flight at the same time. Starting a second concurrent call of the same direction fails with `std::logic_error` (`A socket operation is already in progress`); the error is thrown when the operation task runs, so `co_await` and promise continuations observe it as an exception.
+- `Stop()` cancels pending waits and makes later calls fail with `Socket is stopped` (a `TransportError` with `ErrorCode::STOPPED` from the transport, or the plain `std::runtime_error` from the socket's operation guard). The handle is closed when the last `std::shared_ptr` is released.
 
 ```cpp
 #include <jspronet/core/AsyncSocket.h>
@@ -1024,6 +1024,8 @@ received: Hello
 reply frame: 12 bytes
 ```
 
+The request is 152 bytes and the masked frame is the remaining 11; the echoed `Hello back` text frame is 2 header bytes plus 10 payload bytes.
+
 - `HttpRequestParser::Feed` returns how many bytes belong to the request; the rest is for the next request or protocol. Feed bytes as they arrive until `Complete()` is true. `Request()` throws `std::logic_error` before that, and so does feeding a complete parser.
 - Pass a `std::string` or a `std::string_view`: a string literal converts to a span that includes its terminating NUL byte.
 - `WebSocketHandshake::Accept(request)` returns the `101` response or throws `std::runtime_error` (more precisely a `TransportError` for an invalid request, whose `what()` is the message). It needs an HTTP/1.1 `GET` with one non-empty `Host`, `Upgrade: websocket`, `Connection: Upgrade`, `Sec-WebSocket-Version: 13` and a valid `Sec-WebSocket-Key` (Base64 of 16 bytes), no duplicates of the single-valued headers. Header names and tokens are case-insensitive. `AcceptWithExtensions(request)` additionally negotiates `permessage-deflate` when compiled in and returns `{response_, deflate_}`; `BuildClientRequest` generates a key and request, and `ValidateClientResponse` checks a server's `101`.
@@ -1216,7 +1218,7 @@ Errors arrive as promise rejections, except where the table says *throws*. `Tran
 | `Socket readiness wait timed out` | `TransportError`, `TIMEOUT` | A readiness wait reached its deadline |
 | `socket readiness poll: ...`, `socket readiness wake receive: ...` | `std::system_error` | `poll`/`epoll_wait` failed, or the poller could not drain its wake socket; pending and later waits receive the failure and the poller stops |
 | `Socket is stopped` | `TransportError`, `STOPPED` (in transport I/O); plain `std::runtime_error` from `AsyncSocket`'s operation guard | Calling `Read`/`Write`/`WriteMany` after `AsyncSocket::Stop`, or a transport operation that was stopped. `TransportError` derives from `std::runtime_error`, so catching that still works |
-| `A socket operation is already in progress` | `std::logic_error`, thrown | A second concurrent `Read`/`Write`/`WriteMany` of the same direction on one socket |
+| `A socket operation is already in progress` | `std::logic_error` thrown when the operation runs | A second concurrent `Read`/`Write`/`WriteMany` of the same direction on one socket; `co_await` on its promise rethrows it |
 | `socket receive: ...`, `socket send: ...` | `std::system_error` | The operating system reported a socket error on the plain transport |
 | `Read exceeded its deadline` | `TransportError`, `TIMEOUT` | A plain, IOCP or TLS read's armed deadline has passed |
 | `Socket operation exceeded its deadline` | `TransportError`, `TIMEOUT` | An IOCP operation was aborted by its timer |
@@ -1232,8 +1234,9 @@ Errors arrive as promise rejections, except where the table says *throws*. `Tran
 | `HTTP request is already complete` | `std::logic_error` | `HttpRequestParser::Feed` *throws* it after completion |
 | `Invalid HTTP response header` | `std::invalid_argument` | `HttpResponse::Serialize` *throws* it for an invalid header name/value (empty name, `:` in a name, CR/LF) |
 | `Invalid HTTP reason phrase` | `std::invalid_argument` | `HttpResponse::Serialize` *throws* it when `status_text_` contains CR or LF |
-| `WebSocket upgrade requires HTTP/1.1 GET`, `Incomplete WebSocket upgrade` | `TransportError`, `INVALID_UPGRADE` (a `std::runtime_error`) | Handshake with another method/version, or missing `Host`, `Upgrade: websocket`, `Connection: Upgrade`, version or key |
-| `Invalid WebSocket Host header`, `Invalid WebSocket version`, `Invalid WebSocket key` | `TransportError`, `INVALID_UPGRADE` | Empty/repeated `Host`, version other than 13 or repeated, key that is not Base64 of 16 bytes or repeated |
+| `WebSocket upgrade requires HTTP/1.1 GET` | `TransportError`, `INVALID_UPGRADE` | Server handshake with another method or version |
+| `Incomplete WebSocket upgrade` | `std::runtime_error`, thrown | Server handshake missing `Host`, `Upgrade: websocket`, `Connection: Upgrade`, version or key |
+| `Invalid WebSocket Host header`, `Invalid WebSocket version`, `Invalid WebSocket key` | `std::runtime_error`, thrown | Server handshake with an empty/repeated `Host`, version other than 13 or repeated, key that is not Base64 of 16 bytes or repeated. The client request builder/validator report `TransportError` with `INVALID_UPGRADE` (`Invalid WebSocket Host`, `Invalid WebSocket target`, `Invalid WebSocket request header`, `WebSocket upgrade was rejected`, `Invalid WebSocket handshake response`, `Server selected an unsupported WebSocket extension`, `Invalid WebSocket extension response`) |
 | `WebSocket message exceeds limit` | `std::runtime_error`, as a rejected promise | `WriteText`/`WriteBinary` payload exceeds `ws_message_bytes_` |
 | `WebSocket output queue limit exceeded` | `std::runtime_error`, as a rejected promise | A write would push queued plus in-flight output past `ws_output_bytes_` (default 2 MiB) |
 | `WebSocket is stopped` | `std::runtime_error`, as a rejected promise | A write queued when the stream stops, or a new write after `Stop`/a failed write |
@@ -1579,9 +1582,9 @@ The counters are cheap relaxed atomics; a `Metrics::Sink` receives `Observe(metr
 | Counter | Updated by | Meaning |
 | --- | --- | --- |
 | `connections_open` | `Server` after transport setup and when a session ends | Gauge: live accounted connections |
-| `connections_accepted` | `Server` when a session starts (including refused over-limit ones) | Connections whose transport opened since start |
-| `connections_shed` | `Server` for over-limit connections it admits, including those dropped without a response | Refused past the connection policy |
-| `connections_dropped` | `Server` when an over-limit connection is closed without a response (TLS listener, or `max_pending_refusals_` reached; also when a refusal permit cannot be allocated) | Over-limit connections dropped outright |
+| `connections_accepted` | `Server` for each connection whose transport opened or was admitted into a refusal, including over-limit ones that are then shed or dropped | Connections accepted for serving or refusal since start |
+| `connections_shed` | `Server` for each over-limit connection, both those answered with 503 and those dropped outright | Refused past the connection policy |
+| `connections_dropped` | `Server` when an over-limit connection is closed without a response (a TLS listener, or `max_pending_refusals_` reached) | Over-limit connections dropped outright |
 | `connections_closed` | `Server` at the end of every session | Sessions ended (peer, error, timeout or shutdown) |
 | `requests_total` | `Server::WriteResponseBody` (buffered and streaming HTTP/1.1 responses, including POST reads; also HEAD) | HTTP/1.1 requests answered |
 | `bytes_out` | `Server::WriteResponseBody` for non-HEAD responses | Serialized response bytes written on HTTP/1.1 |
