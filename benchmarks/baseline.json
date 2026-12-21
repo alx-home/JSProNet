@@ -1,178 +1,178 @@
 {
-  "commit": "c318143f008bb036dfe4d80e2637f999b5f3c884",
+  "commit": "6bee9288f0c1dfe11e23341656e47f6d68b3ec8a",
   "metrics": {
     "AsyncSocket read, data already buffered": {
-      "cpu_ns": 6953.3,
+      "cpu_ns": 5888.9,
       "cpu_wall": 1.0,
-      "cycles": 26690.5,
-      "ops_per_core_s": 143817.0,
-      "thread_ns": 6953.2,
-      "wall_ns": 6953.2
+      "cycles": 23880.2,
+      "ops_per_core_s": 169811.0,
+      "thread_ns": 5888.8,
+      "wall_ns": 5908.5
     },
     "AsyncSocket read, poller wake": {
-      "cpu_ns": 21715.1,
+      "cpu_ns": 20349.0,
       "cpu_wall": 1.0,
-      "cycles": 83838.6,
-      "ops_per_core_s": 46051.0,
-      "thread_ns": 8462.3,
-      "wall_ns": 21756.9
+      "cycles": 82731.9,
+      "ops_per_core_s": 49142.0,
+      "thread_ns": 7650.3,
+      "wall_ns": 20351.6
     },
     "AsyncSocket round trip, 16 KiB echo": {
-      "cpu_ns": 21400.2,
+      "cpu_ns": 17164.0,
       "cpu_wall": 1.0,
-      "cycles": 82826.0,
-      "ops_per_core_s": 46729.0,
-      "thread_ns": 21400.1,
-      "wall_ns": 21500.1
+      "cycles": 69711.5,
+      "ops_per_core_s": 58262.0,
+      "thread_ns": 17163.8,
+      "wall_ns": 17163.8
     },
     "AsyncSocket round trip, 64 B echo": {
-      "cpu_ns": 17364.6,
+      "cpu_ns": 13577.2,
       "cpu_wall": 1.0,
-      "cycles": 67245.6,
-      "ops_per_core_s": 57589.0,
-      "thread_ns": 17364.4,
-      "wall_ns": 17443.1
+      "cycles": 55240.5,
+      "ops_per_core_s": 73653.0,
+      "thread_ns": 13577.0,
+      "wall_ns": 13576.9
     },
     "Compress 100 KiB HTML, gzip": {
-      "cpu_ns": 210644.4,
+      "cpu_ns": 201906.6,
       "cpu_wall": 1.0,
-      "cycles": 811607.0,
-      "ops_per_core_s": 4747.0,
-      "thread_ns": 210642.0,
-      "wall_ns": 210642.1
+      "cycles": 819730.2,
+      "ops_per_core_s": 4953.0,
+      "thread_ns": 201905.0,
+      "wall_ns": 201914.7
     },
     "Create + co_await + resolve (one wait)": {
-      "allocs": 14.0,
-      "bytes": 1432.0,
-      "cpu_ns": 2143.3,
+      "allocs": 8.0,
+      "bytes": 1096.0,
+      "cpu_ns": 1518.7,
       "cpu_wall": 1.0,
-      "cycles": 8237.6,
-      "wall_ns": 2143.4
+      "cycles": 6168.1,
+      "wall_ns": 1518.7
     },
     "Create + resolve, no waiter": {
-      "allocs": 5.0,
-      "bytes": 568.0,
-      "cpu_ns": 760.6,
+      "allocs": 2.0,
+      "bytes": 416.0,
+      "cpu_ns": 477.3,
       "cpu_wall": 1.0,
-      "cycles": 2934.2,
-      "wall_ns": 760.6
+      "cycles": 1939.7,
+      "wall_ns": 478.3
     },
     "HttpRequestParser::Feed, 2 KiB request": {
-      "cpu_ns": 2196.9,
+      "cpu_ns": 2082.0,
       "cpu_wall": 1.0,
-      "cycles": 8458.4,
-      "ops_per_core_s": 455190.0,
-      "thread_ns": 2196.9,
-      "wall_ns": 2197.0
+      "cycles": 8443.4,
+      "ops_per_core_s": 480317.0,
+      "thread_ns": 2082.0,
+      "wall_ns": 2082.1
     },
     "HttpRequestParser::Feed, 64 B chunks": {
-      "cpu_ns": 4352.4,
+      "cpu_ns": 4145.2,
       "cpu_wall": 1.0,
-      "cycles": 16739.2,
-      "ops_per_core_s": 229759.0,
-      "thread_ns": 4352.4,
-      "wall_ns": 4352.4
+      "cycles": 16816.3,
+      "ops_per_core_s": 241244.0,
+      "thread_ns": 4145.2,
+      "wall_ns": 4145.2
     },
     "HttpResponse::Serialize, 4 KiB body": {
-      "cpu_ns": 366.5,
+      "cpu_ns": 361.1,
       "cpu_wall": 1.0,
-      "cycles": 1409.0,
-      "ops_per_core_s": 2728583.0,
-      "thread_ns": 366.5,
-      "wall_ns": 366.5
+      "cycles": 1466.0,
+      "ops_per_core_s": 2769492.0,
+      "thread_ns": 361.1,
+      "wall_ns": 361.1
     },
     "Promise copy of a pre-resolved promise": {
       "allocs": 0.0,
       "bytes": 0.0,
-      "cpu_ns": 113.6,
+      "cpu_ns": 109.2,
       "cpu_wall": 1.0,
-      "cycles": 437.6,
-      "wall_ns": 113.6
+      "cycles": 441.0,
+      "wall_ns": 109.2
     },
     "Promise<int>::Resolve(RESOLVED_VALUE)": {
-      "allocs": 6.0,
-      "bytes": 572.0,
-      "cpu_ns": 867.2,
+      "allocs": 2.0,
+      "bytes": 416.0,
+      "cpu_ns": 560.4,
       "cpu_wall": 1.0,
-      "cycles": 3336.4,
-      "wall_ns": 867.2
+      "cycles": 2281.0,
+      "wall_ns": 560.4
     },
     "Send, 16 parts one call each": {
-      "cpu_ns": 9857.0,
+      "cpu_ns": 10473.4,
       "cpu_wall": 1.0,
-      "cycles": 37876.3,
-      "ops_per_core_s": 101451.0,
-      "thread_ns": 9856.9,
-      "wall_ns": 9857.7
+      "cycles": 42465.6,
+      "ops_per_core_s": 95480.0,
+      "thread_ns": 10473.1,
+      "wall_ns": 10473.1
     },
     "SendVectored, 16 parts one call": {
-      "cpu_ns": 3133.3,
+      "cpu_ns": 3451.6,
       "cpu_wall": 1.0,
-      "cycles": 12061.7,
-      "ops_per_core_s": 319148.0,
-      "thread_ns": 3133.3,
-      "wall_ns": 3133.7
+      "cycles": 13978.9,
+      "ops_per_core_s": 289724.0,
+      "thread_ns": 3451.5,
+      "wall_ns": 3451.5
     },
     "SocketReadiness batch, 64 sockets": {
-      "cpu_ns": 7761.1,
+      "cpu_ns": 8771.1,
       "cpu_wall": 1.0,
-      "cycles": 29861.8,
-      "ops_per_core_s": 128847.0,
-      "thread_ns": 5069.0,
-      "wall_ns": 7776.0
+      "cycles": 35300.9,
+      "ops_per_core_s": 114011.0,
+      "thread_ns": 5537.4,
+      "wall_ns": 8771.9
     },
     "Then hop on a pre-resolved promise": {
-      "allocs": 6.0,
-      "bytes": 572.0,
-      "cpu_ns": 1040.9,
+      "allocs": 2.0,
+      "bytes": 416.0,
+      "cpu_ns": 730.8,
       "cpu_wall": 1.0,
-      "cycles": 3999.6,
-      "wall_ns": 1040.9
+      "cycles": 2939.7,
+      "wall_ns": 730.8
     },
     "WebSocketHandshake::Accept": {
-      "cpu_ns": 963.6,
+      "cpu_ns": 923.6,
       "cpu_wall": 1.0,
-      "cycles": 3704.1,
-      "ops_per_core_s": 1037734.0,
-      "thread_ns": 963.6,
-      "wall_ns": 963.6
+      "cycles": 3750.2,
+      "ops_per_core_s": 1082717.0,
+      "thread_ns": 923.6,
+      "wall_ns": 923.6
     },
     "WebSocketProtocol::Feed, 1 KiB frame": {
-      "cpu_ns": 2464.5,
+      "cpu_ns": 2339.2,
       "cpu_wall": 1.0,
-      "cycles": 9504.4,
-      "ops_per_core_s": 405762.0,
-      "thread_ns": 2464.5,
-      "wall_ns": 2464.5
+      "cycles": 9379.3,
+      "ops_per_core_s": 427493.0,
+      "thread_ns": 2339.2,
+      "wall_ns": 2339.2
     },
     "WebSocketProtocol::QueueText, 1 KiB": {
-      "cpu_ns": 457.1,
+      "cpu_ns": 435.7,
       "cpu_wall": 1.0,
-      "cycles": 1762.7,
-      "ops_per_core_s": 2187607.0,
-      "thread_ns": 457.1,
-      "wall_ns": 457.2
+      "cycles": 1768.5,
+      "ops_per_core_s": 2295033.0,
+      "thread_ns": 435.7,
+      "wall_ns": 435.7
     },
     "co_await a pre-resolved promise": {
-      "allocs": 16.0,
-      "bytes": 1396.0,
-      "cpu_ns": 1414.6,
+      "allocs": 7.0,
+      "bytes": 1048.0,
+      "cpu_ns": 1049.4,
       "cpu_wall": 1.0,
-      "cycles": 5452.0,
-      "wall_ns": 1414.6
+      "cycles": 4204.2,
+      "wall_ns": 1049.5
     },
     "memcpy, 4 KiB (bandwidth reference)": {
-      "cpu_ns": 35.3,
+      "cpu_ns": 38.5,
       "cpu_wall": 1.0,
-      "cycles": 135.8,
-      "ops_per_core_s": 28332217.0,
-      "thread_ns": 35.3,
-      "wall_ns": 35.3
+      "cycles": 156.1,
+      "ops_per_core_s": 25974600.0,
+      "thread_ns": 38.5,
+      "wall_ns": 38.5
     }
   },
   "runner": "GitHub Actions ubuntu-24.04 (GCC 14, Release)",
   "socket_tolerance_percent": 35.0,
   "tolerance_percent": 20.0,
-  "updated_at": "2026-12-21T01:27:19Z",
+  "updated_at": "2026-12-21T14:37:59Z",
   "version": 1
 }
