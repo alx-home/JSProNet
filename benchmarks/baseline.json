@@ -1,5 +1,5 @@
 {
-  "commit": "6bee9288f0c1dfe11e23341656e47f6d68b3ec8a",
+  "commit": "a57f631462f793b1e43035a60ca34ca24bc3a081",
   "metrics": {
     "AsyncSocket read, data already buffered": {
       "cpu_ns": 5888.9,
@@ -44,18 +44,18 @@
     "Create + co_await + resolve (one wait)": {
       "allocs": 8.0,
       "bytes": 1096.0,
-      "cpu_ns": 1518.7,
+      "cpu_ns": 1024.5,
       "cpu_wall": 1.0,
-      "cycles": 6168.1,
-      "wall_ns": 1518.7
+      "cycles": 3296.6,
+      "wall_ns": 1024.4
     },
     "Create + resolve, no waiter": {
       "allocs": 2.0,
       "bytes": 416.0,
-      "cpu_ns": 477.3,
+      "cpu_ns": 333.1,
       "cpu_wall": 1.0,
-      "cycles": 1939.7,
-      "wall_ns": 478.3
+      "cycles": 1071.9,
+      "wall_ns": 333.1
     },
     "HttpRequestParser::Feed, 2 KiB request": {
       "cpu_ns": 2082.0,
@@ -84,18 +84,18 @@
     "Promise copy of a pre-resolved promise": {
       "allocs": 0.0,
       "bytes": 0.0,
-      "cpu_ns": 109.2,
+      "cpu_ns": 70.5,
       "cpu_wall": 1.0,
-      "cycles": 441.0,
-      "wall_ns": 109.2
+      "cycles": 226.9,
+      "wall_ns": 70.5
     },
     "Promise<int>::Resolve(RESOLVED_VALUE)": {
       "allocs": 2.0,
       "bytes": 416.0,
-      "cpu_ns": 560.4,
+      "cpu_ns": 380.7,
       "cpu_wall": 1.0,
-      "cycles": 2281.0,
-      "wall_ns": 560.4
+      "cycles": 1226.1,
+      "wall_ns": 380.7
     },
     "Send, 16 parts one call each": {
       "cpu_ns": 10473.4,
@@ -124,10 +124,10 @@
     "Then hop on a pre-resolved promise": {
       "allocs": 2.0,
       "bytes": 416.0,
-      "cpu_ns": 730.8,
+      "cpu_ns": 461.3,
       "cpu_wall": 1.0,
-      "cycles": 2939.7,
-      "wall_ns": 730.8
+      "cycles": 1484.9,
+      "wall_ns": 461.4
     },
     "WebSocketHandshake::Accept": {
       "cpu_ns": 923.6,
@@ -156,10 +156,10 @@
     "co_await a pre-resolved promise": {
       "allocs": 7.0,
       "bytes": 1048.0,
-      "cpu_ns": 1049.4,
+      "cpu_ns": 701.8,
       "cpu_wall": 1.0,
-      "cycles": 4204.2,
-      "wall_ns": 1049.5
+      "cycles": 2256.4,
+      "wall_ns": 701.9
     },
     "memcpy, 4 KiB (bandwidth reference)": {
       "cpu_ns": 38.5,
@@ -173,6 +173,6 @@
   "runner": "GitHub Actions ubuntu-24.04 (GCC 14, Release)",
   "socket_tolerance_percent": 35.0,
   "tolerance_percent": 20.0,
-  "updated_at": "2026-12-21T14:37:59Z",
+  "updated_at": "2026-12-21T15:05:52Z",
   "version": 1
 }
