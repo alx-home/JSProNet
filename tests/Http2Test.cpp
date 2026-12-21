@@ -101,8 +101,6 @@ constexpr std::uint8_t              H2_TYPE_HEADERS                = 0x01;
 constexpr std::uint8_t              H2_TYPE_RST_STREAM             = 0x03;
 constexpr std::uint8_t              H2_TYPE_SETTINGS               = 0x04;
 constexpr std::uint8_t              H2_TYPE_GOAWAY                 = 0x07;
-constexpr std::uint8_t              H2_FLAG_END_STREAM             = 0x01;
-constexpr std::uint8_t              H2_FLAG_END_HEADERS            = 0x04;
 constexpr std::uint8_t              H2_FLAG_END_STREAM_END_HEADERS = 0x05;
 constexpr std::uint8_t              H2_ERROR_PROTOCOL_ERROR        = 0x01;
 constexpr std::uint8_t              H2_ERROR_STREAM_CLOSED         = 0x05;
@@ -116,7 +114,6 @@ constexpr std::uint32_t             FIRST_REQUEST_STREAM_ID        = 1;
 constexpr std::uint32_t             THIRD_REQUEST_STREAM_ID        = 3;
 constexpr std::uint32_t             FIFTH_REQUEST_STREAM_ID        = 5;
 constexpr std::size_t               MAX_CONCURRENT_STREAM_THREADS  = 4;
-constexpr std::size_t               CLIENT_STREAM_COUNT            = 3;
 
 /** @brief View a pointer as a pointer to another byte type without `reinterpret_cast`. */
 template <typename T, typename U>

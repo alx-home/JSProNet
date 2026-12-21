@@ -1,0 +1,11 @@
+# clangd configuration for JSProNet.
+#
+# The compilation database is exported by the build (`CMAKE_EXPORT_COMPILE_COMMANDS`) next to the
+# build files; `clangd --check` is driven from there by `cmake/ClangdCheck.cmake`. An out-of-tree
+# consumer of this submodule has its own database in its own build directory, which clangd picks up
+# by walking up from each source file.
+CompileFlags:
+  # clang++ 22 on Linux diagnoses Catch2's `__COUNTER__` under `-std=c++23` as a C2y extension when
+  # `-Wpedantic` is active (GCC 14 and clang-cl 22 do not). It is a false positive on third-party
+  # macro machinery, not on JSProNet code.
+  Add: [-Wno-c2y-extensions]

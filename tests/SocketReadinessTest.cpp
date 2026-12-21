@@ -54,10 +54,9 @@ SOFTWARE.
 
 namespace {
 
-constexpr std::size_t WORD_BYTES               = 5;
-constexpr std::size_t POOL_THREADS             = 10;
-constexpr int         CANCEL_LOOP_ITERATIONS   = 50;
-constexpr std::size_t THREAD_NAME_BUFFER_BYTES = 16;
+constexpr std::size_t WORD_BYTES             = 5;
+constexpr std::size_t POOL_THREADS           = 10;
+constexpr int         CANCEL_LOOP_ITERATIONS = 50;
 
 /** @brief View an IPv4 socket address as the generic `sockaddr` the socket API takes. */
 sockaddr*
@@ -340,6 +339,7 @@ TEST_CASE("Socket readiness poller has a debug thread name", "[transport]") {
             LocalFree(description);
          }
 #   else
+         constexpr std::size_t                      THREAD_NAME_BUFFER_BYTES = 16;
          std::array<char, THREAD_NAME_BUFFER_BYTES> description{};
          if (pthread_getname_np(pthread_self(), description.data(), description.size()) == 0) {
             named = std::string_view{description.data()} == "SocketReadiness";

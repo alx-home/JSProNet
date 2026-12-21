@@ -64,10 +64,92 @@ if(JSPRONET_CLANG_TIDY)
         message(STATUS "JSProNet: clang-tidy enabled (${JSPRONET_CLANG_TIDY_EXECUTABLE}, strict=${JSPRONET_CLANG_TIDY_STRICT})")
     endif()
 endif()
+# --- clangd integration -----------------------------------------------------------------------
+#
+# `JSPRONET_CLANGD` runs `clangd --check` on every JSProNet translation unit as part of the build,
+# through a custom target each JSProNet target depends on. clangd is the language server the editor
+# uses, so this enforces its diagnostics consistently, including warnings the host compiler does
+# not emit in the current configuration (for example a constant only used by another platform's
+# branch). Any diagnostic fails the build, exactly like clang-tidy.
+#
+# clangd reads `compile_commands.json`, so the compilation database is exported when checks are on.
+# Only LLVM 22 or newer is accepted for the same reason as clang-tidy: older releases ignore
+# options in `.clang-tidy` and report false positives on Catch2 macros.
+option(JSPRONET_CLANGD "Check JSProNet targets with clangd as part of the build" ON)
+if(JSPRONET_CLANGD)
+    find_program(JSPRONET_CLANGD_EXECUTABLE NAMES clangd-22 clangd)
+    if(NOT JSPRONET_CLANGD_EXECUTABLE)
+        message(WARNING "JSPRONET_CLANGD=ON but clangd was not found; disabling clangd checks")
+        set(JSPRONET_CLANGD OFF)
+    else()
+        execute_process(
+            COMMAND "${JSPRONET_CLANGD_EXECUTABLE}" --version
+            OUTPUT_VARIABLE _jspronet_clangd_version
+            ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
+        string(REGEX MATCH "clangd version ([0-9]+)" _jspronet_clangd_match
+            "${_jspronet_clangd_version}")
+        set(_jspronet_clangd_major "${CMAKE_MATCH_1}")
+        if(NOT _jspronet_clangd_match OR NOT _jspronet_clangd_major MATCHES "^[0-9]+$"
+           OR _jspronet_clangd_major LESS 22)
+            message(WARNING
+                "JSPRONET_CLANGD=ON but ${JSPRONET_CLANGD_EXECUTABLE} is not LLVM 22 or newer; "
+                "disabling clangd checks")
+            set(JSPRONET_CLANGD OFF)
+        elseif(NOT CMAKE_GENERATOR MATCHES "Ninja|Makefiles")
+            message(WARNING
+                "JSPRONET_CLANGD=ON needs a Ninja or Makefiles generator for compile_commands.json; "
+                "disabling clangd checks")
+            set(JSPRONET_CLANGD OFF)
+        endif()
+    endif()
+    if(JSPRONET_CLANGD)
+        set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+        file(GLOB_RECURSE JSPRONET_CLANGD_HEADER_DEPENDS CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/*.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp")
+        message(STATUS "JSProNet: clangd checks enabled (${JSPRONET_CLANGD_EXECUTABLE})")
+    endif()
+endif()
+function(jspronet_enable_clangd target)
+    if(NOT JSPRONET_CLANGD)
+        return()
+    endif()
+    get_target_property(_sources ${target} SOURCES)
+    if(NOT _sources)
+        return()
+    endif()
+    set(_stamps "")
+    foreach(_source IN LISTS _sources)
+        if(IS_ABSOLUTE "${_source}")
+            set(_abs_source "${_source}")
+        else()
+            set(_abs_source "${CMAKE_CURRENT_SOURCE_DIR}/${_source}")
+        endif()
+        file(RELATIVE_PATH _relative "${CMAKE_CURRENT_SOURCE_DIR}" "${_abs_source}")
+        set(_stamp "${CMAKE_BINARY_DIR}/jspronet-clangd/${target}/${_relative}.stamp")
+        list(APPEND _stamps "${_stamp}")
+        add_custom_command(
+            OUTPUT "${_stamp}"
+            COMMAND "${CMAKE_COMMAND}"
+                    "-DJSPRONET_CLANGD=${JSPRONET_CLANGD_EXECUTABLE}"
+                    "-DJSPRONET_SOURCE=${_abs_source}"
+                    "-DJSPRONET_CDB_DIR=${CMAKE_BINARY_DIR}"
+                    "-DJSPRONET_STAMP=${_stamp}"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ClangdCheck.cmake"
+            DEPENDS "${_abs_source}" "${CMAKE_BINARY_DIR}/compile_commands.json"
+                    ${JSPRONET_CLANGD_HEADER_DEPENDS}
+            COMMENT "clangd ${_relative}"
+            VERBATIM)
+    endforeach()
+    add_custom_target(jspronet_clangd_${target} DEPENDS ${_stamps})
+    add_dependencies(${target} jspronet_clangd_${target})
+endfunction()
 function(jspronet_enable_clang_tidy target)
     if(JSPRONET_CLANG_TIDY)
         set_target_properties(${target} PROPERTIES CXX_CLANG_TIDY "${_jspronet_clang_tidy}")
     endif()
+    jspronet_enable_clangd(${target})
 endfunction()
 
 
@@ -564,9 +646,10 @@ if(JSPRONET_BUILD_TESTS)
     transport_test(gap_test CoveragePathsTest)
     transport_test(deep_coverage_test CoverageDeepTest)
     if(JSPRONET_TLS_ENABLED AND TARGET OpenSSL::SSL AND TARGET OpenSSL::Crypto)
-        # The OpenSSL TLS test includes OpenSSL headers directly, and JSProNet links OpenSSL
-        # privately, so the test target has to carry the include directories itself.
+        # These OpenSSL TLS tests include OpenSSL headers directly, and JSProNet links OpenSSL
+        # privately, so the test targets have to carry the include directories themselves.
         target_link_libraries(features_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        target_link_libraries(deep_coverage_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
     endif()
     transport_test(client_unit_test ClientUnitTest)
     transport_test(transport_behavior_test TransportBehaviorTest)
@@ -609,17 +692,6 @@ if(JSPRONET_BUILD_TESTS)
         target_link_libraries(transport_load PRIVATE Psapi Dbghelp)
     endif()
 
-    # Target server for the external security-stress suite (scripts/security-stress.sh):
-    # h2spec, h2load, slowhttptest, websocat, nikto and raw probes point at it. Like the load
-    # harness it is a long-running binary, not a Catch2 test, so CTest never runs it.
-    add_executable(security_server tests/SecurityServer.cpp)
-    jspronet_enable_clang_tidy(security_server)
-    target_link_libraries(security_server PRIVATE JSProNet)
-    # Same external suite, but the target goes through `transport::Secure` so the hardened policy
-    # layer (reverse-proxy profile) is what the probes exercise.
-    add_executable(security_server_secure tests/SecurityServerSecure.cpp)
-    jspronet_enable_clang_tidy(security_server_secure)
-    target_link_libraries(security_server_secure PRIVATE JSProNet)
     # Fault injection wraps libc symbols, which needs GNU ld's `--wrap`: the suite only does real
     # work on Linux. The target is still created everywhere so the source has a compile command in
     # the compilation database - a file with no entry is analysed with guessed flags, and the whole
@@ -661,6 +733,19 @@ if(JSPRONET_BUILD_TESTS)
         endif()
     endif()
 endif()
+
+# Target server for the external security-stress suite (scripts/security-stress.sh): h2spec,
+# h2load, slowhttptest, websocat, nikto and raw probes point at it. These are standalone harnesses
+# rather than Catch2 tests, so they are created even when `JSPRONET_BUILD_TESTS=OFF`: the hardened
+# scanner job configures with tests disabled and still builds `security_server_secure`.
+add_executable(security_server tests/SecurityServer.cpp)
+jspronet_enable_clang_tidy(security_server)
+target_link_libraries(security_server PRIVATE JSProNet)
+# Same external suite, but the target goes through `transport::Secure` so the hardened policy
+# layer (reverse-proxy profile) is what the probes exercise.
+add_executable(security_server_secure tests/SecurityServerSecure.cpp)
+jspronet_enable_clang_tidy(security_server_secure)
+target_link_libraries(security_server_secure PRIVATE JSProNet)
 
 # Fuzzers are opt-in and never built by default: they need Clang's libFuzzer runtime, which is
 # absent from a normal MSVC or GCC toolchain. Rather than keying the gate on a compiler name, the

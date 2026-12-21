@@ -78,40 +78,39 @@ SOFTWARE.
 
 namespace allocation_probe {
 
+// The counters live in static storage directly: this file replaces the global `operator new`, so
+// initialising them through `std::make_shared` would allocate while the probe itself is running
+// and recurse into a half-built static. Function-local statics of scalar type are constant
+// initialised and allocation-free.
 /** @brief Live heap allocations, maintained by the replaced global operators below. */
 std::atomic<std::size_t>&
 LiveAllocations() noexcept {
-   static std::shared_ptr<std::atomic<std::size_t>> const COUNTER =
-     std::make_shared<std::atomic<std::size_t>>(0);
-   return *COUNTER;
+   static std::atomic<std::size_t> counter{0};  // NOLINT(readability-identifier-naming)
+   return counter;
 }
 /** @brief Bytes held by live heap allocations. */
 std::atomic<std::size_t>&
 LiveBytes() noexcept {
-   static std::shared_ptr<std::atomic<std::size_t>> const COUNTER =
-     std::make_shared<std::atomic<std::size_t>>(0);
-   return *COUNTER;
+   static std::atomic<std::size_t> counter{0};  // NOLINT(readability-identifier-naming)
+   return counter;
 }
 /** @brief Number of allocation calls made while tracking was enabled. */
 std::atomic<std::size_t>&
 TotalAllocations() noexcept {
-   static std::shared_ptr<std::atomic<std::size_t>> const COUNTER =
-     std::make_shared<std::atomic<std::size_t>>(0);
-   return *COUNTER;
+   static std::atomic<std::size_t> counter{0};  // NOLINT(readability-identifier-naming)
+   return counter;
 }
 /** @brief Bytes requested while tracking was enabled. */
 std::atomic<std::size_t>&
 TotalBytes() noexcept {
-   static std::shared_ptr<std::atomic<std::size_t>> const COUNTER =
-     std::make_shared<std::atomic<std::size_t>>(0);
-   return *COUNTER;
+   static std::atomic<std::size_t> counter{0};  // NOLINT(readability-identifier-naming)
+   return counter;
 }
 /** @brief Whether allocations are being counted. */
 std::atomic<bool>&
 Tracking() noexcept {
-   static std::shared_ptr<std::atomic<bool>> const FLAG =
-     std::make_shared<std::atomic<bool>>(false);
-   return *FLAG;
+   static std::atomic<bool> flag{false};  // NOLINT(readability-identifier-naming)
+   return flag;
 }
 
 /**
@@ -273,29 +272,30 @@ SockAddr(sockaddr_in& address) noexcept {
    return std::bit_cast<sockaddr*>(raw);
 }
 
-constexpr std::size_t               REQUEST_PADDING_BYTES     = 1800;
-constexpr std::size_t               BITS_PER_BYTE             = 8;
-constexpr std::size_t               FRAME_HEADER_BYTES        = 4;
-constexpr std::size_t               FRAME_PAYLOAD_BYTES       = 1024;
-constexpr std::size_t               KIB                       = 1024;
-constexpr std::size_t               BYTES_PER_KIB             = 1024;
-constexpr double                    BYTES_PER_GIB             = 1024.0 * 1024.0 * 1024.0;
-constexpr double                    NANOSECONDS_PER_SECOND    = 1'000'000'000.0;
-constexpr double                    BYTES_PER_MIB             = 1024.0 * 1024.0;
-constexpr std::size_t               RESPONSE_BODY_BYTES       = 4096;
-constexpr std::size_t               CHUNK_BYTES               = 64;
-constexpr std::size_t               QUEUE_TEXT_BYTES          = 1024;
-constexpr std::size_t               COPY_BYTES                = 4096;
-constexpr std::size_t               COPY_FIRST_BYTE           = 0;
-constexpr std::size_t               COPY_LAST_BYTE            = COPY_BYTES - 1;
-constexpr char                      COPY_SEED_MULTIPLIER      = 31;
-constexpr char                      COPY_SEED_OFFSET          = 7;
-constexpr std::size_t               SOURCE_INDEX_BYTES        = 31;
-constexpr std::size_t               SOURCE_INDEX_OFFSET       = 7;
-constexpr int                       RESOLVED_VALUE            = 41;
-constexpr std::size_t               ECHO_SMALL_BYTES          = 64;
-constexpr std::size_t               ECHO_LARGE_BYTES          = 16 * KIB;
-constexpr std::size_t               COMPRESSIBLE_TARGET_BYTES = 100 * KIB;
+constexpr std::size_t REQUEST_PADDING_BYTES = 1800;
+constexpr std::size_t BITS_PER_BYTE         = 8;
+constexpr std::size_t FRAME_HEADER_BYTES    = 4;
+constexpr std::size_t FRAME_PAYLOAD_BYTES   = 1024;
+constexpr std::size_t KIB                   = 1024;
+#if JSPRONET_HAS_COMPRESSION
+constexpr std::size_t BYTES_PER_KIB = 1024;
+#endif
+constexpr double      BYTES_PER_GIB          = 1024.0 * 1024.0 * 1024.0;
+constexpr double      NANOSECONDS_PER_SECOND = 1'000'000'000.0;
+constexpr std::size_t RESPONSE_BODY_BYTES    = 4096;
+constexpr std::size_t CHUNK_BYTES            = 64;
+constexpr std::size_t QUEUE_TEXT_BYTES       = 1024;
+constexpr std::size_t COPY_BYTES             = 4096;
+constexpr std::size_t COPY_FIRST_BYTE        = 0;
+constexpr std::size_t COPY_LAST_BYTE         = COPY_BYTES - 1;
+constexpr std::size_t SOURCE_INDEX_BYTES     = 31;
+constexpr std::size_t SOURCE_INDEX_OFFSET    = 7;
+constexpr int         RESOLVED_VALUE         = 41;
+constexpr std::size_t ECHO_SMALL_BYTES       = 64;
+constexpr std::size_t ECHO_LARGE_BYTES       = 16 * KIB;
+#if JSPRONET_HAS_COMPRESSION
+constexpr std::size_t COMPRESSIBLE_TARGET_BYTES = 100 * KIB;
+#endif
 constexpr std::chrono::milliseconds CALIBRATION_SLEEP{50};
 constexpr std::chrono::milliseconds SHORT_CPU_WINDOW{50};
 constexpr std::chrono::milliseconds SPIN_CPU_MINIMUM{30};

@@ -101,20 +101,10 @@ using namespace std::string_literals;
 
 using Clock = std::chrono::steady_clock;
 
-constexpr std::int64_t MILLIS_PER_SECOND        = 1000;
-constexpr std::int64_t MICROS_PER_MILLI         = 1000;
-constexpr std::size_t  LEGACY_SOCKET_TIMEOUT_MS = 2000;
-constexpr std::size_t  LEGACY_BUFFER_BYTES      = 1024;
-constexpr std::size_t  KIB                      = 1024;
-constexpr std::size_t  LARGE_PAYLOAD_KIB        = 600;
-
-/** @brief View a pointer as a pointer to another byte type without `reinterpret_cast`. */
-template <typename T, typename U>
-[[nodiscard]] T*
-BytePtr(U* pointer) noexcept {
-   auto const raw = std::bit_cast<std::uintptr_t>(pointer);
-   return std::bit_cast<T*>(raw);
-}
+#ifndef _WIN32
+constexpr std::int64_t MILLIS_PER_SECOND = 1000;
+constexpr std::int64_t MICROS_PER_MILLI  = 1000;
+#endif
 
 /** @brief View a socket address as the generic `sockaddr` the socket API takes. */
 template <typename ADDRESS>
@@ -561,6 +551,9 @@ Ok(std::string body = "ok") {
 
 namespace {
 
+constexpr std::size_t LEGACY_SOCKET_TIMEOUT_MS = 2000;
+constexpr std::size_t LEGACY_BUFFER_BYTES      = 1024;
+
 constexpr char const* TEST_CERT1 = R"PEM(-----BEGIN CERTIFICATE-----
 MIIDJTCCAg2gAwIBAgIUZhUmtsH2XeOx3Y8NDJP9Mp3iU7QwDQYJKoZIhvcNAQEL
 BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxOTAxMDQzMloXDTM2MTIx
@@ -631,9 +624,9 @@ brXH2QY=
 class TempPemFiles {
 public:
    TempPemFiles() {
-      dir_ = std::filesystem::temp_directory_path()
-             / ("jspronet-gap-" + std::to_string(ProcessId()) + "-"
-                + std::to_string(PemCounter().fetch_add(1)));
+      dir_ =
+        std::filesystem::temp_directory_path()
+        / ("jspronet-gap-" + std::to_string(ProcessId()) + "-" + std::to_string(PemCounter().fetch_add(1)));
       std::filesystem::create_directories(dir_);
       cert1_ = dir_ / "cert1.pem";
       key1_  = dir_ / "key1.pem";
@@ -660,11 +653,11 @@ public:
 
 private:
    [[nodiscard]] static int ProcessId() noexcept {
-#ifdef _WIN32
+#   ifdef _WIN32
       return _getpid();
-#else
+#   else
       return static_cast<int>(getpid());
-#endif
+#   endif
    }
 
    static std::atomic<int>& PemCounter() noexcept {
@@ -1491,11 +1484,13 @@ TEST_CASE(
    gate->Notify();
    SUCCEED("WebSocket queued-frame exhaustion is exercised on the Linux coverage build");
 #else
-   auto const payload = std::string(LARGE_PAYLOAD_KIB * KIB, 'y');
-   auto       first   = stream->WriteText(payload);
-   auto       second  = stream->WriteText(payload);
-   auto       third   = stream->WriteText(payload);
-   auto       fourth  = stream->WriteText(payload);
+   constexpr std::size_t KIB               = 1024;
+   constexpr std::size_t LARGE_PAYLOAD_KIB = 600;
+   auto const            payload           = std::string(LARGE_PAYLOAD_KIB * KIB, 'y');
+   auto                  first             = stream->WriteText(payload);
+   auto                  second            = stream->WriteText(payload);
+   auto                  third             = stream->WriteText(payload);
+   auto                  fourth            = stream->WriteText(payload);
    REQUIRE(RejectionText(fourth) == "WebSocket output queue limit exceeded");
    stream->Stop();
    REQUIRE(RejectionText(second) == "WebSocket is stopped");

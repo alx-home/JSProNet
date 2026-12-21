@@ -84,33 +84,28 @@ constexpr std::size_t               CLIENT_PREFACE_PLUS_FRAME_BYTES = 45;
 constexpr int                       RAW_SEND_ATTEMPTS               = 5000;
 constexpr int                       RAW_ACCEPT_ATTEMPTS             = 5000;
 
-constexpr std::size_t   H2_FRAME_HEADER_BYTES    = 9;
-constexpr std::size_t   H2_FRAME_LENGTH_BYTES    = 3;
-constexpr std::size_t   H2_FRAME_STREAM_ID_BYTES = 4;
-constexpr std::uint8_t  H2_FLAG_END_STREAM       = 0x4;
-constexpr std::uint8_t  H2_HEADERS_END_RESPONSE  = 0x5;
-constexpr std::uint8_t  H2_RST_STREAM_TYPE       = 0x3;
-constexpr std::uint8_t  H2_GOAWAY_TYPE           = 0x7;
-constexpr std::uint8_t  H2_TYPE_SETTINGS         = 0x4;
-constexpr std::uint8_t  H2_TYPE_HEADERS          = 0x1;
-constexpr std::uint8_t  H2_TYPE_DATA             = 0x0;
-constexpr std::uint32_t H2_RST_STREAM_CANCEL     = 8;
+constexpr std::size_t  H2_FRAME_HEADER_BYTES    = 9;
+constexpr std::size_t  H2_FRAME_LENGTH_BYTES    = 3;
+constexpr std::size_t  H2_FRAME_STREAM_ID_BYTES = 4;
+constexpr std::uint8_t H2_FLAG_END_STREAM       = 0x4;
+constexpr std::uint8_t H2_HEADERS_END_RESPONSE  = 0x5;
+constexpr std::uint8_t H2_RST_STREAM_TYPE       = 0x3;
+constexpr std::uint8_t H2_GOAWAY_TYPE           = 0x7;
+constexpr std::uint8_t H2_TYPE_HEADERS          = 0x1;
 
 // Static table indexes used by the raw response headers: `:status: 200` and `:status: 404`.
 constexpr std::string_view H2_STATUS_200{"\x88", 1};
-constexpr std::uint8_t     H2_STATUS_100_HUFFMAN_LENGTH = 5;
-constexpr std::size_t      H2_STATUS_100_BYTES          = 5;
-constexpr std::size_t      H2_GOAWAY_PAYLOAD_BYTES      = 8;
-constexpr std::uint8_t     H2_GOAWAY_LAST_STREAM        = 1;
-constexpr std::size_t      H2_RST_PAYLOAD_BYTES         = 4;
-constexpr std::uint8_t     H2_STATUS_100_LENGTH         = 5;
-constexpr std::uint8_t     H2_HEADER_FIELD_LENGTH_100   = 100;
-constexpr std::size_t      H2_HEADER_VALUE_REPEAT       = 100;
-constexpr std::size_t      H2_SMALL_HEADER_LIMIT        = 32;
-constexpr std::uint32_t    H2_STREAM_ID_MASK            = 0x7fffffffU;
-constexpr std::uint32_t    BYTE_MASK                    = 0xffU;
-constexpr unsigned         BITS_PER_BYTE                = 8;
-constexpr std::size_t      H2_SETTINGS_FRAME_BYTES      = 9;
+constexpr std::size_t      H2_STATUS_100_BYTES        = 5;
+constexpr std::size_t      H2_GOAWAY_PAYLOAD_BYTES    = 8;
+constexpr std::size_t      H2_RST_PAYLOAD_BYTES       = 4;
+constexpr std::uint8_t     H2_STATUS_100_LENGTH       = 5;
+constexpr std::uint8_t     H2_HEADER_FIELD_LENGTH_100 = 100;
+constexpr std::size_t      H2_HEADER_VALUE_REPEAT     = 100;
+constexpr std::size_t      H2_SMALL_HEADER_LIMIT      = 32;
+constexpr std::uint32_t    H2_STREAM_ID_MASK          = 0x7fffffffU;
+constexpr std::uint32_t    BYTE_MASK                  = 0xffU;
+constexpr unsigned         BITS_PER_BYTE              = 8;
+constexpr std::size_t      H2_SETTINGS_FRAME_BYTES    = 9;
 constexpr std::array<char, H2_SETTINGS_FRAME_BYTES>
   SETTINGS{'\0', '\0', '\0', '\x04', '\0', '\0', '\0', '\0', '\0'};
 

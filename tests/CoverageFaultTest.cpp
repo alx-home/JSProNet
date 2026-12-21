@@ -160,6 +160,21 @@ public:
    FaultGuard& operator=(FaultGuard&&)      = delete;
 };
 
+/** @brief Synthetic resolver results returned by the wrapped `getaddrinfo`. */
+struct FakeResolverResults {
+   addrinfo         first_{};
+   addrinfo         second_{};
+   addrinfo         third_{};
+   sockaddr_storage address_{};
+};
+
+FakeResolverResults&
+Fakes() noexcept {
+   static std::shared_ptr<FakeResolverResults> const RESULTS =
+     std::make_shared<FakeResolverResults>();
+   return *RESULTS;
+}
+
 }  // namespace
 
 #   if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
@@ -311,25 +326,6 @@ __wrap_EVP_Digest(
    }
    return result;
 }
-
-namespace {
-
-/** @brief Synthetic resolver results returned by the wrapped `getaddrinfo`. */
-struct FakeResolverResults {
-   addrinfo         first_{};
-   addrinfo         second_{};
-   addrinfo         third_{};
-   sockaddr_storage address_{};
-};
-
-FakeResolverResults&
-Fakes() noexcept {
-   static std::shared_ptr<FakeResolverResults> const RESULTS =
-     std::make_shared<FakeResolverResults>();
-   return *RESULTS;
-}
-
-}  // namespace
 
 int
 __wrap_getaddrinfo(

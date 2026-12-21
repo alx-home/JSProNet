@@ -56,8 +56,6 @@ namespace {
 constexpr std::uint32_t QUALITY_SCALE = 1000;
 /** @brief Maximum number of fractional decimal digits parsed from a quality value. */
 constexpr std::size_t QUALITY_FRACTION_DIGITS = 3;
-/** @brief Decimal radix of a quality decimal. */
-constexpr std::uint32_t DECIMAL_RADIX = 10;
 /** @brief Place values of the first three fractional digits of a quality value. */
 constexpr std::array<std::uint32_t, QUALITY_FRACTION_DIGITS + 1> QUALITY_SCALES{
   QUALITY_SCALE,
@@ -65,12 +63,14 @@ constexpr std::array<std::uint32_t, QUALITY_FRACTION_DIGITS + 1> QUALITY_SCALES{
   10,
   1
 };
+#if JSPRONET_HAS_ZLIB || JSPRONET_HAS_BROTLI
 /** @brief Size of one gzip/brotli decode output chunk, in bytes. */
 constexpr std::size_t DECODE_CHUNK_KIB = 16;
 /** @brief Bytes in one kibibyte. */
 constexpr std::size_t BYTES_PER_KIB = 1024;
 /** @brief Size of one gzip/brotli decode output chunk, in bytes. */
 constexpr std::size_t DECODE_CHUNK_BYTES = DECODE_CHUNK_KIB * BYTES_PER_KIB;
+#endif
 
 /** @brief View a pointer as a pointer to another byte type without `reinterpret_cast`. */
 template <typename T, typename U>
@@ -467,13 +467,14 @@ Compress(Encoding encoding, std::string_view data, CompressionPolicy policy) noe
       output.resize(bound);
       auto size = bound;
 
+      auto const input = std::span{data};
       if (
         BrotliEncoderCompress(
           quality,
           window,
           BROTLI_MODE_TEXT,
           data.size(),
-          BytePtr<std::uint8_t const>(data.data()),
+          BytePtr<std::uint8_t const>(input.data()),
           &size,
           BytePtr<std::uint8_t>(output.data())
         )
@@ -683,7 +684,8 @@ DecodeBody(Encoding encoding, std::string_view data) noexcept(false) {
 
    std::string                                  output{};
    std::array<std::uint8_t, DECODE_CHUNK_BYTES> buffer{};
-   auto const*                                  next_in = BytePtr<std::uint8_t const>(data.data());
+   auto const                                   bytes   = std::span{data};
+   auto const*                                  next_in = BytePtr<std::uint8_t const>(bytes.data());
    std::size_t                                  available_in = data.size();
 
    for (;;) {

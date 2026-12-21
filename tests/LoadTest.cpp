@@ -128,12 +128,14 @@ constexpr std::size_t               WS_MASK_BYTES             = 4;
 constexpr std::uint8_t              WS_FIN_TEXT_FRAME         = 0x81;
 constexpr std::uint8_t              WS_MASK_BIT               = 0x80;
 constexpr int                       WS_EXTENDED_LENGTH_MARKER = 126;
-constexpr std::size_t               H2_HEADER_COUNT           = 8;
-constexpr std::size_t               H2_HTTP_INDEX             = 5;
-constexpr std::size_t               H2_ROOT_INDEX             = 6;
-constexpr std::size_t               H2_LOAD_INDEX             = 7;
-constexpr int                       WS_PAYLOAD_LENGTH_MASK    = 0x7F;
-constexpr std::string_view          WS_PING_PAYLOAD           = "ping";
+#if JSPRONET_HAS_HTTP2
+constexpr std::size_t H2_HEADER_COUNT = 8;
+constexpr std::size_t H2_HTTP_INDEX   = 5;
+constexpr std::size_t H2_ROOT_INDEX   = 6;
+constexpr std::size_t H2_LOAD_INDEX   = 7;
+#endif
+constexpr int              WS_PAYLOAD_LENGTH_MASK = 0x7F;
+constexpr std::string_view WS_PING_PAYLOAD        = "ping";
 
 #ifdef _WIN32
 constexpr std::size_t STACK_FRAME_CAPTURE     = 48;

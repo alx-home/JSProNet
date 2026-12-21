@@ -73,7 +73,9 @@ constexpr std::chrono::milliseconds POOL_RESPONSE_DELAY{100};
 constexpr std::chrono::milliseconds STALE_IDLE_TIMEOUT{100};
 constexpr std::chrono::milliseconds SERVER_REQUEST_TIMEOUT{5'000};
 constexpr std::chrono::milliseconds STALE_POOL_DELAY{300};
+#if JSPRONET_HAS_HTTP2
 constexpr std::chrono::milliseconds HTTP2_CONNECT_TIMEOUT{200};
+#endif
 constexpr std::chrono::milliseconds RAW_SERVER_POLL_TIMEOUT{50};
 constexpr std::uint16_t             UNUSED_HTTP_PORT        = 80;
 constexpr std::size_t               RAW_SERVER_BUFFER_BYTES = 1024;

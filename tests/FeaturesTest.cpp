@@ -812,7 +812,8 @@ TEST_CASE("Streaming handlers keep connections alive across requests", "[feature
    REQUIRE(ResponseBody(connection.ReadResponse()) == "got:def");
 }
 
-#if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
+#if (defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS) \
+  || (defined(JSPRONET_HAS_SCHANNEL) && JSPRONET_HAS_SCHANNEL)
 namespace {
 
 /** @brief Identifier of the running test process, so parallel ctest shards do not share files. */
@@ -824,6 +825,12 @@ ProcessId() noexcept {
    return static_cast<int>(getpid());
 #   endif
 }
+
+}  // namespace
+#endif
+
+#if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
+namespace {
 
 /** @brief Process-wide counter keeping each test's temporary certificate names distinct. */
 std::atomic<int>&
@@ -1002,16 +1009,6 @@ TEST_CASE("OpenSSL TLS engines secure HTTPS and WSS connections", "[features][tl
 
 #if defined(JSPRONET_HAS_SCHANNEL) && JSPRONET_HAS_SCHANNEL
 namespace {
-
-/** @brief Identifier of the running test process, so parallel ctest shards do not share files. */
-[[nodiscard]] int
-ProcessId() noexcept {
-#   ifdef _WIN32
-   return _getpid();
-#   else
-   return static_cast<int>(getpid());
-#   endif
-}
 
 constexpr char const* SCHANNEL_TEST_CERTIFICATE = R"TESTCERT(-----BEGIN CERTIFICATE-----
 MIIDTjCCAjagAwIBAgIUHGNMgSnu69SBBDblarR2hIroB0kwDQYJKoZIhvcNAQEL
