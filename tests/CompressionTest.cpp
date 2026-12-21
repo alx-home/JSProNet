@@ -41,24 +41,6 @@ SOFTWARE.
 #include <string>
 #include <string_view>
 
-#if defined(_MSC_VER)
-namespace Catch {
-
-/**
- * @brief Define the `std::string_view` stringifier that Catch2 declares.
- *
- * Catch2 3.5 declares this specialization but only compiles the body when the whole library is
- * built with `CATCH_CONFIG_CPP17_STRING_VIEW`. The prebuilt library used here is not, so asserting
- * on a view would otherwise be an unresolved external.
- */
-std::string
-StringMaker<std::string_view>::convert(std::string_view value) {
-   return std::string{value};
-}
-
-}  // namespace Catch
-#endif
-
 namespace {
 
 constexpr std::size_t DEFAULT_REPETITIVE_BODY_BYTES = 8192;

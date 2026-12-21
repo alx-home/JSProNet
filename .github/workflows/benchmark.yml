@@ -1,7 +1,8 @@
 name: Benchmark
 
 # Measures the Release `transport_benchmark` on every push to `master`, refreshes the generated
-# benchmark tables in README.md and `benchmarks/baseline.json`, and opens or updates a
+# benchmark tables in README.md and `benchmarks/baseline.json`, proposes the result as a pull
+# request (master is protected against direct pushes), and opens or updates a
 # `performance-regression` issue when a metric degrades beyond the tolerance defined in
 # `scripts/update_benchmark_readme.py`.
 on:
@@ -20,13 +21,15 @@ concurrency:
 jobs:
   benchmark:
     name: Benchmark and refresh README
-    # Only the canonical repository has a writable token for the README commit and issues.
+    # Only the canonical repository has a writable token for the refresh branch, pull request and
+    # issues.
     if: ${{ github.repository == 'alx-home/JSProNet' && github.actor != 'github-actions[bot]' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: write
       issues: write
+      pull-requests: write
 
     defaults:
       run:
@@ -34,7 +37,8 @@ jobs:
 
     steps:
       - name: Checkout
-        # This job intentionally commits the refreshed benchmark results back to master.
+        # This job intentionally pushes the refreshed benchmark results to the automation branch
+        # that its pull request is opened from.
         # ci:allow-persist-credentials
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -96,7 +100,13 @@ jobs:
             echo "regressions=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Commit refreshed benchmark results
+      - name: Open or update benchmark refresh pull request
+        id: refresh_pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SOURCE_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           if git diff --quiet -- README.md benchmarks/baseline.json; then
@@ -104,21 +114,73 @@ jobs:
             exit 0
           fi
 
+          # `master` is protected (pull request required, verified signatures, no direct push), so
+          # the refreshed files are published on a dedicated automation branch that the workflow
+          # proposes as a pull request. The branch is replaced in place on every run, which keeps
+          # a single reviewable pull request up to date.
+          branch="automation/benchmark-refresh"
+          short_sha="${SOURCE_COMMIT::7}"
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add README.md benchmarks/baseline.json
-          git commit -m "chore(benchmark): refresh results for ${GITHUB_SHA::7} [skip ci]"
+          git commit -m "chore(benchmark): refresh results for ${short_sha} [skip ci]"
 
+          pushed=false
           for attempt in 1 2 3; do
-            git fetch origin master
-            if git rebase origin/master && git push origin HEAD:master; then
-              exit 0
+            git fetch origin master || true
+            if ! git rebase origin/master; then
+              git rebase --abort 2>/dev/null || true
+              sleep 3
+              continue
             fi
-            git rebase --abort 2>/dev/null || true
+            if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+              git fetch origin "$branch" || true
+              if git push --force-with-lease origin "HEAD:refs/heads/${branch}"; then
+                pushed=true
+                break
+              fi
+            elif git push origin "HEAD:refs/heads/${branch}"; then
+              pushed=true
+              break
+            fi
             sleep 3
           done
-          echo "Unable to push refreshed benchmark results." >&2
-          exit 1
+          if [ "$pushed" != "true" ]; then
+            echo "Unable to push the benchmark refresh branch ${branch}." >&2
+            exit 1
+          fi
+
+          pr_title="chore(benchmark): refresh results for ${short_sha} [skip ci]"
+          pr_body="Automated refresh of the benchmark tables in \`README.md\` and \`benchmarks/baseline.json\`.
+
+          - Source commit: \`${SOURCE_COMMIT}\`
+          - Workflow run: ${RUN_URL}
+          - Branch: \`${branch}\` (replaced in place by each run)
+
+          \`master\` is protected against direct pushes, so this pull request is opened by \`github-actions[bot]\`. Keep \`[skip ci]\` in the title when merging so the merge does not trigger another benchmark run."
+          if [ -s benchmark-output/regressions.md ]; then
+            pr_body="${pr_body}
+
+          One or more metrics exceeded their tolerance: the affected baseline entries were kept unchanged and the \`performance-regression\` issue was updated. See the \`jspronet-benchmark-report\` artifact for the before/after table."
+          fi
+
+          existing="$(gh pr list --head "$branch" --base master --state open --limit 1 --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --title "$pr_title" --body "$pr_body"
+            echo "Updated pull request #${existing}."
+            echo "number=${existing}" >> "$GITHUB_OUTPUT"
+          else
+            # Requires "Allow GitHub Actions to create and approve pull requests" in
+            # Settings -> Actions -> General.
+            if ! pr_url="$(gh pr create --base master --head "$branch" --title "$pr_title" --body "$pr_body")"; then
+              echo "Unable to open the benchmark refresh pull request." >&2
+              echo "Enable 'Allow GitHub Actions to create and approve pull requests' in Settings -> Actions -> General." >&2
+              exit 1
+            fi
+            echo "Opened pull request: ${pr_url}"
+            echo "url=${pr_url}" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Upload benchmark report
         if: always()

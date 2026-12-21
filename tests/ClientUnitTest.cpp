@@ -43,15 +43,6 @@ SOFTWARE.
 
 #include <catch2/catch_tostring.hpp>
 
-#if defined(_MSC_VER)
-namespace Catch {
-std::string
-StringMaker<std::string_view>::convert(std::string_view value) {
-   return std::string{value};
-}
-}  // namespace Catch
-#endif
-
 namespace {
 
 constexpr std::uint16_t SWITCHING_PROTOCOLS_CODE = 101;

@@ -186,13 +186,17 @@ else
 fi
 
 echo "==> built-in probes"
+# The server runs with throttling effectively disabled so external scanners are not limited;
+# tell the probes to expect the burst to be served instead of asserting on 429/Retry-After.
 if [ "$MODE" = "tls" ]; then
    python3 "$SCRIPT_DIR/security_probes_secure.py" --port "$PORT" --secret "$SECRET" \
+      --no-rate-limit \
       --tls --tls-ca "$CERT" --origin "https://localhost:$PORT" \
       | tee "$WORKDIR/probes.txt"
    PROBES_STATUS=${PIPESTATUS[0]}
 else
    python3 "$SCRIPT_DIR/security_probes_secure.py" --port "$PORT" --secret "$SECRET" \
+      --no-rate-limit \
       | tee "$WORKDIR/probes.txt"
    PROBES_STATUS=${PIPESTATUS[0]}
 fi

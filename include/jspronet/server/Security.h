@@ -297,6 +297,11 @@ protected:
  */
 class InMemorySessionStore final : public ISessionStore {
 public:
+   /**
+    * @brief Construct an empty store.
+    *
+    * @param max_entries Capacity reported by `MaxEntries`.
+    */
    explicit InMemorySessionStore(
      std::size_t max_entries = security_defaults::SESSION_STORE_MAX_ENTRIES
    );
@@ -309,6 +314,7 @@ public:
    [[nodiscard]] std::size_t Count() const override;
    void                      PurgeExpired(std::int64_t now_ms, std::size_t max_entries) override;
 
+   /** @brief Configured capacity of the store. */
    [[nodiscard]] std::size_t MaxEntries() const noexcept { return max_entries_; }
 
 private:

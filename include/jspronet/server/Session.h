@@ -78,10 +78,12 @@ private:
    std::map<std::string, std::string, std::less<>> values_{};
 };
 
-/** @brief Settings of a `SessionStore`. */
-constexpr Duration    SESSION_DEFAULT_TTL{std::chrono::milliseconds{3'600'000}};
+/** @brief Default sliding lifetime of a session: one hour. */
+constexpr Duration SESSION_DEFAULT_TTL{std::chrono::milliseconds{3'600'000}};
+/** @brief Default upper bound on concurrently stored sessions. */
 constexpr std::size_t SESSION_DEFAULT_CAPACITY = 100'000;
 
+/** @brief Settings of a `SessionStore`. */
 struct SessionConfig {
    /** @brief Name of the cookie carrying the session identifier. */
    std::string cookie_name_{"jspronet_session"};

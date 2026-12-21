@@ -338,22 +338,11 @@ struct Server::State {
     * @return The handler's response, or the client error the authority check produced.
     */
    HttpResponse HandleHttp2(HttpRequest const& request, std::string_view peer) {
-      struct Permit {
-         State* state_;
-         explicit Permit(State* state) noexcept
-            : state_{state} {}
-         Permit(Permit const&)            = delete;
-         Permit& operator=(Permit const&) = delete;
-         Permit(Permit&&)                 = delete;
-         Permit& operator=(Permit&&)      = delete;
-         ~Permit() { state_->LeaveRequest(); }
-      };
-
       if (!TryEnterRequest()) {
          return Overloaded(request, peer);
       }
 
-      Permit permit{this};
+      InFlightPermit const permit{*this};
       try {
          // The same authority check as the HTTP/1.1 path: HTTP/2 carries it as `:authority`,
          // which the driver turns into a `Host` header. nghttp2 already resets a stream that omits
@@ -446,14 +435,6 @@ struct Server::State {
    };
 
    /**
-    * @brief Decide whether the connection should be offered to the HTTP/2 driver.
-    *
-    * @param socket    Accepted connection.
-    * @param over_limit Whether the connection is being refused for being over the limit.
-    *
-    * @return The HTTP/2 negotiation outcome.
-    */
-   /**
     * @brief Whether the PROXY protocol header must be read before any request byte.
     *
     * @param over_limit Whether the connection is already being refused for being over the limit.
@@ -464,6 +445,14 @@ struct Server::State {
       return config_.proxy_protocol_ && !over_limit;
    }
 
+   /**
+    * @brief Decide whether the connection should be offered to the HTTP/2 driver.
+    *
+    * @param socket     Accepted connection.
+    * @param over_limit Whether the connection is being refused for being over the limit.
+    *
+    * @return The HTTP/2 negotiation outcome.
+    */
    [[nodiscard]] Http2Negotiation
    Http2ModeFor(std::shared_ptr<AsyncSocket> const& socket, bool over_limit) const noexcept {
 #if JSPRONET_HAS_HTTP2
@@ -486,6 +475,9 @@ struct Server::State {
 
       return Http2Negotiation::SKIP;
    }
+
+   /** @brief RAII permit releasing one slot admitted by `TryEnterRequest()`. */
+   using InFlightPermit = detail::InFlightPermit<State>;
 
    /**
     * @brief Admit one handler execution against `max_in_flight_requests_`.
@@ -1110,17 +1102,6 @@ Server::ExchangeStreamingBody(
    auto const    request_copy = stream->Headers();
    Request const wrapped{request_copy, nullptr, 0, peer, state->config_.limits_};
 
-   struct InFlightPermit {
-      std::shared_ptr<State> state_;
-      explicit InFlightPermit(std::shared_ptr<State> state) noexcept
-         : state_{std::move(state)} {}
-      InFlightPermit(InFlightPermit const&)            = delete;
-      InFlightPermit& operator=(InFlightPermit const&) = delete;
-      InFlightPermit(InFlightPermit&&)                 = delete;
-      InFlightPermit& operator=(InFlightPermit&&)      = delete;
-      ~InFlightPermit() { state_->LeaveRequest(); }
-   };
-
    if (!state->TryEnterRequest()) {
       auto response = HttpResponse::Text(Status::SERVICE_UNAVAILABLE, "Service Unavailable");
       response.SetHeader("Retry-After", "1");
@@ -1132,7 +1113,7 @@ Server::ExchangeStreamingBody(
       co_return ExchangeOutcome{};
    }
 
-   InFlightPermit const permit{state};
+   State::InFlightPermit const permit{*state};
 
    std::optional<TransportError> handler_failure{};
    HttpResponse                  response{};
@@ -1213,17 +1194,6 @@ Server::TryUpgradeStreamingBody(
       co_return std::optional<ExchangeOutcome>{ExchangeOutcome{}};
    }
 
-   struct InFlightPermit {
-      std::shared_ptr<State> state_;
-      explicit InFlightPermit(std::shared_ptr<State> state) noexcept
-         : state_{std::move(state)} {}
-      InFlightPermit(InFlightPermit const&)            = delete;
-      InFlightPermit& operator=(InFlightPermit const&) = delete;
-      InFlightPermit(InFlightPermit&&)                 = delete;
-      InFlightPermit& operator=(InFlightPermit&&)      = delete;
-      ~InFlightPermit() { state_->LeaveRequest(); }
-   };
-
    if (!state->TryEnterRequest()) {
       co_await SendRefusal(
         socket, state->config_.access_log_, head, state->Overloaded(head, peer), peer
@@ -1231,7 +1201,7 @@ Server::TryUpgradeStreamingBody(
       co_return std::optional<ExchangeOutcome>{ExchangeOutcome{}};
    }
 
-   InFlightPermit const permit{state};
+   State::InFlightPermit const permit{*state};
 
    Request const wrapped{stream->TakeUpgradeRequest(), nullptr, 0, peer, state->config_.limits_};
    co_await state->on_upgrade_(wrapped, socket);
@@ -1320,17 +1290,6 @@ Server::ExchangeBody(
 
    // In-flight budget: applied once the request is complete (an idle keep-alive connection does
    // not consume a slot while waiting for bytes), released however the handler ends.
-   struct InFlightPermit {
-      std::shared_ptr<State> state_;
-      explicit InFlightPermit(std::shared_ptr<State> state) noexcept
-         : state_{std::move(state)} {}
-      InFlightPermit(InFlightPermit const&)            = delete;
-      InFlightPermit& operator=(InFlightPermit const&) = delete;
-      InFlightPermit(InFlightPermit&&)                 = delete;
-      InFlightPermit& operator=(InFlightPermit&&)      = delete;
-      ~InFlightPermit() { state_->LeaveRequest(); }
-   };
-
    if (!state->TryEnterRequest()) {
       auto response = HttpResponse::Text(Status::SERVICE_UNAVAILABLE, "Service Unavailable");
 
@@ -1352,7 +1311,7 @@ Server::ExchangeBody(
       co_return ExchangeOutcome{};
    }
 
-   InFlightPermit const permit{state};
+   State::InFlightPermit const permit{*state};
 
    if (request->upgrade_ && state->on_upgrade_) {
       co_return co_await ExchangeUpgrade(state, socket, *request, std::move(peer));

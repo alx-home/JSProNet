@@ -76,4 +76,30 @@ void ReportExchange(
   std::string_view   peer
 ) noexcept;
 
+/**
+ * @brief RAII permit for one admitted handler execution.
+ *
+ * Constructed only after the server admitted the request, it returns the slot through
+ * `LeaveRequest()` on destruction, however the handler ends. Non-copyable and non-movable so a
+ * slot can never be released twice.
+ */
+template <typename T>
+class InFlightPermit {
+public:
+   /** @brief Take ownership of one admitted slot of `state`. */
+   explicit InFlightPermit(T& state) noexcept
+      : state_{&state} {}
+
+   InFlightPermit(InFlightPermit const&)            = delete;
+   InFlightPermit& operator=(InFlightPermit const&) = delete;
+   InFlightPermit(InFlightPermit&&)                 = delete;
+   InFlightPermit& operator=(InFlightPermit&&)      = delete;
+
+   /** @brief Release the admitted slot. */
+   ~InFlightPermit() { state_->LeaveRequest(); }
+
+private:
+   T* state_;
+};
+
 }  // namespace transport::detail

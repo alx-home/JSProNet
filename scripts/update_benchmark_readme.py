@@ -2,10 +2,11 @@
 """
 Refresh the benchmark tables in README.md from `transport_benchmark` output.
 
-The workflow `.github/workflows/benchmark.yml` runs this on every push to `master`: it parses one
-or more Release benchmark logs, takes the median of each metric across the passes, rewrites the
-generated block between `<!-- benchmark:start -->` and `<!-- benchmark:end -->`, updates
-`benchmarks/baseline.json` and writes `regressions.md` when a metric degrades beyond tolerance.
+The workflow `.github/workflows/benchmark.yml` runs this on every push to `master` and proposes
+the result as a pull request: it parses one or more Release benchmark logs, takes the median of
+each metric across the passes, rewrites the generated block between `<!-- benchmark:start -->` and
+`<!-- benchmark:end -->`, updates `benchmarks/baseline.json` and writes `regressions.md` when a
+metric degrades beyond tolerance.
 
 No third-party packages are required: only Python 3's standard library.
 """

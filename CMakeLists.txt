@@ -605,14 +605,19 @@ if(JSPRONET_BUILD_TESTS)
         FetchContent_MakeAvailable(Catch2)
         list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
     endif()
+    if(TARGET Catch2)
+        # Catch2 only requests C++14 for its own library, while the tests inherit C++23 from
+        # JSProNet through `PUBLIC cxx_std_23`. Catch2 auto-detects C++17 features (such as the
+        # `std::string_view` StringMaker) per translation unit from the language level, so on MSVC
+        # the tests used to see the specialization declaration while the library was compiled
+        # without its definition -> LNK2019. Keep the library and every consumer on the same
+        # minimum standard so the detected feature set cannot diverge.
+        target_compile_features(Catch2 PUBLIC cxx_std_17)
+    endif()
     include(Catch)
     function(transport_test target source)
         add_executable(${target} tests/${source}.cpp)
         target_link_libraries(${target} PRIVATE JSProNet Catch2::Catch2WithMain)
-        # clang-tidy defines __clang_analyzer__, which makes Catch2 switch TEST_CASE to an
-        # experimental static-analysis macro whose DummyUse registration is flagged as throwing.
-        # Keep the normal noexcept AutoReg macro instead.
-        target_compile_definitions(${target} PRIVATE CATCH_CONFIG_NO_EXPERIMENTAL_STATIC_ANALYSIS_SUPPORT)
         # clang-tidy defines __clang_analyzer__, which makes Catch2 switch TEST_CASE to an
         # experimental static-analysis macro whose DummyUse registration is flagged as throwing.
         # Keep the normal noexcept AutoReg macro instead.
@@ -672,7 +677,6 @@ if(JSPRONET_BUILD_TESTS)
     add_executable(transport_benchmark tests/BenchmarkTest.cpp)
     jspronet_enable_clang_tidy(transport_benchmark)
     target_link_libraries(transport_benchmark PRIVATE JSProNet Catch2::Catch2WithMain)
-    target_compile_definitions(transport_benchmark PRIVATE CATCH_CONFIG_NO_EXPERIMENTAL_STATIC_ANALYSIS_SUPPORT)
     target_compile_definitions(transport_benchmark PRIVATE CATCH_CONFIG_NO_EXPERIMENTAL_STATIC_ANALYSIS_SUPPORT)
 
     # Load/soak harness. Also opt-in and never registered with CTest: it runs for seconds to

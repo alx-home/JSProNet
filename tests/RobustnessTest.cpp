@@ -76,18 +76,6 @@ SOFTWARE.
 #   include <sys/socket.h>
 #endif
 
-#if defined(_MSC_VER)
-namespace Catch {
-
-/** @brief Render `std::string_view` readably; Catch2 3.5 only compiles this under a config flag. */
-std::string
-StringMaker<std::string_view>::convert(std::string_view value) {
-   return std::string{value};
-}
-
-}  // namespace Catch
-#endif
-
 namespace {
 
 using namespace std::chrono_literals;

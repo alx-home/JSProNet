@@ -8,8 +8,10 @@ Exercises the reverse-proxy profile installed by `transport::Secure`:
   * Host allow-list, WebSocket origin policy and credential checks
   * WebSocket echo and oversized-message rejection
   * rate limiting (429 + Retry-After) and server liveness after the flood
+    (skipped with --no-rate-limit when the target intentionally disables throttling for scanners)
 
 Usage: security_probes_secure.py --port N [--secret S] [--secret-header X-JSProNet-Auth]
+                                  [--no-rate-limit]
 Exits non-zero when any check fails.
 """
 
@@ -32,6 +34,7 @@ MAX_MESSAGE_BYTES = 1024 * 1024
 USE_TLS = False
 TLS_CA_FILE: str | None = None
 ALLOWED_ORIGIN = "https://localhost"
+EXPECT_RATE_LIMIT = True
 
 
 def make_tls_context() -> ssl.SSLContext:
@@ -352,17 +355,25 @@ def probe_websocket(checker: Checker, port: int, secret: str, secret_header: str
 
 def probe_abuse(checker: Checker, port: int, secret: str, secret_header: str) -> None:
     print("abuse controls")
-    time.sleep(1.1)  # let the client bucket refill after the probes above
-    limited = False
-    retry_after = None
-    for _ in range(80):
-        response = get(port, HEALTH_PATH, {secret_header: secret})
-        if status_of(response) == 429:
-            limited = True
-            retry_after = header_of(response, "Retry-After")
-            break
-    checker.check("sustained request burst is rate limited (429)", limited)
-    checker.check("429 carries Retry-After", bool(retry_after))
+    if not EXPECT_RATE_LIMIT:
+        # The target was started with throttling disabled so scanners are not limited; the
+        # burst still has to be served without errors, and the liveness check below still runs.
+        statuses = [status_of(get(port, HEALTH_PATH, {secret_header: secret})) for _ in range(80)]
+        checker.check("burst is served when rate limiting is disabled",
+                      all(status == 200 for status in statuses),
+                      f"statuses {sorted(set(statuses))}")
+    else:
+        time.sleep(1.1)  # let the client bucket refill after the probes above
+        limited = False
+        retry_after = None
+        for _ in range(80):
+            response = get(port, HEALTH_PATH, {secret_header: secret})
+            if status_of(response) == 429:
+                limited = True
+                retry_after = header_of(response, "Retry-After")
+                break
+        checker.check("sustained request burst is rate limited (429)", limited)
+        checker.check("429 carries Retry-After", bool(retry_after))
 
     time.sleep(1.1)
     alive = get(port, HEALTH_PATH, {secret_header: secret})
@@ -371,7 +382,7 @@ def probe_abuse(checker: Checker, port: int, secret: str, secret_header: str) ->
 
 
 def main() -> int:
-    global USE_TLS, ALLOWED_ORIGIN, TLS_CA_FILE
+    global USE_TLS, ALLOWED_ORIGIN, TLS_CA_FILE, EXPECT_RATE_LIMIT
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
@@ -380,10 +391,16 @@ def main() -> int:
     parser.add_argument("--tls", action="store_true", help="Connect over TLS (DIRECT profile)")
     parser.add_argument("--tls-ca", default=None, help="PEM CA certificate for the TLS target")
     parser.add_argument("--origin", default=ALLOWED_ORIGIN, help="Allowed WebSocket origin")
+    parser.add_argument(
+        "--no-rate-limit",
+        action="store_true",
+        help="Target disables rate limiting (scanner pass); expect the burst to be served",
+    )
     args = parser.parse_args()
     USE_TLS = args.tls
     TLS_CA_FILE = args.tls_ca
     ALLOWED_ORIGIN = args.origin
+    EXPECT_RATE_LIMIT = not args.no_rate_limit
 
     if USE_TLS:
         print("TLS mode enabled")

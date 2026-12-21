@@ -42,6 +42,9 @@ namespace transport {
 class Acceptor;
 class ConnectionSlot;
 
+/** @brief Length in bytes of an IPv6 address. */
+constexpr std::size_t IPV6_ADDRESS_BYTES = 16;
+
 /**
  * @brief Opaque per-peer identity used for `ConnectionPolicy::max_per_peer_` accounting.
  *
@@ -50,8 +53,6 @@ class ConnectionSlot;
  * two peers can never collide. An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) maps to the IPv4
  * key, so a dual-stack listener counts both spellings of the same peer together.
  */
-constexpr std::size_t IPV6_ADDRESS_BYTES = 16;
-
 struct PeerKey {
    /** @brief Address family: 4 for IPv4, 6 for IPv6, 0 for an unset key. */
    std::uint8_t family_{0};

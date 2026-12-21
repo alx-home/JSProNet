@@ -39,25 +39,6 @@ SOFTWARE.
 #include <string_view>
 #include <vector>
 
-#if defined(_MSC_VER)
-namespace Catch {
-
-/**
- * @brief Define the `std::string_view` stringifier that Catch2 declares.
- *
- * Catch2 3.5 declares this specialization in its header but only compiles the body when the whole
- * library is built with `CATCH_CONFIG_CPP17_STRING_VIEW`. The prebuilt library used here is not, so
- * the declaration resolves to a missing symbol as soon as an assertion stringifies a view - which
- * this API does everywhere. Defining it here is the supported escape hatch.
- */
-std::string
-StringMaker<std::string_view>::convert(std::string_view value) {
-   return std::string{value};
-}
-
-}  // namespace Catch
-#endif
-
 namespace {
 
 constexpr std::size_t   KIB                 = 1024;

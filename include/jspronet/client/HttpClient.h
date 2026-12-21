@@ -42,12 +42,12 @@ SOFTWARE.
 
 namespace transport {
 
-/** @brief Configuration shared by requests sent through one `HttpClient`. */
 /** @brief Default pool cap: parked keep-alive connections kept per origin. */
-constexpr std::size_t  DEFAULT_MAX_CONNECTIONS_PER_ORIGIN = 8;
+constexpr std::size_t DEFAULT_MAX_CONNECTIONS_PER_ORIGIN = 8;
 /** @brief Default limit on redirects followed by one request. */
-constexpr std::size_t  DEFAULT_MAX_REDIRECTS              = 10;
+constexpr std::size_t DEFAULT_MAX_REDIRECTS = 10;
 
+/** @brief Configuration shared by requests sent through one `HttpClient`. */
 struct HttpClientConfig {
    /** @brief Size limits applied per connection and response. */
    Limits limits_{Limits::Default()};
@@ -145,8 +145,8 @@ public:
 
    HttpClient(HttpClient const&)            = delete;
    HttpClient& operator=(HttpClient const&) = delete;
-   HttpClient(HttpClient&&)            = delete;
-   HttpClient& operator=(HttpClient&&) = delete;
+   HttpClient(HttpClient&&)                 = delete;
+   HttpClient& operator=(HttpClient&&)      = delete;
 
    /** @brief Send a request, following redirects according to the configuration. */
    [[nodiscard]] Promise<HttpClientResponse> Send(HttpClientRequest request);

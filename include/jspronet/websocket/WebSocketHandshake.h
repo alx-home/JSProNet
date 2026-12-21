@@ -38,11 +38,12 @@ SOFTWARE.
 
 namespace transport {
 
+/** @brief Length in bytes of a SHA-1 digest. */
+constexpr std::size_t SHA1_DIGEST_BYTES = 20;
+
 /**
  * @brief Validates an HTTP upgrade request and builds the matching WebSocket handshake response.
  */
-constexpr std::size_t SHA1_DIGEST_BYTES = 20;
-
 class WebSocketHandshake {
 public:
    /** @brief Upgrade response bytes together with the extensions negotiated for the stream. */

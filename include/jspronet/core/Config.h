@@ -35,38 +35,66 @@ using Duration = std::chrono::milliseconds;
 /** @brief Named sizes and deadlines used by the default connection settings. */
 namespace config_defaults {
 
+/** @brief Bytes in one kibibyte. */
 constexpr std::size_t KIB = 1024;
+/** @brief Bytes in one mebibyte. */
 constexpr std::size_t MIB = KIB * 1024;
 
-constexpr std::size_t HEADER_LIMIT_BYTES     = 8 * KIB;
-constexpr std::size_t BODY_LIMIT_BYTES       = MIB;
-constexpr std::size_t TRAILER_LIMIT_BYTES    = 8 * KIB;
+/** @brief Largest request line plus header block, in bytes. */
+constexpr std::size_t HEADER_LIMIT_BYTES = 8 * KIB;
+/** @brief Largest request body, in bytes. Bodies beyond this are rejected, not truncated. */
+constexpr std::size_t BODY_LIMIT_BYTES = MIB;
+/** @brief Largest trailer block, in bytes. */
+constexpr std::size_t TRAILER_LIMIT_BYTES = 8 * KIB;
+/** @brief Largest incoming WebSocket message, in bytes. */
 constexpr std::size_t WS_MESSAGE_LIMIT_BYTES = 16 * MIB;
-constexpr std::size_t WS_OUTPUT_LIMIT_BYTES  = 2 * MIB;
-constexpr std::size_t READ_BUFFER_BYTES      = 16 * KIB;
+/** @brief Largest amount of queued plus in-flight WebSocket output, in bytes. */
+constexpr std::size_t WS_OUTPUT_LIMIT_BYTES = 2 * MIB;
+/** @brief Capacity of the buffer handed to each socket read, in bytes. */
+constexpr std::size_t READ_BUFFER_BYTES = 16 * KIB;
 
-constexpr std::size_t LOCAL_BODY_LIMIT_BYTES       = 256 * KIB;
-constexpr std::size_t LOCAL_TRAILER_LIMIT_BYTES    = 4 * KIB;
+/** @brief Largest request body of the local profile, in bytes. */
+constexpr std::size_t LOCAL_BODY_LIMIT_BYTES = 256 * KIB;
+/** @brief Largest trailer block of the local profile, in bytes. */
+constexpr std::size_t LOCAL_TRAILER_LIMIT_BYTES = 4 * KIB;
+/** @brief Largest incoming WebSocket message of the local profile, in bytes. */
 constexpr std::size_t LOCAL_WS_MESSAGE_LIMIT_BYTES = 4 * MIB;
-constexpr std::size_t LOCAL_WS_OUTPUT_LIMIT_BYTES  = MIB;
-constexpr std::size_t LOCAL_READ_BUFFER_BYTES      = 8 * KIB;
+/** @brief Largest queued plus in-flight WebSocket output of the local profile, in bytes. */
+constexpr std::size_t LOCAL_WS_OUTPUT_LIMIT_BYTES = MIB;
+/** @brief Read buffer capacity of the local profile, in bytes. */
+constexpr std::size_t LOCAL_READ_BUFFER_BYTES = 8 * KIB;
 
+/** @brief Deadline for the request line and header block, per request. */
 constexpr Duration HEADER_TIMEOUT{10'000};
+/** @brief Deadline for reading a request body once its headers arrived. */
 constexpr Duration BODY_TIMEOUT{30'000};
+/** @brief Deadline for a write that makes no progress. */
 constexpr Duration WRITE_STALL_TIMEOUT{30'000};
+/** @brief How long an idle keep-alive connection may stay open between requests. */
 constexpr Duration IDLE_TIMEOUT{60'000};
+/** @brief Overall deadline for one request/response exchange. */
 constexpr Duration REQUEST_TIMEOUT{120'000};
 
+/** @brief Header deadline relaxed for debugging; ten times the default. */
 constexpr Duration RELAXED_HEADER_TIMEOUT{100'000};
+/** @brief Body deadline relaxed for debugging; ten times the default. */
 constexpr Duration RELAXED_BODY_TIMEOUT{300'000};
+/** @brief Write-stall deadline relaxed for debugging; ten times the default. */
 constexpr Duration RELAXED_WRITE_STALL_TIMEOUT{300'000};
+/** @brief Idle deadline relaxed for debugging; ten times the default. */
 constexpr Duration RELAXED_IDLE_TIMEOUT{600'000};
+/** @brief Request deadline relaxed for debugging; ten times the default. */
 constexpr Duration RELAXED_REQUEST_TIMEOUT{1'200'000};
 
-constexpr std::size_t MAX_CONNECTIONS          = 10'000;
+/** @brief Maximum simultaneous connections; further accepts are closed or answered with 503. */
+constexpr std::size_t MAX_CONNECTIONS = 10'000;
+/** @brief Maximum simultaneous connections from one peer address. */
 constexpr std::size_t MAX_CONNECTIONS_PER_PEER = 100;
-constexpr Duration    ACCEPT_BACKOFF_CEILING{1'000};
-constexpr Duration    ACCEPT_BACKOFF_INITIAL{5};
+/** @brief Longest back-off after the listener reports `EMFILE`/`ENFILE`; must be positive. */
+constexpr Duration ACCEPT_BACKOFF_CEILING{1'000};
+/** @brief First back-off after the listener reports exhaustion; doubles up to the ceiling. */
+constexpr Duration ACCEPT_BACKOFF_INITIAL{5};
+/** @brief Maximum number of over-limit connections being answered with 503 at once. */
 constexpr std::size_t MAX_PENDING_REFUSALS = 256;
 
 }  // namespace config_defaults

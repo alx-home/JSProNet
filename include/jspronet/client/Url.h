@@ -30,7 +30,9 @@ SOFTWARE.
 
 namespace transport {
 
-constexpr std::uint16_t HTTP_DEFAULT_PORT  = 80;
+/** @brief Default TCP port of `http` and `ws` URLs. */
+constexpr std::uint16_t HTTP_DEFAULT_PORT = 80;
+/** @brief Default TCP port of `https` and `wss` URLs. */
 constexpr std::uint16_t HTTPS_DEFAULT_PORT = 443;
 
 /** @brief URL scheme understood by the client library. */

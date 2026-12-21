@@ -32,13 +32,18 @@ SOFTWARE.
 
 namespace transport {
 
-/** @brief Named defaults for response compression. */
+/** @brief Bodies smaller than this are left alone. */
 constexpr std::size_t COMPRESSION_DEFAULT_THRESHOLD = 1024;
-constexpr int         GZIP_DEFAULT_LEVEL            = 6;
-constexpr int         BROTLI_DEFAULT_QUALITY        = 5;
-constexpr int         BROTLI_DEFAULT_WINDOW         = 22;
-constexpr std::size_t COMPRESSION_FAST_THRESHOLD    = 2048;
-constexpr int         BROTLI_FAST_WINDOW            = 18;
+/** @brief Default gzip level, 1-9. */
+constexpr int GZIP_DEFAULT_LEVEL = 6;
+/** @brief Default Brotli quality, 0-11. */
+constexpr int BROTLI_DEFAULT_QUALITY = 5;
+/** @brief Default Brotli window size, 10-24. */
+constexpr int BROTLI_DEFAULT_WINDOW = 22;
+/** @brief Threshold used by `CompressionPolicy::Fast()` for large bodies. */
+constexpr std::size_t COMPRESSION_FAST_THRESHOLD = 2048;
+/** @brief Smaller Brotli window used by `CompressionPolicy::Fast()`. */
+constexpr int BROTLI_FAST_WINDOW = 18;
 
 /**
  * @brief Content coding a response can be sent with.
