@@ -37,13 +37,10 @@ jobs:
 
     steps:
       - name: Checkout
-        # This job intentionally pushes the refreshed benchmark results to the automation branch
-        # that its pull request is opened from.
-        # ci:allow-persist-credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           fetch-depth: 0
-          persist-credentials: true
+          persist-credentials: false
 
       - name: Install build tools
         run: |
@@ -114,40 +111,91 @@ jobs:
             exit 0
           fi
 
-          # `master` is protected (pull request required, verified signatures, no direct push), so
-          # the refreshed files are published on a dedicated automation branch that the workflow
-          # proposes as a pull request. The branch is replaced in place on every run, which keeps
-          # a single reviewable pull request up to date.
+          # `master` requires verified signatures, and a local `git commit` pushed by the runner
+          # is unsigned, which blocks merging the refresh pull request. Use GitHub's
+          # `createCommitOnBranch` GraphQL mutation instead: GitHub signs the commit on the server
+          # side and marks it verified. The automation branch is reset to the current `master`
+          # head first so each run still replaces the branch contents with a single commit.
+          # `-F force=true` is a boolean; `-f` would send the string "true" and fail validation.
           branch="automation/benchmark-refresh"
           short_sha="${SOURCE_COMMIT::7}"
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add README.md benchmarks/baseline.json
-          git commit -m "chore(benchmark): refresh results for ${short_sha} [skip ci]"
+          commit_message="chore(benchmark): refresh results for ${short_sha} [skip ci]"
+          payload_file="$(mktemp)"
+          trap 'rm -f "${payload_file}"' EXIT
 
           pushed=false
           for attempt in 1 2 3; do
-            git fetch origin master || true
-            if ! git rebase origin/master; then
-              git rebase --abort 2>/dev/null || true
+            master_sha="$(gh api "repos/${GH_REPO}/git/ref/heads/master" --jq '.object.sha' 2>/dev/null || true)"
+            if [ -z "${master_sha}" ]; then
               sleep 3
               continue
             fi
-            if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
-              git fetch origin "$branch" || true
-              if git push --force-with-lease origin "HEAD:refs/heads/${branch}"; then
-                pushed=true
-                break
+
+            # Reset the automation branch to the current master head so the refresh pull request
+            # stays a single commit rebased onto master, replacing its previous contents.
+            branch_sha="$(gh api "repos/${GH_REPO}/git/ref/heads/${branch}" --jq '.object.sha' 2>/dev/null || true)"
+            if [ -n "${branch_sha}" ]; then
+              if [ "${branch_sha}" != "${master_sha}" ] && ! gh api --method PATCH \
+                "repos/${GH_REPO}/git/refs/heads/${branch}" \
+                -F "force=true" -f "sha=${master_sha}" >/dev/null 2>&1; then
+                sleep 3
+                continue
               fi
-            elif git push origin "HEAD:refs/heads/${branch}"; then
+            elif ! gh api --method POST "repos/${GH_REPO}/git/refs" \
+              -f "ref=refs/heads/${branch}" \
+              -f "sha=${master_sha}" >/dev/null 2>&1; then
+              sleep 3
+              continue
+            fi
+
+            GH_REPO="${GH_REPO}" BRANCH_NAME="${branch}" EXPECTED_HEAD="${master_sha}" \
+              COMMIT_MESSAGE="${commit_message}" python3 - "${payload_file}" <<'PY'
+          import base64
+          import json
+          import os
+          from pathlib import Path
+          import sys
+
+          additions = [
+              {
+                  "path": path,
+                  "contents": base64.b64encode(Path(path).read_bytes()).decode("ascii"),
+              }
+              for path in ("README.md", "benchmarks/baseline.json")
+          ]
+          payload = {
+              "query": (
+                  "mutation($input: CreateCommitOnBranchInput!) {"
+                  " createCommitOnBranch(input: $input) { commit { oid } }"
+                  "}"
+              ),
+              "variables": {
+                  "input": {
+                      "branch": {
+                          "repositoryNameWithOwner": os.environ["GH_REPO"],
+                          "branchName": os.environ["BRANCH_NAME"],
+                      },
+                      "message": {"headline": os.environ["COMMIT_MESSAGE"]},
+                      "expectedHeadOid": os.environ["EXPECTED_HEAD"],
+                      "fileChanges": {"additions": additions},
+                  }
+              },
+          }
+          Path(sys.argv[1]).write_text(json.dumps(payload), encoding="utf-8")
+          PY
+
+            if commit_oid="$(gh api graphql --input "${payload_file}" \
+              -H "Content-Type: application/json" \
+              --jq '.data.createCommitOnBranch.commit.oid')" &&
+              [ -n "${commit_oid}" ] && [ "${commit_oid}" != "null" ]; then
+              echo "Created signed benchmark refresh commit ${commit_oid}."
               pushed=true
               break
             fi
             sleep 3
           done
-          if [ "$pushed" != "true" ]; then
-            echo "Unable to push the benchmark refresh branch ${branch}." >&2
+          if [ "${pushed}" != "true" ]; then
+            echo "Unable to publish the benchmark refresh branch ${branch}." >&2
             exit 1
           fi
 
@@ -157,6 +205,7 @@ jobs:
           - Source commit: \`${SOURCE_COMMIT}\`
           - Workflow run: ${RUN_URL}
           - Branch: \`${branch}\` (replaced in place by each run)
+          - Commit: created through the GitHub API, signed and verified
 
           \`master\` is protected against direct pushes, so this pull request is opened by \`github-actions[bot]\`. Keep \`[skip ci]\` in the title when merging so the merge does not trigger another benchmark run."
           if [ -s benchmark-output/regressions.md ]; then
@@ -165,21 +214,21 @@ jobs:
           One or more metrics exceeded their tolerance: the affected baseline entries were kept unchanged and the \`performance-regression\` issue was updated. See the \`jspronet-benchmark-report\` artifact for the before/after table."
           fi
 
-          existing="$(gh pr list --head "$branch" --base master --state open --limit 1 --json number --jq '.[0].number // empty')"
-          if [ -n "$existing" ]; then
-            gh pr edit "$existing" --title "$pr_title" --body "$pr_body"
+          existing="$(gh pr list --head "${branch}" --base master --state open --limit 1 --json number --jq '.[0].number // empty')"
+          if [ -n "${existing}" ]; then
+            gh pr edit "${existing}" --title "${pr_title}" --body "${pr_body}"
             echo "Updated pull request #${existing}."
-            echo "number=${existing}" >> "$GITHUB_OUTPUT"
+            echo "number=${existing}" >> "${GITHUB_OUTPUT}"
           else
             # Requires "Allow GitHub Actions to create and approve pull requests" in
             # Settings -> Actions -> General.
-            if ! pr_url="$(gh pr create --base master --head "$branch" --title "$pr_title" --body "$pr_body")"; then
+            if ! pr_url="$(gh pr create --base master --head "${branch}" --title "${pr_title}" --body "${pr_body}")"; then
               echo "Unable to open the benchmark refresh pull request." >&2
               echo "Enable 'Allow GitHub Actions to create and approve pull requests' in Settings -> Actions -> General." >&2
               exit 1
             fi
             echo "Opened pull request: ${pr_url}"
-            echo "url=${pr_url}" >> "$GITHUB_OUTPUT"
+            echo "url=${pr_url}" >> "${GITHUB_OUTPUT}"
           fi
 
       - name: Upload benchmark report

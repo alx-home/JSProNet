@@ -39,8 +39,9 @@ The `CI guard` workflow (`scripts/check-workflows.mjs`) enforces the mechanical 
   workflows; keep "Send write tokens to workflows from pull requests" and "Send secrets to
   workflows from pull requests" disabled. Enable "Allow GitHub Actions to create and approve pull
   requests" so the Benchmark workflow can open the `automation/benchmark-refresh` pull request
-  (`master` rejects direct pushes). The workflow only creates that one branch and pull request; it
-  never approves or merges them.
+  (`master` rejects direct pushes and requires verified signatures). The workflow only creates that
+  one branch and pull request, and it commits through the GitHub GraphQL API so the commit is
+  signed by GitHub; it never approves or merges them.
 - **Settings → Branches → `master`**: require a pull request plus Code Owner review
   (`.github/CODEOWNERS`) and passing checks; disallow force pushes.
 - **Settings → Environments → `github-pages`**: the PR coverage preview deploys here. If you add
