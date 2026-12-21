@@ -32,6 +32,8 @@ served whenever the installed TLS engine advertises `"h2"` through ALPN and the 
 
 ## 2. Reverse proxy templates
 
+Ready-to-copy templates live in [`examples/reverse-proxy/`](../examples/reverse-proxy) (`Caddyfile`, `nginx.conf`, `traefik.yml`). Use `api.example.com` and the placeholder `REPLACE_WITH_SECRET` as the names to replace with your own host and shared secret. The [`examples/rest_api.cpp`](../examples/rest_api.cpp) server (`rest_api --exposure reverse-proxy --allowed-host <host> --secret <secret>`) is a runnable backend for exercising them; [`examples/README.md`](../examples/README.md) covers the walkthrough.
+
 ### Caddy
 
 ```caddyfile

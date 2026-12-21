@@ -1,0 +1,26 @@
+# Caddy reverse proxy template for JSProNet.
+#
+# Replace api.example.com with your public hostname and export the same shared secret the backend
+# was started with (at least 16 characters), for example:
+#   PowerShell: $env:JSPRONET_SECRET = "<secret>"; caddy run --config Caddyfile
+#   bash:       JSPRONET_SECRET="<secret>" caddy run --config Caddyfile
+# Caddy obtains and renews the certificate automatically and relays WebSocket upgrades as-is.
+
+api.example.com {
+    # Needs the caddy-ratelimit plugin (github.com/mholt/caddy-ratelimit); remove this block if
+    # your Caddy build does not include it. The values mirror the backend's default token bucket.
+    rate_limit {
+        zone jspronet {
+            key {remote_host}
+            events 40
+            window 1s
+        }
+    }
+
+    reverse_proxy 127.0.0.1:8080 {
+        # Overwrite any client-supplied value: the backend trusts X-JSProNet-Auth only from a
+        # loopback proxy peer, and overwriting it here keeps clients from supplying their own.
+        header_up X-JSProNet-Auth {$JSPRONET_SECRET}
+        header_up X-Forwarded-For {remote_host}
+    }
+}

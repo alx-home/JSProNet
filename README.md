@@ -244,14 +244,16 @@ target_link_libraries(your_target PRIVATE alx-home::jspronet)
 
 - [Basic usage](#basic-usage) below is a complete HTTP and WebSocket echo server.
 - The [loopback integration test](tests/TransportIntegrationTest.cpp) drives an HTTP upgrade and WebSocket frames over real TCP sockets.
+- The self-contained [examples/](examples/README.md) folder builds a JSON REST API (typed `alx-home/json` structs, CRUD, a `/ws` echo endpoint) and a native WebSocket client, plus reverse-proxy templates. Turn it on with `-DJSPRONET_BUILD_EXAMPLES=ON` (`jspronet_example_rest_api`, `jspronet_example_websocket_client`), or configure `examples/` as a standalone CMake project that fetches JSProNet and alx-home/json.
 
 ### Useful cache variables
 
 - `JSPRONET_BUILD_TESTS` builds the Catch2 tests. It exists only when `JSProNet` is the top-level project, where it defaults to `BUILD_TESTING` (`ON` unless you turn it off). As a subproject, the tests are not built unless you set it to `ON`.
+- `JSPRONET_BUILD_EXAMPLES` (default `OFF`) builds the targets under [examples/](examples/README.md) (`jspronet_example_rest_api` and `jspronet_example_websocket_client`). The examples follow the same clang-tidy/clangd settings as the library when those checks are enabled.
 - `JSPRONET_CLANG_TIDY` (default `ON`) runs `clang-tidy` on every JSProNet translation unit as part of the normal compilation, through CMake's `CXX_CLANG_TIDY` target property and the repository's `.clang-tidy`; fetched dependencies are not linted. If no `clang-tidy` executable is found, configure prints a warning and skips it. `JSPRONET_CLANG_TIDY_EXECUTABLE` overrides the auto-detected binary (searched as `clang-tidy`, `clang-tidy-22` … `clang-tidy-18`). `JSPRONET_CLANG_TIDY_STRICT=ON` makes findings fail the build; it defaults to `ON`. The GitHub test workflows install `clang-tidy` and compile with the option enabled.
 - `JSPRONET_COMPRESSION` (`none`/`zlib`/`zlib-ng`), `JSPRONET_BROTLI` and `JSPRONET_HTTP2` add content coding and HTTP/2 (over TLS through ALPN `h2` and cleartext `h2c`); see [Compression](#compression) and [HTTP/2](#http2).
 - `JSPROCPP_FETCH_BUILD_TOOLS`, `JSPROCPP_BUILD_TOOLS_GIT_REPOSITORY`, `JSPROCPP_BUILD_TOOLS_GIT_TAG`, `JSPROCPP_FETCH_CPP_UTILS`, `JSPROCPP_CPP_UTILS_GIT_REPOSITORY` and `JSPROCPP_CPP_UTILS_GIT_TAG` apply when `JSProNet` fetches JSProCpp (see the [JSProCpp README](https://github.com/alx-home/JSProCpp#useful-cache-variables)).
-- CMake's `FETCHCONTENT_SOURCE_DIR_<NAME>` variables point a dependency at a local checkout for offline or mirrored builds: `JSPROCPP`, `LLHTTP`, `WSLAY`, `NGHTTP2` and `CATCH2`, plus JSProCpp's `ALX_HOME_BUILD_TOOLS` and `ALX_HOME_CPP_UTILS`. A local llhttp checkout needs the release layout (a `release/*` branch, which contains the generated C sources).
+- CMake's `FETCHCONTENT_SOURCE_DIR_<NAME>` variables point a dependency at a local checkout for offline or mirrored builds: `JSPROCPP`, `LLHTTP`, `WSLAY`, `NGHTTP2` and `CATCH2`, plus JSProCpp's `ALX_HOME_BUILD_TOOLS` and `ALX_HOME_CPP_UTILS`. For the standalone [examples/](examples/README.md) build, add `JSPRONET` and `JSON` (alx-home/json's own dependency names are `BUILD_TOOLS` and `CPP_UTILS`). A local llhttp checkout needs the release layout (a `release/*` branch, which contains the generated C sources).
 
 ## Quick start
 
@@ -1377,7 +1379,7 @@ On top of the policy the transport exposes two deployment controls: `ServerConfi
 
 ### JSON
 
-`JSProNet` does not bundle a JSON parser or serializer. Parse and serialize request and response bodies with [alx-home/json](https://github.com/alx-home/json), the companion typed JSON library for C++20 with compile-time reflection (`js::Parse` / `js::Stringify` over `PROTOTYPE` structs), then pass the result to `HttpResponse::Json` or read it from a request body.
+`JSProNet` does not bundle a JSON parser or serializer. Parse and serialize request and response bodies with [alx-home/json](https://github.com/alx-home/json), the companion typed JSON library for C++20 with compile-time reflection (`js::Parse` / `js::Stringify` over `PROTOTYPE` structs), then pass the result to `HttpResponse::Json` or read it from a request body. [examples/rest_api.cpp](examples/rest_api.cpp) is a complete REST API built this way (typed request/response structs, validation, JSON error bodies) and [examples/README.md](examples/README.md) walks through it.
 
 ## Scope and non-goals
 
@@ -1784,6 +1786,8 @@ cmake --build build --target JSProNet
 ```
 
 Client sources are always compiled into `JSProNet`; add `-DJSPRONET_HTTP2=ON` for the HTTP/2 client/server driver, `-DJSPRONET_COMPRESSION=zlib` (or `zlib-ng`) for gzip decoding/encoding, and `-DJSPRONET_BROTLI=ON` for brotli. Public headers are organised under `include/jspronet/core/`, `include/jspronet/http/`, `include/jspronet/websocket/`, `include/jspronet/client/` and `include/jspronet/server/`.
+
+To build the runnable examples as well, add `-DJSPRONET_BUILD_EXAMPLES=ON` (and `--target jspronet_example_rest_api jspronet_example_websocket_client`); [examples/README.md](examples/README.md) shows the full five-minute walkthrough and the standalone build.
 
 ## License
 

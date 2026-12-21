@@ -1,0 +1,32 @@
+# Traefik dynamic configuration template for JSProNet (file provider).
+#
+# Replace api.example.com and REPLACE_WITH_SECRET (must match the backend's --secret). The router
+# assumes a static configuration with a `websecure` entry point on 443 and a `le` ACME cert
+# resolver; adjust both to your setup. Traefik relays WebSocket upgrades and appends the client
+# address to X-Forwarded-For, which the backend reads from the right (trusted_proxy_hops_ = 1).
+
+http:
+  middlewares:
+    jspronet-auth-header:
+      headers:
+        # Overwrite any client-supplied value with the backend shared secret.
+        customRequestHeaders:
+          X-JSProNet-Auth: "REPLACE_WITH_SECRET"
+    jspronet-ratelimit:
+      rateLimit:
+        # Mirrors the backend's default per-client bucket (20 requests/second, burst 40).
+        average: 20
+        burst: 40
+  routers:
+    jspronet:
+      rule: Host(`api.example.com`)
+      entryPoints: [websecure]
+      tls:
+        certResolver: le
+      middlewares: [jspronet-ratelimit, jspronet-auth-header]
+      service: jspronet
+  services:
+    jspronet:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:8080

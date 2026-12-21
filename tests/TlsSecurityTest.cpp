@@ -229,9 +229,11 @@ struct ServerGuard {
 
 using TestClock = std::chrono::steady_clock;
 
+constexpr std::chrono::milliseconds DEFAULT_WAIT_BUDGET{10'000};
+
 template <typename T>
 T
-ValueOf(Promise<T>& promise, std::chrono::milliseconds budget = std::chrono::milliseconds{10000}) {
+ValueOf(Promise<T>& promise, std::chrono::milliseconds budget = DEFAULT_WAIT_BUDGET) {
    auto const deadline = TestClock::now() + budget;
    while (!promise.Done() && TestClock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::milliseconds{1});
