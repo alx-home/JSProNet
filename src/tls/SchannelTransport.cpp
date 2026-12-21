@@ -230,40 +230,6 @@ UpdateInput(
    }
 }
 
-std::vector<BYTE>
-BuildAlpnProtocols(std::vector<std::string> const& protocols) {
-   if (protocols.empty()) {
-      return {};
-   }
-
-   std::vector<BYTE> wire{};
-   for (auto const& protocol : protocols) {
-      if (protocol.empty() || protocol.size() > MAX_ALPN_NAME_BYTES) {
-         throw TransportError{ErrorCode::TLS, "Invalid ALPN protocol name"};
-      }
-
-      wire.push_back(static_cast<BYTE>(protocol.size()));
-      wire.insert(wire.end(), protocol.begin(), protocol.end());
-   }
-
-   auto const        lists_offset    = offsetof(SEC_APPLICATION_PROTOCOLS, ProtocolLists);
-   auto const        protocol_offset = offsetof(SEC_APPLICATION_PROTOCOL_LIST, ProtocolList);
-   std::vector<BYTE> storage(lists_offset + protocol_offset + wire.size(), 0);
-
-   auto* protocols_header = BytePtr<SEC_APPLICATION_PROTOCOLS>(storage.data());
-   auto* list =
-     BytePtr<SEC_APPLICATION_PROTOCOL_LIST>(std::span{storage}.subspan(lists_offset).data());
-
-   protocols_header->ProtocolListsSize = static_cast<unsigned long>(protocol_offset + wire.size());
-   list->ProtoNegoExt                  = SecApplicationProtocolNegotiationExt_ALPN;
-   list->ProtocolListSize              = static_cast<unsigned short>(wire.size());
-
-   std::memcpy(
-     std::span{storage}.subspan(lists_offset + protocol_offset).data(), wire.data(), wire.size()
-   );
-   return storage;
-}
-
 Promise<void>
 WriteOutputToken(OutputBuffers const& output, std::shared_ptr<ITransport> const& inner) {
    return Promise<void>{[&output, inner]() -> Promise<void> {
@@ -447,6 +413,40 @@ ValidateServerCertificate(
 }
 
 }  // namespace
+
+std::vector<BYTE>
+BuildAlpnProtocols(std::vector<std::string> const& protocols) {
+   if (protocols.empty()) {
+      return {};
+   }
+
+   std::vector<BYTE> wire{};
+   for (auto const& protocol : protocols) {
+      if (protocol.empty() || protocol.size() > MAX_ALPN_NAME_BYTES) {
+         throw TransportError{ErrorCode::TLS, "Invalid ALPN protocol name"};
+      }
+
+      wire.push_back(static_cast<BYTE>(protocol.size()));
+      wire.insert(wire.end(), protocol.begin(), protocol.end());
+   }
+
+   auto const        lists_offset    = offsetof(SEC_APPLICATION_PROTOCOLS, ProtocolLists);
+   auto const        protocol_offset = offsetof(SEC_APPLICATION_PROTOCOL_LIST, ProtocolList);
+   std::vector<BYTE> storage(lists_offset + protocol_offset + wire.size(), 0);
+
+   auto* protocols_header = BytePtr<SEC_APPLICATION_PROTOCOLS>(storage.data());
+   auto* list =
+     BytePtr<SEC_APPLICATION_PROTOCOL_LIST>(std::span{storage}.subspan(lists_offset).data());
+
+   protocols_header->ProtocolListsSize = static_cast<unsigned long>(protocol_offset + wire.size());
+   list->ProtoNegoExt                  = SecApplicationProtocolNegotiationExt_ALPN;
+   list->ProtocolListSize              = static_cast<unsigned short>(wire.size());
+
+   std::memcpy(
+     std::span{storage}.subspan(lists_offset + protocol_offset).data(), wire.data(), wire.size()
+   );
+   return storage;
+}
 
 std::string
 SchannelError(SECURITY_STATUS status) {

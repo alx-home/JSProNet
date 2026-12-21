@@ -12,6 +12,9 @@ project(JSProNet VERSION 2.0.0 LANGUAGES C CXX)
 # `JSPRONET_CLANG_TIDY_STRICT=OFF` exists only as an escape hatch for local experiments.
 option(JSPRONET_CLANG_TIDY "Run clang-tidy on JSProNet targets as part of compilation" ON)
 option(JSPRONET_CLANG_TIDY_STRICT "Treat clang-tidy diagnostics as build errors" ON)
+# The helpers below are functions, so they can be called from subdirectories (examples/) or from a
+# parent project that adds JSProNet. Variables cached here are therefore visible everywhere.
+set(JSPRONET_CLANG_TIDY_COMMAND "" CACHE INTERNAL "clang-tidy command line applied by jspronet_enable_clang_tidy")
 if(JSPRONET_CLANG_TIDY)
     # Versioned names come first: a distribution's older unversioned clang-tidy (for example 18
     # on Ubuntu 24.04) does not understand every option in `.clang-tidy`, while an installed
@@ -61,6 +64,7 @@ if(JSPRONET_CLANG_TIDY)
             # WarningsAsErrors; keep the build green while still reporting every finding.
             list(APPEND _jspronet_clang_tidy "--warnings-as-errors=-*")
         endif()
+        set(JSPRONET_CLANG_TIDY_COMMAND "${_jspronet_clang_tidy}" CACHE INTERNAL "clang-tidy command line applied by jspronet_enable_clang_tidy")
         message(STATUS "JSProNet: clang-tidy enabled (${JSPRONET_CLANG_TIDY_EXECUTABLE}, strict=${JSPRONET_CLANG_TIDY_STRICT})")
     endif()
 endif()
@@ -76,6 +80,9 @@ endif()
 # Only LLVM 22 or newer is accepted for the same reason as clang-tidy: older releases ignore
 # options in `.clang-tidy` and report false positives on Catch2 macros.
 option(JSPRONET_CLANGD "Check JSProNet targets with clangd as part of the build" ON)
+# Empty when clangd checks are unavailable; read by jspronet_enable_clangd() from any directory.
+set(JSPRONET_CLANGD_COMMAND "" CACHE INTERNAL "clangd executable used by jspronet_enable_clangd")
+set(JSPRONET_CLANGD_HEADER_DEPENDS "" CACHE INTERNAL "JSProNet headers a clangd stamp depends on")
 if(JSPRONET_CLANGD)
     find_program(JSPRONET_CLANGD_EXECUTABLE NAMES clangd-22 clangd)
     if(NOT JSPRONET_CLANGD_EXECUTABLE)
@@ -104,15 +111,20 @@ if(JSPRONET_CLANGD)
     endif()
     if(JSPRONET_CLANGD)
         set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-        file(GLOB_RECURSE JSPRONET_CLANGD_HEADER_DEPENDS CONFIGURE_DEPENDS
+        file(GLOB_RECURSE _jspronet_clangd_header_depends CONFIGURE_DEPENDS
             "${CMAKE_CURRENT_SOURCE_DIR}/include/*.h"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp")
+        # Cached so that jspronet_enable_clangd() can use them from any directory.
+        set(JSPRONET_CLANGD_COMMAND "${JSPRONET_CLANGD_EXECUTABLE}" CACHE INTERNAL
+            "clangd executable used by jspronet_enable_clangd")
+        set(JSPRONET_CLANGD_HEADER_DEPENDS "${_jspronet_clangd_header_depends}" CACHE INTERNAL
+            "JSProNet headers a clangd stamp depends on")
         message(STATUS "JSProNet: clangd checks enabled (${JSPRONET_CLANGD_EXECUTABLE})")
     endif()
 endif()
 function(jspronet_enable_clangd target)
-    if(NOT JSPRONET_CLANGD)
+    if(NOT JSPRONET_CLANGD_COMMAND)
         return()
     endif()
     get_target_property(_sources ${target} SOURCES)
@@ -132,11 +144,11 @@ function(jspronet_enable_clangd target)
         add_custom_command(
             OUTPUT "${_stamp}"
             COMMAND "${CMAKE_COMMAND}"
-                    "-DJSPRONET_CLANGD=${JSPRONET_CLANGD_EXECUTABLE}"
+                    "-DJSPRONET_CLANGD=${JSPRONET_CLANGD_COMMAND}"
                     "-DJSPRONET_SOURCE=${_abs_source}"
                     "-DJSPRONET_CDB_DIR=${CMAKE_BINARY_DIR}"
                     "-DJSPRONET_STAMP=${_stamp}"
-                    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ClangdCheck.cmake"
+                    -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/cmake/ClangdCheck.cmake"
             DEPENDS "${_abs_source}" "${CMAKE_BINARY_DIR}/compile_commands.json"
                     ${JSPRONET_CLANGD_HEADER_DEPENDS}
             COMMENT "clangd ${_relative}"
@@ -146,8 +158,8 @@ function(jspronet_enable_clangd target)
     add_dependencies(${target} jspronet_clangd_${target})
 endfunction()
 function(jspronet_enable_clang_tidy target)
-    if(JSPRONET_CLANG_TIDY)
-        set_target_properties(${target} PROPERTIES CXX_CLANG_TIDY "${_jspronet_clang_tidy}")
+    if(JSPRONET_CLANG_TIDY_COMMAND)
+        set_target_properties(${target} PROPERTIES CXX_CLANG_TIDY "${JSPRONET_CLANG_TIDY_COMMAND}")
     endif()
     jspronet_enable_clangd(${target})
 endfunction()
@@ -592,11 +604,12 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     option(JSPRONET_BUILD_TESTS "Build transport tests" ${BUILD_TESTING})
 endif()
 option(JSPRONET_BUILD_FUZZERS "Build libFuzzer targets" OFF)
+option(JSPRONET_BUILD_EXAMPLES "Build the self-contained examples under examples/" OFF)
 
-# HTTP/2 cleartext (h2c). Multiplexing is a protocol engine, not something worth re-implementing, so
-# nghttp2 does HPACK, stream state and flow control; this library supplies the I/O and the handler
-# seam.
-option(JSPRONET_HTTP2 "Enable HTTP/2 cleartext (h2c) through nghttp2" OFF)
+# HTTP/2, over TLS (ALPN h2) and cleartext (h2c). Multiplexing is a protocol engine, not something
+# worth re-implementing, so nghttp2 does HPACK, stream state and flow control; this library
+# supplies the I/O and the handler seam.
+option(JSPRONET_HTTP2 "Enable HTTP/2 (TLS ALPN h2 and cleartext h2c) through nghttp2" OFF)
 if(JSPRONET_BUILD_TESTS)
     if(NOT TARGET Catch2::Catch2WithMain)
         FetchContent_Declare(Catch2
@@ -750,6 +763,12 @@ target_link_libraries(security_server PRIVATE JSProNet)
 add_executable(security_server_secure tests/SecurityServerSecure.cpp)
 jspronet_enable_clang_tidy(security_server_secure)
 target_link_libraries(security_server_secure PRIVATE JSProNet)
+
+# Opt-in examples (REST API + JSON, WebSocket client). They are a separate CMake project so they
+# can also be configured on their own; see examples/README.md.
+if(JSPRONET_BUILD_EXAMPLES)
+    add_subdirectory(examples)
+endif()
 
 # Fuzzers are opt-in and never built by default: they need Clang's libFuzzer runtime, which is
 # absent from a normal MSVC or GCC toolchain. Rather than keying the gate on a compiler name, the

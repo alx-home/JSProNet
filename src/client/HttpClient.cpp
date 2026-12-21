@@ -420,8 +420,15 @@ private:
    }
 
    Promise<std::shared_ptr<Http2ClientConnection>> DialH2Impl(Url url) {
-      auto alpn   = url.Secure() ? std::vector<std::string>{"h2"} : std::vector<std::string>{};
+      bool const secure = url.Secure();
+      auto alpn = secure ? std::vector<std::string>{"h2", "http/1.1"} : std::vector<std::string>{};
       auto dialed = co_await Dial(std::move(url), std::move(alpn));
+
+      if (secure && dialed.alpn_ != "h2") {
+         dialed.socket_->Stop();
+         throw TransportError{ErrorCode::HTTP2, "Server did not negotiate HTTP/2 through ALPN"};
+      }
+
       co_return Http2ClientConnection::Create(
         std::move(dialed.socket_), config_.limits_, config_.timeouts_
       );

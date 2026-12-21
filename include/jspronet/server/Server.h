@@ -259,6 +259,12 @@ struct ServerConfig {
     * ALPN, so prior knowledge is the only negotiation available, and browsers will not use `h2c`
     * without it being explicitly configured anyway.
     *
+    * This flag only governs that cleartext sniffing. HTTP/2 over TLS is negotiated by ALPN: when
+    * the TLS engine advertises `"h2"` in its `alpn_protocols_` and the handshake selects it, the
+    * connection is served by the HTTP/2 driver regardless of `http2_`, and a TLS connection that
+    * did not select `h2` is never sniffed for the cleartext preface. `Secure()` leaves this flag
+    * `false` for every profile.
+    *
     * Only declared where nghttp2 is linked, so selecting it on a build without HTTP/2 is a compile
     * error rather than a silent no-op.
     */
@@ -763,7 +769,8 @@ private:
 
 #if JSPRONET_HAS_HTTP2
    /**
-    * @brief Serve a connection as cleartext HTTP/2.
+    * @brief Serve a connection as HTTP/2: cleartext `h2c` with prior knowledge, or over TLS after
+    *        ALPN selected `h2`.
     *
     * @param state Server state.
     * @param socket Adopted connection.
@@ -779,7 +786,8 @@ private:
    ) noexcept(false);
 
    /**
-    * @brief Coroutine body of `ServeHttp2Connection`.
+    * @brief Coroutine body of `ServeHttp2Connection`; each stream's handler runs on the handler
+    *        pool, so multiplexed requests of one connection execute in parallel.
     *
     * @param state Server state.
     * @param socket Adopted connection.

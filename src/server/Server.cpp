@@ -465,7 +465,9 @@ struct Server::State {
          return Http2Negotiation::FORCE_H2;
       }
 
-      if (config_.http2_ && negotiated.empty()) {
+      // Cleartext `h2c` sniffing is for plain connections only: over TLS, RFC 9113 3.2 requires
+      // ALPN to select `h2`, and a TLS connection without that selection stays HTTP/1.1.
+      if (config_.http2_ && negotiated.empty() && !config_.tls_->Secured()) {
          return Http2Negotiation::MAYBE_H2;
       }
 #else
@@ -862,7 +864,8 @@ Server::ServeProtocolBody(
 
    // One read decides the protocol. An HTTP/2 client opens with a literal preface that llhttp would
    // reject, so the branch has to happen before the HTTP/1.1 parser ever sees a byte. Over TLS, an
-   // ALPN negotiation of `h2` selects HTTP/2 directly; cleartext `h2c` requires `http2_`.
+   // ALPN negotiation of `h2` selects HTTP/2 directly, whatever `http2_` says; cleartext `h2c` is
+   // opted into through `http2_` and prior knowledge of the preface.
 #if JSPRONET_HAS_HTTP2
    auto const mode = state->Http2ModeFor(socket, over_limit);
    if (mode != State::Http2Negotiation::SKIP) {

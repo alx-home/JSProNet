@@ -65,9 +65,19 @@ struct HttpClientConfig {
    bool follow_redirects_{true};
    /** @brief Whether to advertise and decode gzip/brotli response bodies. */
    bool enable_compression_{true};
-   /** @brief Whether HTTPS origins may negotiate HTTP/2 through ALPN. */
+   /**
+    * @brief Whether HTTPS origins may negotiate HTTP/2 through ALPN.
+    *
+    * When true and built with `JSPRONET_HTTP2=ON`, HTTPS connections offer `h2` followed by
+    * `http/1.1`, multiplex over HTTP/2 when the server selects `h2`, and stay on HTTP/1.1 when it
+    * selects `http/1.1`. Without HTTP/2 or when false, only `http/1.1` is offered.
+    */
    bool enable_http2_{true};
-   /** @brief Use cleartext HTTP/2 prior knowledge for `http://` requests. */
+   /**
+    * @brief Use cleartext HTTP/2 prior knowledge for `http://` requests.
+    *
+    * Requests fail with `ErrorCode::UNSUPPORTED` when the build has no HTTP/2 support.
+    */
    bool prior_knowledge_http2_{false};
    /** @brief Budget for each TCP connect attempt. */
    Duration connect_timeout_{DEFAULT_CONNECT_TIMEOUT};

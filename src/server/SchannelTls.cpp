@@ -30,6 +30,7 @@ SOFTWARE.
 
 #   include <jspronet/core/Transport.h>
 
+#   include "../tls/AlpnPolicy.h"
 #   include "../tls/SchannelTransport.h"
 
 #   include <memory>
@@ -92,6 +93,8 @@ struct SchannelTlsEngine::Impl {
 };
 
 SchannelTlsEngine::SchannelTlsEngine(SchannelServerConfig config) {
+   static_cast<void>(detail::BuildAlpnProtocols(config.alpn_protocols_));
+   detail::ValidateServerAlpn(config.alpn_protocols_);
    auto const flags = ProtocolFlags(config);
 
    impl_                  = std::make_shared<Impl>();

@@ -79,12 +79,15 @@ using Http2RequestHandler = std::function<HttpResponse(HttpRequest const&)>;
 using Http2AsyncRequestHandler = std::function<Promise<HttpResponse>(HttpRequest const&)>;
 
 /**
- * @brief Serve one cleartext HTTP/2 connection until it closes.
+ * @brief Serve one HTTP/2 connection until it closes: cleartext with prior knowledge, or over TLS
+ *        after ALPN selected `h2`.
  *
  * Multiplexed streams arrive over one socket; nghttp2 owns HPACK, stream state, flow control and
  * the settings handshake, and this drives it: feed bytes, dispatch completed requests to the
  * handler, submit responses. Every request on the connection goes through the one handler, which
- * is called on this coroutine; use the async overload to run handlers on other threads.
+ * is called on this coroutine; use the async overload to run handlers on other threads. For a TLS
+ * connection the transport reports the ALPN selection through `NegotiatedProtocol()`, which is
+ * what `Server` uses to route `h2` connections here.
  *
  * @param socket Connection to serve.
  * @param handler Answer for each request.
@@ -106,7 +109,8 @@ using Http2AsyncRequestHandler = std::function<Promise<HttpResponse>(HttpRequest
 );
 
 /**
- * @brief Serve one cleartext HTTP/2 connection, awaiting each handler asynchronously.
+ * @brief Serve one HTTP/2 connection (cleartext `h2c` or TLS with ALPN `h2`), awaiting each
+ *        handler asynchronously.
  *
  * A completed request's handler starts immediately and runs concurrently with other streams on the
  * connection and with I/O. A response is submitted as soon as its handler resolves, so a slow

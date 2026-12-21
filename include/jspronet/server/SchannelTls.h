@@ -42,7 +42,15 @@ struct SchannelServerConfig {
    std::string min_protocol_{"1.2"};
    /** @brief Highest TLS version accepted: `"1.2"` or `"1.3"` (default). */
    std::string max_protocol_{"1.3"};
-   /** @brief ALPN protocols advertised in order of preference (default `http/1.1`). */
+   /**
+    * @brief ALPN protocols advertised in order of preference (default `{"http/1.1"}`).
+    *
+    * The server picks the first entry a client also offers. Use `{"h2", "http/1.1"}` to serve
+    * HTTP/2 over TLS next to HTTP/1.1: a connection whose handshake selects `h2` is handed to the
+    * HTTP/2 driver, and every other connection stays HTTP/1.1. Advertising `"h2"` requires a build
+    * with `JSPRONET_HTTP2=ON`; `"h2c"` is cleartext-only and rejected. An empty list disables
+    * ALPN advertisement.
+    */
    std::vector<std::string> alpn_protocols_{"http/1.1"};
 };
 
@@ -54,8 +62,11 @@ struct SchannelServerConfig {
  * `ErrorCode::UNSUPPORTED`. The engine uses the operating system's Schannel provider, so it links
  * no third-party TLS library. It requires TLS 1.2 or newer, imports the configured PKCS#12
  * certificate with a non-persisted private key, and exposes the encrypted stream through the same
- * `ITransport` seam as plain connections, so HTTP/1.1 and WebSocket work over TLS unchanged.
- * HTTP/2 over TLS is not negotiated by this engine.
+ * `ITransport` seam as plain connections, so HTTP/1.1 and WebSocket work over TLS unchanged. With
+ * `JSPRONET_HTTP2=ON`, advertising `"h2"` in `alpn_protocols_` negotiates HTTP/2 over TLS through
+ * ALPN (RFC 9113 3.2); `Server` routes connections whose handshake selected `h2` to its HTTP/2
+ * driver and keeps every other connection on HTTP/1.1. Without nghttp2 the engine refuses to
+ * advertise `"h2"` instead of negotiating a protocol the server cannot speak.
  *
  * The transport is driven by the `SocketReadiness` poller passed to `Wrap`; completion-port
  * transport decoration is not supported by this engine.
@@ -68,7 +79,9 @@ public:
     * @param config PKCS#12 file and password to load.
     *
     * @throws TransportError with `ErrorCode::TLS` or `ErrorCode::UNSUPPORTED` when the certificate
-    *         cannot be loaded or the backend is not built.
+    *         cannot be loaded or the backend is not built. The ALPN list is validated eagerly:
+    *         empty names, names longer than 255 bytes, `"h2c"`, and `"h2"` without
+    *         `JSPRONET_HTTP2=ON` are rejected with `ErrorCode::TLS`.
     */
    explicit SchannelTlsEngine(SchannelServerConfig config) noexcept(false);
    ~SchannelTlsEngine() override;

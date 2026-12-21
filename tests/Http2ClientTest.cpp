@@ -326,6 +326,19 @@ TEST_CASE("HttpClient selects HTTP/2 through ALPN and falls back to HTTP/1.1", "
    REQUIRE(h1_response.body_ == "/alpn");
    REQUIRE(tls_h1->Alpn() == std::vector<std::string>{"h2", "http/1.1"});
    h1_client.Stop();
+
+   auto                        tls_off = std::make_shared<FakeTlsEngine>("http/1.1");
+   transport::HttpClientConfig off_config{};
+   off_config.tls_          = tls_off;
+   off_config.enable_http2_ = false;
+   transport::HttpClient off_client{readiness, off_config};
+
+   auto       off_request  = off_client.Get(url);
+   auto const off_response = ValueOf(off_request);
+   REQUIRE(off_response.protocol_ == "http/1.1");
+   REQUIRE(off_response.body_ == "/alpn");
+   REQUIRE(tls_off->Alpn() == std::vector<std::string>{"http/1.1"});
+   off_client.Stop();
 }
 
 TEST_CASE("HttpClient rejects an HTTP/2 response past the body limit", "[http2]") {

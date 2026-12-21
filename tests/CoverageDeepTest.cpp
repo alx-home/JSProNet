@@ -636,9 +636,13 @@ public:
       Write(cert2_, TEST_CERT2);
    }
 
-   ~TempPemFiles() {
+   ~TempPemFiles() noexcept {
       std::error_code error{};
-      std::filesystem::remove_all(dir_, error);
+      try {
+         std::filesystem::remove_all(dir_, error);
+      } catch (...) {
+         static_cast<void>(0);  // Best effort cleanup: the test result must not depend on it.
+      }
    }
 
    TempPemFiles(TempPemFiles const&)            = delete;

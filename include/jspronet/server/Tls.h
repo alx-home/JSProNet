@@ -44,7 +44,8 @@ namespace transport {
  * - **yours** - implement `Wrap` around OpenSSL, Schannel, mbedTLS, wolfSSL or a test double;
  * - **layered** - return a transport that itself wraps another transport (compression, recording).
  *
- * The library ships `NullTlsEngine` only. A TLS backend is a deliberate choice by the application,
+ * The library ships `NullTlsEngine` plus the opt-in OpenSSL and Schannel engines
+ * (`OpenSslTls.h`, `SchannelTls.h`). A TLS backend is a deliberate choice by the application,
  * which is why nothing here depends on a particular crypto library.
  */
 class ITlsEngine {

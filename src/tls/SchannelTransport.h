@@ -117,6 +117,15 @@ struct PfxCertificate {
    HCERTSTORE     ReleaseStore() noexcept;
 };
 
+/**
+ * @brief Encode ALPN protocol names into a `SEC_APPLICATION_PROTOCOLS` buffer for Schannel.
+ *
+ * @param protocols Protocol names in preference order; empty returns an empty buffer.
+ *
+ * @throws TransportError with `ErrorCode::TLS` when a name is empty or longer than 255 bytes.
+ */
+[[nodiscard]] std::vector<BYTE> BuildAlpnProtocols(std::vector<std::string> const& protocols);
+
 /** @brief Decode a diagnostic string for a SECURITY_STATUS value. */
 [[nodiscard]] std::string SchannelError(SECURITY_STATUS status);
 

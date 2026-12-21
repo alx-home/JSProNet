@@ -29,6 +29,7 @@ SOFTWARE.
 
 #if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
 
+#   include "../tls/AlpnPolicy.h"
 #   include "../tls/OpenSslTransport.h"
 
 #   include <openssl/err.h>
@@ -270,6 +271,7 @@ OpenSslTlsEngine::OpenSslTlsEngine(OpenSslServerConfig config) {
    impl_             = std::make_shared<Impl>();
    impl_->config_    = std::move(config);
    impl_->alpn_wire_ = BuildAlpnWire(impl_->config_.alpn_protocols_);
+   detail::ValidateServerAlpn(impl_->config_.alpn_protocols_);
    impl_->ctx_       = BuildContext(impl_->config_, impl_->alpn_wire_);
 #   else
    static_cast<void>(config);

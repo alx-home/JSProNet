@@ -25,8 +25,10 @@ server->OnRequest(/* ... */);
 ```
 
 `Secure` also applies hardened limits (body 64 KiB, WS message 1 MiB, header 5 s, idle 30 s,
-256 connections, 64 per peer, pending refusals 64), disables cleartext HTTP/2 (`h2c`), and wires
-`request_guard_`, `response_filter_` and `access_log_`.
+256 connections, 64 per peer, pending refusals 64), sets `ServerConfig::http2_ = false` so cleartext
+HTTP/2 (`h2c`) is disabled for every exposure profile, and wires `request_guard_`,
+`response_filter_` and `access_log_`. HTTP/2 over TLS does not depend on `http2_`: in `DIRECT`, it is
+served whenever the installed TLS engine advertises `"h2"` through ALPN and the client selects it.
 
 ## 2. Reverse proxy templates
 
@@ -130,7 +132,7 @@ options.tls_ = transport::MakeSchannelTlsEngine(transport::SchannelServerConfig{
   .pfx_password_   = pfxPassword,
   .min_protocol_   = "1.2",
   .max_protocol_   = "1.3",
-  .alpn_protocols_ = {"http/1.1"},
+  .alpn_protocols_ = {"h2", "http/1.1"},  // requires JSPRONET_HTTP2=ON
 });
 #else
 options.tls_ = transport::MakeOpenSslTlsEngine(transport::OpenSslServerConfig{
@@ -138,7 +140,7 @@ options.tls_ = transport::MakeOpenSslTlsEngine(transport::OpenSslServerConfig{
   .private_key_file_       = "/etc/ssl/vfrnav/privkey.pem",
   .min_version_            = "1.2",
   .cipher_list_            = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256",
-  .alpn_protocols_         = {"http/1.1"},
+  .alpn_protocols_         = {"h2", "http/1.1"},  // requires JSPRONET_HTTP2=ON
 });
 #endif
 auto policy = transport::Secure(config, options);
@@ -161,6 +163,12 @@ Both built-in engines keep their configuration and support hot reload of certifi
   `ciphersuites_`, `client_ca_file_` + `require_client_cert_` (mTLS), `alpn_protocols_`.
 - Schannel: `SchannelServerConfig::pfx_file_` / `pfx_password_`, `min_protocol_` / `max_protocol_`
   (`1.2`..`1.3`, `1.2`..`1.2` or `1.3`..`1.3`), `alpn_protocols_`.
+
+For both engines `alpn_protocols_` defaults to `{"http/1.1"}`. Set `{"h2", "http/1.1"}` to serve
+HTTP/2 over TLS: the server preference order decides when a client offers both, `h2` hands the
+connection to the HTTP/2 driver and `http/1.1` keeps it on HTTP/1.1. The list is validated when
+the engine is constructed: an empty or over-long name, `"h2c"` (cleartext only), or `"h2"` in a
+build without `JSPRONET_HTTP2=ON` throws `TransportError` with `ErrorCode::TLS`.
 
 Reload after a certificate renewal:
 
@@ -287,8 +295,10 @@ Already in the repository:
   reload/version validation.
 - `tls_security_test` (`tests/TlsSecurityTest.cpp`): end-to-end TLS tests for the `DIRECT`
   profile — HTTPS with hardened headers/HSTS/Secure cookies, TLS version policy, certificate hot
-  reload (including failed reload keeping the old certificate), mutual TLS and HTTP/2 over TLS via
-  ALPN (OpenSSL section runs when OpenSSL is available; Schannel section runs on Windows).
+  reload (including failed reload keeping the old certificate), mutual TLS, ALPN `h2` negotiation
+  and end-to-end HTTP/2 over TLS with its HTTP/1.1 fallback on both engines when built with
+  `JSPRONET_HTTP2=ON` (OpenSSL section runs when OpenSSL is available; Schannel section runs on
+  Windows).
 - Existing regression suites: `robustness_test`, `features_test`, `transport_integration_test`,
   `websocket_protocol_test`, `types_test`.
 - `.github/workflows/build.yml`: Debug, Linux tests with compression + HTTP/2, ASan + UBSan, TSan.
@@ -297,7 +307,9 @@ Already in the repository:
   `transport::Secure`): raw probes over HTTP (`--tls` off) and over TLS (`--tls`, with nmap
   `ssl-enum-ciphers` confirming TLS 1.2/1.3 and no legacy versions), slowhttptest (H/B/R/X), nikto,
   nmap and an HTTP/1.1 `h2load` + `websocat` stress pass. `h2spec` covers the HTTP/2 engine through
-  `security_server`; cleartext `h2c` is deliberately disabled by `Secure`.
+  `security_server`; `Secure` sets `ServerConfig::http2_ = false`, so cleartext `h2c` is
+  deliberately disabled on hardened listeners while HTTP/2 over TLS remains available through ALPN
+  `h2` when the engine advertises it.
 - Fuzz harnesses (`-DJSPRONET_BUILD_FUZZERS=ON -DCMAKE_CXX_COMPILER=clang++`):
   `FuzzHttpRequestParser`, `FuzzWebSocketHandshake`, `FuzzWebSocketProtocol`,
   `FuzzSecurityParsers`. Run each for at least 24 hours before a public launch and on every change
@@ -331,8 +343,10 @@ server log contains no secret, then commission an independent penetration test.
 - [ ] TLS: TLS 1.0/1.1 refused, 1.2/1.3 accepted as configured; certificate reload picks up the new
       certificate without downtime (`ReloadTls`), failed reload keeps old certificate; mTLS rejects
       missing/untrusted client certificates (OpenSSL engine with `client_ca_file_`).
-- [ ] HTTP/2 over TLS: ALPN selects `h2` and requests are served over HTTP/2 (build with
-      `JSPRONET_HTTP2=ON`); `h2c` refused by `Secure`; HTTP/1.1 fallback works.
+- [ ] HTTP/2 over TLS: the engine advertises `{"h2", "http/1.1"}` (build with
+      `JSPRONET_HTTP2=ON`; the constructor rejects `"h2"` otherwise); ALPN selects `h2` and requests
+      are served over HTTP/2 on both the OpenSSL and Schannel engines; an HTTP/1.1-only client falls
+      back to HTTP/1.1; cleartext `h2c` is not served by `Secure` (`http2_` is `false`).
 - [ ] PROXY protocol: spoofed/malformed headers rejected with `400`; client address propagated.
 - [ ] Access log: JSON valid, secrets absent, rotation works, permission of log file restrictive.
 - [ ] Direct exposure: port scan shows only TLS port; certificate chain valid; no debug endpoints.
@@ -406,7 +420,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout server.key -out server.crt -da
   -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
 SECRET="$(python3 -c 'import os; print(os.urandom(24).hex())')"
 ./build-security/security_server_secure --port 18443 --secret "$SECRET" \
-  --tls-cert server.crt --tls-key server.key --alpn http/1.1 \
+  --tls-cert server.crt --tls-key server.key --alpn h2,http/1.1 \
   --rps 100000 --burst 100000 --ban-threshold 100000000 &
 
 # 2. TLS configuration: protocols, ciphers, headers, known TLS issues
@@ -504,9 +518,13 @@ and the process exits non-zero; reproduce with `./build-fuzz/<target> <crash-fil
 
 - mTLS is implemented in the OpenSSL engine (`client_ca_file_` / `require_client_cert_`); the
   Schannel server engine currently does not request client certificates.
-- HTTP/2 over TLS is negotiated through ALPN (`h2`) by the OpenSSL engine when built with
-  `JSPRONET_HTTP2=ON`. If HTTP/2 is not compiled in, configure `alpn_protocols_ = {"http/1.1"}` so
-  clients never select a protocol the server does not serve.
+- HTTP/2 over TLS is negotiated through ALPN (`h2`) by both the OpenSSL and the Schannel server
+  engines when built with `JSPRONET_HTTP2=ON` and configured with `alpn_protocols_ = {"h2",
+  "http/1.1"}` (the default is `{"http/1.1"}`, HTTP/1.1 only). Without HTTP/2 support the engines
+  reject a list containing `"h2"` at construction, so a server never negotiates a protocol it does
+  not serve. The TLS engines are driven by the readiness poller; combining TLS with an I/O
+  completion port is not supported by the built-in engines. HTTP/3, `Upgrade: h2c` and WebSocket
+  over HTTP/2 (RFC 8441) are not implemented.
 - PROXY protocol support is v1 only and is intended for a trusted L4 load balancer in front of the
   listener.
 - In-process rate limiting/bans protect the application; volumetric DDoS protection must be at the

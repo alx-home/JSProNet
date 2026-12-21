@@ -40,11 +40,15 @@ SOFTWARE.
  * OpenSSL available; the Schannel section only on Windows with `JSPRONET_SCHANNEL=ON`.
  */
 
+#include <jspronet/client/HttpClient.h>
 #include <jspronet/client/OpenSslClientTls.h>
+#include <jspronet/client/Url.h>
 #include <jspronet/server/OpenSslTls.h>
 #include <jspronet/server/SchannelTls.h>
 #include <jspronet/server/Security.h>
 #include <jspronet/server/Server.h>
+
+#include <promise/Pool.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -58,6 +62,7 @@ SOFTWARE.
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 #if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
@@ -221,6 +226,28 @@ struct ServerGuard {
       }
    }
 };
+
+using TestClock = std::chrono::steady_clock;
+
+template <typename T>
+T
+ValueOf(Promise<T>& promise, std::chrono::milliseconds budget = std::chrono::milliseconds{10000}) {
+   auto const deadline = TestClock::now() + budget;
+   while (!promise.Done() && TestClock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+   }
+
+   REQUIRE(promise.Done());
+   if (promise.Rejected()) {
+      std::rethrow_exception(promise.Exception());
+   }
+
+   if constexpr (std::is_void_v<T>) {
+      return;
+   } else {
+      return promise.Value();
+   }
+}
 
 }  // namespace
 
@@ -1089,6 +1116,14 @@ TEST_CASE("OpenSSL engine validates TLS policy settings", "[security][tls][opens
       engine.reset();
    }
 
+   // `h2c` is a cleartext-only token (RFC 9113 3.2) and is never advertised through ALPN.
+   {
+      auto settings            = config();
+      settings.alpn_protocols_ = {"h2c"};
+      REQUIRE_THROWS_AS(transport::MakeOpenSslTlsEngine(settings), transport::TransportError);
+   }
+
+#   if defined(JSPRONET_HAS_HTTP2) && JSPRONET_HAS_HTTP2
    // A client that shares no ALPN protocol with the server still completes the handshake.
    {
       transport::SecurityOptions options{};
@@ -1117,6 +1152,20 @@ TEST_CASE("OpenSSL engine validates TLS policy settings", "[security][tls][opens
       REQUIRE(client.Handshake());
       REQUIRE(client.NegotiatedProtocol().empty());
    }
+#   else
+   // Without HTTP/2 support the engine refuses to advertise `h2` instead of negotiating a
+   // protocol the server cannot speak.
+   {
+      auto settings            = config();
+      settings.alpn_protocols_ = {"h2"};
+      REQUIRE_THROWS_AS(transport::MakeOpenSslTlsEngine(settings), transport::TransportError);
+   }
+   {
+      auto settings            = config();
+      settings.alpn_protocols_ = {"h2", "http/1.1"};
+      REQUIRE_THROWS_AS(transport::MakeOpenSslTlsEngine(settings), transport::TransportError);
+   }
+#   endif
 
    // Client engine lifecycle runs through its configured context.
    {
@@ -1217,7 +1266,8 @@ TEST_CASE("OpenSSL ALPN negotiates HTTP/2 over TLS", "[security][tls][openssl][h
 
    transport::ServerConfig config{};
    static_cast<void>(transport::Secure(config, options));
-   REQUIRE(config.http2_);  // TLS keeps HTTP/2 available through ALPN only
+   // `Secure` never enables cleartext `h2c`; HTTP/2 is served over TLS because ALPN selects `h2`.
+   REQUIRE_FALSE(config.http2_);
    auto server = transport::Server::Create(config);
    server->OnRequest([](transport::Server::Request const&) {
       return transport::HttpResponse::Text(transport::Status::OK, "h2 over tls");
@@ -1249,16 +1299,46 @@ TEST_CASE("OpenSSL ALPN negotiates HTTP/2 over TLS", "[security][tls][openssl][h
    OpenSslClient h1_client{port, h1_options};
    REQUIRE(h1_client.Handshake());
    REQUIRE(h1_client.NegotiatedProtocol() == "http/1.1");
+
+   // End to end with HttpClient: the default configuration negotiates h2, and disabling HTTP/2
+   // falls back to HTTP/1.1 on the same listener.
+   Pool<true, 2>               pool{"tls security openssl client"};
+   transport::SocketReadiness  readiness{pool};
+   transport::HttpClientConfig client_config{};
+   client_config.tls_ = transport::MakeOpenSslClientTlsEngine(
+     transport::OpenSslClientConfig{.ca_file_ = cert_path.string()}
+   );
+   transport::HttpClient client{readiness, client_config};
+
+   transport::HttpClientRequest request{};
+   request.method_ = transport::Method::GET;
+   request.url_    = transport::Url::Parse("https://localhost:" + std::to_string(port) + "/");
+   request.headers_.emplace_back("X-JSProNet-Auth", DirectSecret());
+   auto       sent_h2  = client.Send(std::move(request));
+   auto const h2_reply = ValueOf(sent_h2);
+   REQUIRE(h2_reply.status_code_ == 200);
+   REQUIRE(h2_reply.protocol_ == "h2");
+   REQUIRE(h2_reply.body_ == "h2 over tls");
+   client.Stop();
+
+   client_config.enable_http2_ = false;
+   transport::HttpClient        h1_only_client{readiness, client_config};
+   transport::HttpClientRequest h1_request{};
+   h1_request.method_ = transport::Method::GET;
+   h1_request.url_    = transport::Url::Parse("https://localhost:" + std::to_string(port) + "/");
+   h1_request.headers_.emplace_back("X-JSProNet-Auth", DirectSecret());
+   auto       sent_h1  = h1_only_client.Send(std::move(h1_request));
+   auto const h1_reply = ValueOf(sent_h1);
+   REQUIRE(h1_reply.status_code_ == 200);
+   REQUIRE(h1_reply.protocol_ == "http/1.1");
+   REQUIRE(h1_reply.body_ == "h2 over tls");
+   h1_only_client.Stop();
 }
 #   endif
 #endif  // JSPRONET_HAS_TLS
 
 #if defined(JSPRONET_HAS_SCHANNEL) && JSPRONET_HAS_SCHANNEL
-#   include <jspronet/client/HttpClient.h>
 #   include <jspronet/client/SchannelClientTls.h>
-#   include <jspronet/client/Url.h>
-
-#   include <promise/Pool.h>
 
 #   include <vector>
 
@@ -1364,28 +1444,6 @@ struct SchannelFiles {
    }
 };
 
-using TestClock = std::chrono::steady_clock;
-
-template <typename T>
-T
-ValueOf(Promise<T>& promise, std::chrono::milliseconds budget = std::chrono::milliseconds{10000}) {
-   auto const deadline = TestClock::now() + budget;
-   while (!promise.Done() && TestClock::now() < deadline) {
-      std::this_thread::sleep_for(std::chrono::milliseconds{1});
-   }
-
-   REQUIRE(promise.Done());
-   if (promise.Rejected()) {
-      std::rethrow_exception(promise.Exception());
-   }
-
-   if constexpr (std::is_void_v<T>) {
-      return;
-   } else {
-      return promise.Value();
-   }
-}
-
 std::string
 ReadBinaryFile(std::filesystem::path const& path) {
    std::ifstream file{path, std::ios::binary};
@@ -1490,4 +1548,113 @@ TEST_CASE(
 
    client.Stop();
 }
+
+TEST_CASE("Schannel engine validates ALPN protocol lists", "[security][tls][schannel]") {
+   SchannelFiles files{};
+
+   auto config = [&]() {
+      return transport::SchannelServerConfig{
+        .pfx_file_     = files.pfx_.string(),
+        .pfx_password_ = "jspronet",
+      };
+   };
+
+   {
+      auto settings            = config();
+      settings.alpn_protocols_ = {""};
+      REQUIRE_THROWS_AS(transport::MakeSchannelTlsEngine(settings), transport::TransportError);
+   }
+   {
+      constexpr std::size_t OVERSIZED_ALPN_NAME_BYTES = 256;
+      auto                  settings                  = config();
+      settings.alpn_protocols_ = {std::string(OVERSIZED_ALPN_NAME_BYTES, 'a')};
+      REQUIRE_THROWS_AS(transport::MakeSchannelTlsEngine(settings), transport::TransportError);
+   }
+   {
+      auto settings            = config();
+      settings.alpn_protocols_ = {"h2c"};
+      REQUIRE_THROWS_AS(transport::MakeSchannelTlsEngine(settings), transport::TransportError);
+   }
+   {
+      auto settings            = config();
+      settings.alpn_protocols_ = {"http/1.1"};
+      auto engine              = transport::MakeSchannelTlsEngine(settings);
+      REQUIRE(engine != nullptr);
+   }
+   {
+      auto settings            = config();
+      settings.alpn_protocols_ = {"h2", "http/1.1"};
+#   if defined(JSPRONET_HAS_HTTP2) && JSPRONET_HAS_HTTP2
+      auto engine = transport::MakeSchannelTlsEngine(settings);
+      REQUIRE(engine != nullptr);
+#   else
+      REQUIRE_THROWS_AS(transport::MakeSchannelTlsEngine(settings), transport::TransportError);
+#   endif
+   }
+}
+
+#   if defined(JSPRONET_HAS_HTTP2) && JSPRONET_HAS_HTTP2
+TEST_CASE("Schannel ALPN negotiates HTTP/2 over TLS", "[security][tls][schannel][http2]") {
+   SchannelFiles files{};
+
+   transport::SecurityOptions options{};
+   options.exposure_      = transport::Exposure::DIRECT;
+   options.allowed_hosts_ = {"localhost"};
+   options.shared_secret_ = DirectSecret();
+   options.port_          = 0;
+   options.tls_           = transport::MakeSchannelTlsEngine(
+     transport::SchannelServerConfig{
+       .pfx_file_       = files.pfx_.string(),
+       .pfx_password_   = "jspronet",
+       .min_protocol_   = "1.2",
+       .max_protocol_   = "1.3",
+       .alpn_protocols_ = {"h2", "http/1.1"},
+     }
+   );
+
+   transport::ServerConfig config{};
+   static_cast<void>(transport::Secure(config, options));
+   REQUIRE_FALSE(config.http2_);  // HTTP/2 is served through ALPN, never as cleartext `h2c`.
+   auto server = transport::Server::Create(config);
+   server->OnRequest([](transport::Server::Request const&) {
+      return transport::HttpResponse::Text(transport::Status::OK, "h2 over tls");
+   });
+
+   auto const        running = server->Run();
+   ServerGuard const guard{*server, running};
+   auto const        port = server->Port();
+
+   Pool<true, 2>               pool{"tls security schannel alpn client"};
+   transport::SocketReadiness  readiness{pool};
+   transport::HttpClientConfig client_config{};
+   client_config.tls_ = transport::MakeSchannelClientTlsEngine(
+     transport::SchannelClientConfig{.ca_file_ = files.ca_.string()}
+   );
+   transport::HttpClient client{readiness, client_config};
+
+   transport::HttpClientRequest request{};
+   request.method_ = transport::Method::GET;
+   request.url_    = transport::Url::Parse("https://localhost:" + std::to_string(port) + "/");
+   request.headers_.emplace_back("X-JSProNet-Auth", DirectSecret());
+   auto       sent_h2  = client.Send(std::move(request));
+   auto const h2_reply = ValueOf(sent_h2);
+   REQUIRE(h2_reply.status_code_ == 200);
+   REQUIRE(h2_reply.protocol_ == "h2");
+   REQUIRE(h2_reply.body_ == "h2 over tls");
+   client.Stop();
+
+   client_config.enable_http2_ = false;
+   transport::HttpClient        h1_only_client{readiness, client_config};
+   transport::HttpClientRequest h1_request{};
+   h1_request.method_ = transport::Method::GET;
+   h1_request.url_    = transport::Url::Parse("https://localhost:" + std::to_string(port) + "/");
+   h1_request.headers_.emplace_back("X-JSProNet-Auth", DirectSecret());
+   auto       sent_h1  = h1_only_client.Send(std::move(h1_request));
+   auto const h1_reply = ValueOf(sent_h1);
+   REQUIRE(h1_reply.status_code_ == 200);
+   REQUIRE(h1_reply.protocol_ == "http/1.1");
+   REQUIRE(h1_reply.body_ == "h2 over tls");
+   h1_only_client.Stop();
+}
+#   endif
 #endif  // JSPRONET_HAS_SCHANNEL

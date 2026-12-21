@@ -521,9 +521,10 @@ Secure(
    config.require_same_origin_ = !settled.allow_originless_upgrades_;
 
 #if JSPRONET_HAS_HTTP2
-   // Cleartext HTTP/2 (h2c) belongs in front of the application, on the TLS-terminating proxy. Over
-   // TLS, HTTP/2 is only reachable when ALPN negotiated `h2`; `DIRECT` keeps it enabled for that.
-   config.http2_ = policy->IsTls();
+   // Cleartext HTTP/2 (h2c) belongs in front of the application, on the TLS-terminating proxy.
+   // `DIRECT` serves HTTP/2 over TLS through ALPN `h2` (offered by the TLS engine), which does not
+   // depend on the cleartext preface sniffing controlled by `http2_`.
+   config.http2_ = false;
 #endif
 
    auto const shared = policy;

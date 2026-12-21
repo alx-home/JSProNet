@@ -757,8 +757,11 @@ private:
  * @brief Turn `config` into a hardened listener for `options` and install the security hooks.
  *
  * Fills in the listener address, limits, deadlines, connection policy, allowed authorities and
- * origins, disables cleartext HTTP/2, installs the TLS engine from `options.tls_` when given, and
- * wires `request_guard_`, `response_filter_` and `access_log_` to a new `SecurityPolicy`.
+ * origins, disables cleartext HTTP/2 (`ServerConfig::http2_` is set to `false` for every profile),
+ * installs the TLS engine from `options.tls_` when given, and wires `request_guard_`,
+ * `response_filter_` and `access_log_` to a new `SecurityPolicy`. In `DIRECT`, HTTP/2 is still
+ * served over TLS when the installed engine advertises `"h2"` through ALPN: the handshake selects
+ * it, not `http2_`.
  *
  * @param config  Configuration to harden in place; existing handler fields are preserved.
  * @param options Deployment profile and secrets.

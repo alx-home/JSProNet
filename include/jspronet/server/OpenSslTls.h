@@ -50,7 +50,15 @@ struct OpenSslServerConfig {
    std::string client_ca_file_{};
    /** @brief Whether a client certificate is mandatory when @ref client_ca_file_ is set. */
    bool require_client_cert_{false};
-   /** @brief ALPN protocols advertised in order of preference (default `http/1.1`). */
+   /**
+    * @brief ALPN protocols advertised in order of preference (default `{"http/1.1"}`).
+    *
+    * The server picks the first entry a client also offers. Use `{"h2", "http/1.1"}` to serve
+    * HTTP/2 over TLS next to HTTP/1.1: a connection whose handshake selects `h2` is handed to the
+    * HTTP/2 driver, and every other connection stays HTTP/1.1. Advertising `"h2"` requires a build
+    * with `JSPRONET_HTTP2=ON`; `"h2c"` is cleartext-only and rejected. An empty list disables
+    * ALPN advertisement.
+    */
    std::vector<std::string> alpn_protocols_{"http/1.1"};
 };
 
@@ -61,8 +69,10 @@ struct OpenSslServerConfig {
  * otherwise `MakeOpenSslTlsEngine` rejects with `ErrorCode::UNSUPPORTED`. The engine requires
  * TLS 1.2 or newer, loads the configured PEM certificate chain and key, and exposes the TLS layer
  * through the same `ITransport` seam as plain connections, so HTTP/1.1 and WebSocket work over TLS
- * unchanged. HTTP/2 over TLS is not negotiated by this engine; the server-side h2c path remains
- * cleartext only.
+ * unchanged. With `JSPRONET_HTTP2=ON`, advertising `"h2"` in `alpn_protocols_` negotiates HTTP/2
+ * over TLS through ALPN (RFC 9113 3.2); `Server` routes connections whose handshake selected `h2`
+ * to its HTTP/2 driver and keeps every other connection on HTTP/1.1. Without nghttp2 the engine
+ * refuses to advertise `"h2"` instead of negotiating a protocol the server cannot speak.
  *
  * The transport is driven by the `SocketReadiness` poller passed to `Wrap`; completion-port
  * transport decoration is not supported by this engine.
@@ -75,7 +85,9 @@ public:
     * @param config PEM files to load.
     *
     * @throws TransportError with `ErrorCode::TLS` or `ErrorCode::UNSUPPORTED` when the
-    * configuration cannot be loaded or the backend is not built.
+    * configuration cannot be loaded or the backend is not built. The ALPN list is validated
+    * eagerly: empty names, names longer than 255 bytes, `"h2c"`, and `"h2"` without
+    * `JSPRONET_HTTP2=ON` are rejected with `ErrorCode::TLS`.
     */
    explicit OpenSslTlsEngine(OpenSslServerConfig config) noexcept(false);
    ~OpenSslTlsEngine() override;
