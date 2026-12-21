@@ -65,8 +65,8 @@ int main() {
 
    // WebSocket on the same port: echo every message back.
    server->OnUpgrade([](transport::Server::Request const& request, std::shared_ptr<transport::AsyncSocket> socket) {
-      return Promise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
-         auto stream = co_await transport::WebSocketStream::Accept(socket, raw);
+      return Promise<void>{[raw = request.Raw(), limits = request.ConfiguredLimits(), socket]() -> Promise<void> {
+         auto stream = co_await transport::WebSocketStream::Accept(socket, raw, limits);
          while (auto message = co_await stream->Read()) {
             co_await stream->WriteText(*message);
          }
@@ -111,8 +111,8 @@ The promise layer costs little because it does little: a wait that can be satisf
 | Request body streaming | `Server::OnRequest(StreamingRequestHandler)` + `RequestStream`: read fixed-length or chunked uploads chunk by chunk instead of buffering them whole |
 | Routing and query strings | `Router`: method + `/users/:id` / wildcard patterns, path parameters, `405` with `Allow`; `ParseQuery`/`QueryValue` and `Request::Query` percent-decode parameters |
 | Cookies and sessions | `Cookie`/`ParseCookies`/`FindCookie`, `HttpResponse::AddCookie`; `SessionStore` with random 256-bit IDs, expiry, `HttpOnly`/`SameSite` cookies and in-memory data; `SecurityPolicy` sessions use the pluggable `ISessionStore` (default `InMemorySessionStore`) for shared/multi-instance deployments |
-| Built-in TLS backends | `OpenSslTlsEngine` / `OpenSslClientTlsEngine` built when `JSPRONET_TLS` finds OpenSSL; on Windows `SchannelTlsEngine` / `SchannelClientTlsEngine` built with the native Windows Schannel backend (`JSPRONET_SCHANNEL`); client engines send SNI, offer ALPN and verify the hostname; server engines support configurable TLS version policy, mutual TLS on OpenSSL, ALPN and certificate hot reload (`ReloadTls`); `NullTlsEngine` stays the default |
-| Security hardening | **`transport::Secure` + `SecurityPolicy`**: `LOCAL` / `REVERSE_PROXY` / `DIRECT` profiles, shared-secret / bearer / query-token / session authentication, constant-time comparisons, origin checks, per-client rate limiting, auto-ban, hardened headers/CSP/HSTS, request IDs, JSON access logs and bootstrap session cookies - see [Security policy and internet exposure](#security-policy-and-internet-exposure) |
+| Built-in TLS backends | `OpenSslTlsEngine` / `OpenSslClientTlsEngine` built when `JSPRONET_TLS` finds OpenSSL; on Windows `SchannelTlsEngine` / `SchannelClientTlsEngine` built with the native Windows Schannel backend (`JSPRONET_SCHANNEL`); client engines send SNI, offer ALPN and verify the chain and hostname; server engines support configurable TLS version policy, ALPN and certificate hot reload (`ReloadTls`), with cipher policy and mutual TLS on OpenSSL only; readiness poller only (no completion-port decoration); `NullTlsEngine` stays the default |
+| Security hardening | **`transport::Secure` + `SecurityPolicy`**: `LOCAL` / `REVERSE_PROXY` / `DIRECT` profiles, shared-secret / bearer / query-token / session authentication, constant-time comparisons, origin checks, per-client rate limiting, optional auto-ban (off by default), hardened headers/CSP/HSTS, request IDs, JSON access logs and bootstrap session cookies - see [Security policy and internet exposure](#security-policy-and-internet-exposure) |
 | Rotating access logs | `RotatingLogSink`: size-based rotation and retention for the JSON access log (`log_file_`, `log_max_bytes_`, `log_max_files_`); write failures degrade to `Healthy() == false` without throwing |
 | PROXY protocol | `ServerConfig::proxy_protocol_` reads a HAProxy PROXY protocol v1 header from the load balancer and uses its client address for policy, rate limiting and logs |
 | Concurrency budget | `ServerConfig::max_in_flight_requests_` bounds simultaneous handler executions across HTTP/1.1, HTTP/2, streaming and upgrades; excess requests receive `503 Service Unavailable` with `Retry-After` |
@@ -127,14 +127,14 @@ The promise layer costs little because it does little: a wait that can be satisf
 | WebSocket server streams | `WebSocketStream::Accept`, `Read`, `WriteText`, `WriteBinary`, `Stop`, `Stopped`, with optional `permessage-deflate` |
 | Socket-free protocol pieces | `HttpRequestParser`, `WebSocketHandshake::Accept`, `WebSocketProtocol` |
 | Pluggable transport | `ITransport` / `PlainTransport`, injected per connection through `ITlsEngine` |
-| Observability | `Metrics` counters (always on), `Metrics::Sink`, `LogSink`, injectable `Clock` |
+| Observability | `Metrics` counters (always on when configured), `Metrics::Sink`, `LogSink`, injectable `Clock` |
 | Content coding | `CompressionPolicy`: gzip (zlib or zlib-ng) and optional brotli, RFC 9110 negotiation, `Vary` |
 | Static files | `StaticFiles`: MIME by extension, embedded or mapped resources, mount prefix, SPA fallback, `Cache-Control` |
 | HTTP/2 | `JSPRONET_HTTP2`: HTTP/2 through nghttp2 over TLS (ALPN `h2`) and cleartext `h2c` on the same port as HTTP/1.1, multiplexed streams |
 | HTTP/1.1 client | **`HttpClient`**: GET/POST, keep-alive pool, redirects, gzip/brotli decoding, pluggable client TLS |
 | HTTP/2 client | **`HttpClient`** / **`Http2ClientConnection`**: multiplexed streams, negotiated via ALPN `h2` or cleartext prior knowledge |
-| WebSocket client | **`WebSocketClient`** / `WebSocketStream::Connect`: `ws://`/`wss://` upgrade, masked client frames, text and binary |
-| HTTP conformance | `HEAD` returns `GET` headers with no body on both protocols; `Expect: 100-continue`; `Date`; request smuggling rejected |
+| WebSocket client | **`WebSocketClient`** / `WebSocketStream::Connect`: `ws://`/`wss://` upgrade, masked client frames, text and binary, optional `permessage-deflate` |
+| HTTP conformance | `HEAD` returns `GET` headers with no body on both protocols; `Expect: 100-continue`; generated `Date` on non-1xx responses; request smuggling rejected |
 | I/O backends | `IIoBackend`: portable `poll`/`WSAPoll`, `epoll` on Linux (the default there), and a Windows I/O completion-port transport (`ServerConfig::proactor_threads_`) |
 | TLS seam | `ServerConfig::tls_` (`ITlsEngine`) and `HttpClientConfig::tls_` (`IClientTlsEngine`): null engines by default (no TLS library linked); optional OpenSSL backend, or your own engine |
 | Runtime limits | `Limits`, `Timeouts`, `ConnectionPolicy` - all configurable, no rebuild |
@@ -324,8 +324,9 @@ server->OnExpect([](transport::HttpRequest const& headers) {
 // serves until the session ends.
 server->OnUpgrade([](transport::Server::Request const& request,
                      std::shared_ptr<transport::AsyncSocket> socket) {
-	return Promise<void>{[raw = request.Raw(), socket]() -> Promise<void> {
-		auto stream = co_await transport::WebSocketStream::Accept(socket, raw);
+	return Promise<void>{[raw = request.Raw(), limits = request.ConfiguredLimits(), socket]() -> Promise<void> {
+		// Carry the listener's limits into the stream: Accept defaults to Limits::Default().
+		auto stream = co_await transport::WebSocketStream::Accept(socket, raw, limits);
 		while (auto message = co_await stream->Read()) {
 			co_await stream->WriteText(*message);
 		}
@@ -345,11 +346,11 @@ running.WaitDone();                     // or co_await it from a coroutine
 | `proactor_threads_` | `0` | Windows only: replace the poller with an I/O completion port using this many threads. `0` keeps the reactor |
 | `listen_address_` | `"127.0.0.1"` | IPv4 or IPv6 literal the listener binds to; `0.0.0.0` opens every IPv4 interface, `::` is dual-stack where the OS supports it |
 | `pollers_` | `1` | Number of poller threads, each with its own `SocketReadiness`; connections are assigned round-robin |
-| `limits_` | `Limits::Default()` | Header, body, trailer, WebSocket and read-buffer sizes |
+| `limits_` | `Limits::Default()` | Header, body, trailer, WebSocket and read-buffer sizes; available to upgrade handlers as `request.ConfiguredLimits()`, which they must pass to `WebSocketStream::Accept` to apply the WebSocket limits |
 | `timeouts_` | `Timeouts::Default()` | Request-header, body, write-stall, idle and total deadlines |
 | `policy_` | `ConnectionPolicy::Default()` | Connection ceiling, per-peer cap, accept back-off/initial back-off, 503 shedding, pending-refusal cap and its `keep_alive_` flag |
 | `keep_alive_` | `true` | Reuse an HTTP/1.1 connection when the peer allows it |
-| `tls_` | `MakeNullTlsEngine()` | TLS engine for accepted connections; null means plain TCP |
+| `tls_` | `MakeNullTlsEngine()` | TLS engine for accepted connections; the null engine returns `PlainTransport`. `Server` dereferences this pointer, so assign a real engine rather than clearing it |
 | `metrics_` | `make_shared<Metrics>()` | Counters shared with every poller and session |
 | `clock_` | `MakeSystemClock()` | Time source for every deadline and readiness wait |
 | `log_` | null | Optional `LogSink` for library diagnostics; see [Observability](#observability) |
@@ -527,7 +528,8 @@ Try it with curl:
 ```text
 $ curl -i http://127.0.0.1:8080/
 HTTP/1.1 200 OK
-Content-Type: text/plain
+Date: <IMF-fixdate>
+Content-Type: text/plain; charset=utf-8
 Connection: close
 Content-Length: 20
 
@@ -653,7 +655,7 @@ std::string Offline(std::string_view received) {
 
 ## Socket readiness and the completion pool
 
-`SocketReadiness` runs one poller thread for every socket (`poll` on Linux, `WSAPoll` on Windows) and completes waits on the `Pool<true, N>` passed to its constructor.
+One `SocketReadiness` owns one poller thread that can watch many sockets at once. On Linux the default backend is `epoll`; the portable `poll` backend is used elsewhere (`WSAPoll` on Windows), and each backend can also be selected explicitly (see [I/O backends](#io-backends)). Waits are registered from any thread and their completions are dispatched to the `Pool<true, N>` or completion dispatcher passed to the constructor.
 
 ```cpp
 #include <jspronet/core/SocketReadiness.h>
@@ -670,15 +672,17 @@ Promise<void> LogWhenReadable(transport::SocketReadiness& readiness, transport::
 ```
 
 - `Wait(socket, Event::READ)` or `Event::WRITE` resolves when the socket is ready, and also on an error or hang-up so that the next read or write reports it. A handle that the poller finds closed or invalid rejects with `Invalid polled socket`.
+- The three-argument overload `Wait(socket, event, deadline)` takes an absolute `std::chrono::steady_clock::time_point` measured by the poller's `Clock`; a wait still pending at the deadline rejects with `TransportError{ErrorCode::TIMEOUT, "Socket readiness wait timed out"}`. Expiry is checked before readiness in each poll cycle. The `Server` and transports use deadlines to bound reads, writes, connects and TLS handshakes.
 - Readiness is a hint: the next read or write can still report that it would block. `AsyncSocket` then waits again.
-- `Cancel(socket)` rejects the socket's pending waits with `Socket readiness wait cancelled` and returns once the poller no longer watches the socket, so it can then be closed. `AsyncSocket::Stop` calls it for you.
-- `Stop()` rejects pending waits with `Socket readiness wait cancelled` and joins the poller thread; later waits reject at once with `Socket readiness poller is stopped`. It is idempotent, and the destructor calls it.
-- Keep the pool running until the readiness service is stopped. If the pool stops first, the service logs `Socket readiness completion failed: ...` and rejects waits with the pool's error instead.
+- `Cancel(socket)` rejects the socket's pending waits with `Socket readiness wait cancelled` and waits until the poller has retired the snapshot that watched the socket, so it can then be closed safely. `AsyncSocket::Stop` calls it for you.
+- `Stop()` rejects pending waits with `Socket readiness wait cancelled` and joins the poller thread; later waits reject at once with `Socket readiness poller is stopped`. It is idempotent, and the destructor calls it. If the poller fails fatally, pending and later waits receive the failure instead and `Stop()` reports it through the diagnostic sink.
+- `Retain()` returns a `SocketReadiness::Retained` lease that keeps the poller state alive after the `SocketReadiness` facade is destroyed. `PlainTransport` and the built-in TLS engines take such a lease. Destroying the facade still stops the poller: work that was already running can finish unwinding, but a new wait on the retained service rejects with `Socket readiness poller is stopped` rather than touching a destroyed facade. A default-constructed or empty `Retained` rejects with `Socket readiness poller is not available`. See [Lifetime and shutdown](#lifetime-and-shutdown).
+- Keep the pool running until the readiness service is stopped and its pending continuations have finished. If the pool stops first, completions fail: the service reports `Socket readiness completion failed: ...` through its diagnostic sink and rejects the affected waits with the dispatcher's error. Thread naming errors are reported as warnings too.
 
 ## Listening and accepting
 
 - **`Acceptor` is the safe way to accept.** A hand-written `Accept`-until-`INVALID` loop is unsafe in production: when the process runs out of descriptors every `accept` fails while the listener stays readable, and the loop spins at 100 % CPU. `Acceptor` turns that into a bounded back-off, counts connections, and sheds work past a ceiling.
-- `SocketPlatform::Listen(port)` creates a nonblocking IPv4 TCP listener on all interfaces with a `SOMAXCONN` backlog. On POSIX it sets `SO_REUSEADDR`, so a restarted server can bind while connections from its previous run linger in `TIME_WAIT`. Windows does not need that, and its `SO_REUSEADDR` would let other sockets take the port.
+- `SocketPlatform::Listen(port)` creates a nonblocking IPv4 TCP listener on all IPv4 interfaces (`0.0.0.0`) with a `SOMAXCONN` backlog. `Listen(port, address)` binds to an IPv4 dotted quad or an IPv6 literal: `127.0.0.1` and `::1` are loopback, `0.0.0.0` is every IPv4 interface, and `::` is the IPv6 wildcard, configured dual-stack (`IPV6_V6ONLY=0`) so it also accepts IPv4-mapped clients where the OS supports it; a specific IPv6 address is IPv6-only. An invalid literal throws `std::invalid_argument("Invalid listen address '...'")`. On POSIX the listener sets `SO_REUSEADDR`, so a restarted server can bind while old connections linger in `TIME_WAIT`; Windows does not need that, and its `SO_REUSEADDR` would let other sockets take the port. `ServerConfig::listen_address_` defaults to `127.0.0.1`.
 - `Accept(listener)` returns the next connection, or `SocketPlatform::INVALID` when none is waiting. It retries interrupted calls and skips connections that were aborted or reset before being accepted. Prefer `Acceptor` unless you are writing your own loop.
 - Wrap native handles in `SocketPlatform::Socket`: its destructor closes the handle, `Get()` borrows it, and `Release()` transfers ownership. It is movable but not copyable.
 
@@ -719,9 +723,9 @@ for (;;) {
 }
 ```
 
-- Every accepted connection occupies a slot until `acceptor.Released()` is called, which the `Server` facade does when a session finishes. Call it yourself if you use `Acceptor` directly, or `Connections()` drifts upward and eventually everything is shed.
-- `over_limit_` means "admitted past the ceiling, answer 503 and close". The slot was already given back, so such a connection does not count in `Connections()`.
-- `Backoff()` doubles on exhaustion up to `ConnectionPolicy::accept_backoff_` and resets after a successful accept, so a transient spike recovers immediately while a persistent exhaustion costs no CPU.
+- An admitted connection (`!over_limit_`) comes with `result.slot_`, a `std::shared_ptr<ConnectionSlot>` one-shot accounting token. Keep it with the session; when the session ends, release the slot by calling `result.slot_->Release()` or simply letting the token go out of scope. All copies share one release state, so calling `Release()` twice is harmless, and `Release()` returns the new live count (or `std::nullopt` if already released). If you use `Acceptor` directly and discard the token at once, `Connections()` falls back and the ceiling never sheds; if you keep it forever without releasing, `Connections()` drifts upward and eventually everything is shed. The `Server` facade carries the token through the session and releases it on exit.
+- `over_limit_` means "admitted past the ceiling, answer 503 and close". No slot token is supplied (`slot_` is null) because the slot was already given back, so such a connection does not count in `Connections()`. If an error prevents keeping `Server`'s admission, the connection may instead be closed without a response depending on `policy_.shed_with_503_`. A refused connection may be over either `max_connections_` or `max_per_peer_`.
+- `Backoff()` starts at `ConnectionPolicy::accept_backoff_initial_` (default 5 ms) and doubles on each exhaustion up to `accept_backoff_` (default 1 s). It resets after a successful accept or an empty queue, so a transient spike recovers immediately while persistent descriptor exhaustion costs no CPU. The loop above is a sketch: real callers should also stop on cancellation or a shutdown flag (and `WaitNext()` itself resolves with `STOPPED` after `Acceptor::Stop()`).
 
 - Port `0` binds an ephemeral port. `SocketPlatform::Listen` does not report it; ask the operating system, or read `Server::Port()` when using the facade:
 
@@ -850,7 +854,17 @@ auto read = transport::HttpRequestReader::Read(
 - `HttpRequestParser::HeaderBlockComplete()` and `Headers()` expose the same window if you drive the parser yourself: the metadata is valid while `body_` and `remaining_` are still empty.
 ## Writing HTTP responses
 
-`HttpResponse` carries a `Status` enum (default `Status::OK`), `headers_`, `body_` and `include_content_length_` (default `true`). The named builders - `HttpResponse::Text`, `Json`, `Empty`, `Redirect` - fill the status, the content type and the length consistently; `status_text_` overrides the reason phrase and `status_code_` carries a vendor code.
+`HttpResponse` carries a `Status` enum (default `Status::OK`), `status_text_`, `status_code_`, `headers_`, `body_` and `include_content_length_` (default `true`). The named builders fill the common cases consistently:
+
+| Builder | Sets |
+| --- | --- |
+| `Text(status, body)` | `Content-Type: text/plain; charset=utf-8` and the body |
+| `Json(status, body)` | `Content-Type: application/json` and the body; it does not validate or produce JSON |
+| `With(status, body, content_type)` | The body and, when non-empty, `Content-Type` |
+| `Empty(status)` | No body; disables `Content-Length` only for a bodyless status such as `204` or `304` |
+| `Redirect(status, location)` | A 3xx status (anything else becomes `Found`) and `Location` |
+
+`status_text_` overrides the reason phrase; `status_code_` sets a custom numeric code, using the named phrase when the code is known and `Unknown` otherwise. `SetHeader` replaces an existing header case-insensitively, while `AddHeader` and `AddCookie` append.
 
 ```cpp
 #include <jspronet/http/HttpResponse.h>
@@ -864,16 +878,17 @@ std::string CreatedResponse() {
 	return created.Serialize();
 }
 
-// A response without a body and without Content-Length.
+// A bodyless response: Empty disables Content-Length for 204.
 std::string NoContent() {
 	return transport::HttpResponse::Empty(transport::Status::NO_CONTENT).Serialize();
 }
 ```
 
-`CreatedResponse()` returns these bytes, each line ending with `\r\n`:
+`CreatedResponse()` returns these bytes, each line ending with `\r\n`; the `Date` value is the current time formatted as an IMF-fixdate (RFC 9110), for example `Sun, 06 Nov 1994 08:49:37 GMT`:
 
 ```text
 HTTP/1.1 201 Created
+Date: <IMF-fixdate>
 Content-Type: application/json
 Location: /items/42
 Content-Length: 9
@@ -881,26 +896,26 @@ Content-Length: 9
 {"id":42}
 ```
 
-and `NoContent()` returns `HTTP/1.1 204 No Content\r\n\r\n`.
+and `NoContent()` returns `HTTP/1.1 204 No Content\r\nDate: <IMF-fixdate>\r\n\r\n`: a bodyless status still receives the generated `Date`, but no `Content-Type` or `Content-Length`.
 
-- Headers are written in order, followed by `Content-Length` with the body size in bytes (`"héllo"` counts 6), a blank line and the body.
-- Nothing else is added: no `Date`, `Server` or `Connection` header.
-- If you add your own `Content-Length`, set `include_content_length_ = false`; otherwise the header is sent twice.
+- The serializer writes the status line, a generated `Date` header, the caller's headers in order, then `Content-Length` with the body size in bytes (`"héllo"` counts 6), a blank line and the body.
+- The generated `Date` is added to every non-1xx response unless the caller already supplied a `Date` header (matched case-insensitively). It is cached per second. No `Server` or `Connection` header is generated; set those in the response or let `Server` manage `Connection`.
+- If you add your own `Content-Length`, set `include_content_length_ = false`; otherwise the header is sent twice. Disabling the flag also suppresses the automatic header for a response with a body.
 - `Serialize()` throws `std::invalid_argument`: `Invalid HTTP reason phrase` for a CR or LF in the phrase, and `Invalid HTTP response header` for an empty name, a `:` in a name, or a CR or LF in a name or value.
 
 ## WebSocket streams
 
-`WebSocketStream::Accept(socket, std::move(request))` validates the upgrade, writes the `101 Switching Protocols` response and resolves with a `std::shared_ptr<WebSocketStream>`. Frames that arrived with the upgrade (`request.remaining_`) are kept for the first `Read`. An invalid handshake rejects before anything is written, so you can still answer with an HTTP error.
+`WebSocketStream::Accept(socket, std::move(request))` validates the upgrade, writes the `101 Switching Protocols` response and resolves with a `std::shared_ptr<WebSocketStream>`. The optional third argument is a `Limits` value defaulting to `Limits::Default()`; `Server` upgrade handlers should pass `request.ConfiguredLimits()` so the stream enforces the listener's WebSocket limits. Frames that arrived with the upgrade (`request.remaining_`) are kept for the first `Read`. An invalid handshake rejects before anything is written, so you can still answer with an HTTP error. `Connect` is the client-side counterpart.
 
-- `Read()` resolves with the next complete message (text or binary, fragments reassembled, empty messages included), or with `std::nullopt` once the peer closes. Pings are answered, and a close frame is echoed, before `Read` resolves. Keep a single reader.
+- `Read()` resolves with the next complete message (text or binary, fragments reassembled, empty messages included), or with `std::nullopt` once the peer closes normally or the protocol has stopped accepting input. Pings are answered, and a close frame is echoed, before `Read` resolves. Keep a single reader. A truncated stream also resolves `std::nullopt` through EOF; failures such as a corrupt compressed message reject `Read` instead.
 - `WriteText(text)` sends one text frame and resolves once it is written. `WriteBinary(bytes)` does the same with a binary frame and applies no UTF-8 validation. Calls from one thread are sent in call order; concurrent calls from several threads each send a whole frame, in no particular order.
-- `LastMessageWasBinary()` reports the frame type of the message the last `Read` returned. A relay that forwards payloads in both directions needs it: re-sending binary bytes as a text frame is rejected by the peer (or silently corrupts it), and a payload of type `std::string` cannot say which it was.
-- Queued and in-flight output is limited to 2 MiB. A `WriteText` beyond that rejects with `WebSocket output queue limit exceeded` and the stream stays open, so you can drop messages for a slow client or `Stop()` it.
-- Once the peer has closed, `WriteText` throws `std::runtime_error` (`WebSocket queue failed: -302`) instead of returning a promise. Inside a coroutine, `co_await` sees an ordinary exception; elsewhere, wrap the call in `try` as `Broadcast` does below.
-- `Stop()` rejects queued writes with `WebSocket is stopped`, cancels a pending `Read` and stops the socket. Later writes reject with `WebSocket is stopped`, and later reads with `Socket is stopped`. No close frame is sent; the connection closes when the last owner releases the socket. A failed write stops the stream the same way.
-- Client protocol errors close the connection with the matching code (1002 for an unmasked frame, 1007 for invalid UTF-8 text, 1009 for a message over 16 MiB), and `Read` resolves with `std::nullopt`.
+- `LastMessageWasBinary()` reports the frame type of the message the last `Read` returned. A relay that forwards payloads in both directions needs it: re-sending binary bytes as a text frame is rejected by the peer (or silently corrupts it), and a payload of type `std::string` cannot say which it was. `Stopped()` reports whether local shutdown has begun.
+- Both writes return a `Promise`; protocol-state and size failures are delivered as a **rejected promise**, not a synchronous throw. A payload larger than `Limits::ws_message_bytes_` rejects with `WebSocket message exceeds limit` before framing. Queued plus in-flight output (including frame overhead) is limited to `Limits::ws_output_bytes_` (2 MiB by default): a write that would exceed it rejects with `WebSocket output queue limit exceeded` and the stream stays open, so you can drop messages for a slow client or `Stop()` it.
+- `Stop()` marks the stream stopped, rejects queued writes with `WebSocket is stopped`, cancels pending I/O by stopping the socket and does not send a close frame. An in-flight write or pending `Read` rejects through the stopped socket (`Socket is stopped` on the plain transport). Later writes reject with `WebSocket is stopped`, and later reads see the stopped socket unless the stream already reached its normal end. A failed write stops the stream the same way. The connection closes when the last owner releases the socket.
+- Peer or protocol errors in wslay are answered with a close frame before the stream ends: 1002 for a protocol violation such as an unmasked client frame, 1007 for invalid UTF-8 text, and 1009 for an incoming message over `ws_message_bytes_` (16 MiB by default). Once the protocol has sent or received a close, `WantsInput()` is false and `Read` resolves with `std::nullopt`; writing after that still goes through wslay and rejects with `WebSocket queue failed: <code>` (or `WebSocket is stopped` after local `Stop()`). Decompression failures and a message whose inflated size exceeds the limit are reported by rejecting `Read` (for example `Invalid compressed WebSocket message` or `WebSocket decompressed message is too large`).
 - `WriteText` does not validate UTF-8: pass valid UTF-8, because clients reject invalid text frames.
-- The handshake ignores `Origin`, `Sec-WebSocket-Protocol` and `Sec-WebSocket-Extensions`. To refuse cross-site browser connections, check `Origin` before calling `Accept`.
+- **`permessage-deflate` (RFC 7692)** is negotiated automatically when the build has zlib and `JSPRONET_WS_DEFLATE` is enabled (the default). `WebSocketStream::Accept` / `Connect` handle the extension header for you; the client offers `permessage-deflate` by default and `WebSocketProtocol::EnableDeflate` is called with the negotiated parameters. The server accepts an offered compression with both `client_no_context_takeover` and `server_no_context_takeover`, so each message is self-contained, and honours `server_max_window_bits`. Other extension offers are ignored. Text and binary messages are compressed/decompressed; the inflated size is checked against `ws_message_bytes_`, so a small compressed bomb cannot exceed it. A build without zlib leaves the extension unnegotiated. With `WebSocketStream::Connect` or `WebSocketProtocol` directly, pass `permessage_deflate = false` (or omit `EnableDeflate`) for peers that mishandle it; for the socket-free API use `WebSocketHandshake::AcceptWithExtensions` and apply its `deflate_` result with `EnableDeflate` before feeding or queueing any message.
+- The handshake itself ignores `Origin` and `Sec-WebSocket-Protocol`: there is no server-side subprotocol negotiation, though a client can send `Origin` or `Sec-WebSocket-Protocol` through its extra headers. `Server` enforces `Origin` before an `OnUpgrade` handler runs: `ServerConfig::require_same_origin_` defaults to `true`, `allowed_origins_` lists exact allowed origins (or `"*"`), and an empty list accepts origins whose host is in `allowed_hosts_`. With neither list set, upgrades are refused. If you call `WebSocketStream::Accept` directly, check `Origin` yourself.
 
 ```cpp
 #include <jspronet/http/HttpRequestReader.h>
@@ -934,13 +949,11 @@ public:
 		}
 
 		for (auto const& member : members) {
-			try {
+			// Failures, including a closed peer or a full output queue, arrive as a rejection:
+			// stop that member so its queued frames are released and other members are unaffected.
 				member->WriteText(text)
-					.Catch([member](std::exception_ptr const&) { member->Stop(); })  // too slow: drop it
+				.Catch([member](std::exception_ptr const&) { member->Stop(); })
 					.Detach();
-			} catch (std::exception const&) {
-				member->Stop();  // the client already closed
-			}
 		}
 	}
 
@@ -1013,12 +1026,12 @@ reply frame: 12 bytes
 
 - `HttpRequestParser::Feed` returns how many bytes belong to the request; the rest is for the next request or protocol. Feed bytes as they arrive until `Complete()` is true. `Request()` throws `std::logic_error` before that, and so does feeding a complete parser.
 - Pass a `std::string` or a `std::string_view`: a string literal converts to a span that includes its terminating NUL byte.
-- `WebSocketHandshake::Accept(request)` returns the `101` response or throws `std::runtime_error`. It needs an HTTP/1.1 `GET` with one non-empty `Host`, `Upgrade: websocket`, `Connection: Upgrade`, `Sec-WebSocket-Version: 13` and a valid `Sec-WebSocket-Key`. Header names and tokens are case-insensitive.
-- `WebSocketProtocol::Feed` returns complete messages, `QueueText` frames a text message, and `TakeOutput` returns the bytes to send, including automatic pongs and close replies. `WantsInput()` becomes `false` after a close.
+- `WebSocketHandshake::Accept(request)` returns the `101` response or throws `std::runtime_error` (more precisely a `TransportError` for an invalid request, whose `what()` is the message). It needs an HTTP/1.1 `GET` with one non-empty `Host`, `Upgrade: websocket`, `Connection: Upgrade`, `Sec-WebSocket-Version: 13` and a valid `Sec-WebSocket-Key` (Base64 of 16 bytes), no duplicates of the single-valued headers. Header names and tokens are case-insensitive. `AcceptWithExtensions(request)` additionally negotiates `permessage-deflate` when compiled in and returns `{response_, deflate_}`; `BuildClientRequest` generates a key and request, and `ValidateClientResponse` checks a server's `101`.
+- `WebSocketProtocol::Feed` returns complete messages, `QueueText`/`QueueBinary` frame a message, and `TakeOutput` returns the bytes to send, including automatic pongs and close replies. `MessageTypes()` is parallel to the last `Feed` result and marks each binary message. `WantsInput()` becomes `false` after a close or protocol error; further `Feed` throws `WebSocket is not accepting input`. For compressed connections, call `EnableDeflate` with the parameters negotiated by `WebSocketHandshake::AcceptWithExtensions` or `NegotiateClientExtensions` before exchanging messages.
 
 ## Transport and TLS
 
-Everything above the socket - the HTTP reader, WebSocket framing, keep-alive and the `Server` facade - talks to an **`ITransport`**, not to a raw descriptor. That is the extension point: implement two methods and the whole stack runs over your byte stream.
+Everything above the socket - the HTTP reader, WebSocket framing, keep-alive and the `Server` facade - talks to an **`ITransport`**, not to a raw descriptor. That is the extension point: implement the byte-stream interface and the whole stack runs over your transport.
 
 ```cpp
 #include <jspronet/core/Transport.h>
@@ -1028,16 +1041,20 @@ public:
 	virtual Promise<std::size_t> Read(std::span<char> buffer) = 0;
 	virtual Promise<std::string> ReadString() = 0;   // sized by Limits::read_buffer_bytes_
 	virtual Promise<void>        Write(std::span<char const> data) = 0;
-	// Optional: defaults to awaiting Write() per part, PlainTransport gathers them into one send.
+	// Optional: defaults to awaiting Write() per part; PlainTransport gathers them into one send.
 	virtual Promise<void>        WriteMany(std::span<std::span<char const> const> parts);
-	virtual void                  Stop() noexcept = 0;
-	virtual bool                  Stopped() const noexcept = 0;
+	// Optional: bound following reads by an overall budget; zero clears it. Default does nothing.
+	virtual void                 SetReadDeadline(Duration budget) noexcept;
+	virtual void                 Stop() noexcept = 0;
+	virtual bool                 Stopped() const noexcept = 0;
+	// Optional: ALPN protocol selected by TLS ("h2", "http/1.1"); empty for plain transports.
+	virtual std::string_view     NegotiatedProtocol() const noexcept;
 };
 ```
 
-`WriteMany` is the reason a transport can be more than a byte-at-a-time pipe: give it the parts as you already have them and the default implementation keeps existing transports correct, while `PlainTransport` skips the concatenation and the extra syscalls. `AsyncSocket::WriteMany(std::vector<std::string>)` is the same thing one level up, and it is what `WebSocketStream` uses to retire a run of queued frames with a single send.
+`WriteMany` is the reason a transport can be more than a byte-at-a-time pipe: give it the parts as you already have them and the default implementation keeps existing transports correct, while `PlainTransport` skips the concatenation and the extra syscalls with a gathered send. `AsyncSocket::WriteMany(std::vector<std::string>)` is the same thing one level up, and it is what `WebSocketStream` uses to retire a run of queued frames with a single send.
 
-`PlainTransport` is the default and the only implementation this library ships. It owns the descriptor, turns nonblocking `recv`/`send` plus readiness waits into those promises, and applies the configured deadlines. Adopt a connection with it, or wrap your own:
+The transports shipped with the library are `PlainTransport` (readiness-driven plain TCP, the default), `IocpTransport` on Windows when completion ports are enabled (a separate implementation selected by the server, not a `PlainTransport` replacement you name), the OpenSSL and Schannel transports behind the built-in TLS engines, and `NullTlsEngine`'s pass-through. `PlainTransport` owns the descriptor, turns nonblocking `recv`/`send` plus readiness waits into those promises, and applies the configured deadlines. Adopt a connection with it, or wrap your own transport:
 
 ```cpp
 // Default path: plain TCP, adopted from an accepted handle.
@@ -1046,6 +1063,8 @@ auto transport = transport::PlainTransport::Adopt(readiness, handle);
 // Injection point: any ITransport, including a TLS decorator or a test double.
 auto socket = transport::AsyncSocket::Wrap(my_transport, handle);
 ```
+
+`PlainTransport::Adopt(readiness, handle, limits, timeouts)` applies explicit `Limits`/`Timeouts`; there is also an overload taking a `SocketReadiness::Retained` lease. The transport retains the poller state itself, so a destroyed `SocketReadiness` facade stops the poller rather than invalidating the transport object. `AsyncSocket::Wrap` does not take ownership of a readiness lease from an arbitrary decorator: your `ITransport` must keep what it needs alive. The plain transport reads at most `read_buffer_bytes_` per call (`ReadString` uses its own reused buffer); sends wait for writability, and a stalled send rejects with `WRITE_STALLED`.
 
 ### The TLS engine seam
 
@@ -1063,7 +1082,14 @@ public:
 	  Timeouts         timeouts     // deadlines, including the handshake budget
 	) = 0;
 
+	// Optional: decorate a transport the server already built (needed for completion ports).
+	// The default rejects with ErrorCode::TLS saying the engine cannot wrap a transport it did
+	// not build.
+	virtual Promise<std::shared_ptr<ITransport>> Wrap(
+	  std::shared_ptr<ITransport> inner, Limits limits, Timeouts timeouts);
+
 	virtual bool Secured() const noexcept = 0;   // false for the null engine
+	virtual bool Reload() noexcept(false);       // optional; default returns false
 };
 ```
 
@@ -1075,13 +1101,13 @@ config.tls_  = std::make_shared<MyTlsEngine>(certificates);
 auto server  = transport::Server::Create(config);
 ```
 
-- **Absent**: `NullTlsEngine` is the default and hands back a `PlainTransport`. A build using it links no crypto library, and `Secured()` reports `false` so a server can log which mode it runs in.
-- **Yours**: implement `Wrap` around OpenSSL, Schannel, mbedTLS or wolfSSL. The HTTP reader, the WebSocket stream and `Server` never learn the difference, because they depend on `ITransport` and nothing else.
-- **Layered**: the returned transport may itself wrap another one, which is how a recording, compressing or rate-limiting transport is built.
+- **Absent**: `NullTlsEngine` is the default and hands back a `PlainTransport`. It also passes an already-built transport through unchanged (which is what makes completion ports usable without TLS). `Secured()` reports `false` so a server can tell which mode it runs in, and `MakeNullTlsEngine()` shares one inert instance.
+- **Yours**: implement `Wrap` around OpenSSL, Schannel, mbedTLS or wolfSSL. The HTTP reader, the WebSocket stream and `Server` never learn the difference, because they depend on `ITransport` and nothing else. Implement the decorating `Wrap(inner, ...)` overload too if the engine should work when `ServerConfig::proactor_threads_` selects completion ports; the readiness-only overload is not enough there.
+- **Layered**: the returned transport may itself wrap another one, which is how a recording, compressing or rate-limiting transport is built. Built-in OpenSSL/Schannel server engines implement only the readiness overload: under IOCP they reject with `ErrorCode::TLS` rather than serve the connection unencrypted.
 
 `Wrap` returns a **`Promise` handle**, not a bare `Promise`: an interface cannot let a caller `co_await` a coroutine body, so the body stays inside the engine.
 
-The default build links no third-party TLS library: on Linux, when OpenSSL is available and `JSPRONET_TLS` is on (the default), the optional `OpenSslTlsEngine` / `OpenSslClientTlsEngine` backend implements this seam; on Windows, `JSPRONET_SCHANNEL` (on by default) builds `SchannelTlsEngine` / `SchannelClientTlsEngine` on the operating system's Schannel provider - see [Built-in TLS](#built-in-tls-openssl-and-schannel). Otherwise terminate TLS at a reverse proxy, or implement `Wrap` against the library you already trust and test it there. The seam remains the place for mbedTLS, wolfSSL or a custom stack.
+The core library depends on no third-party TLS library and `NullTlsEngine` stays the default, so a build using only it links no TLS library. Optional backends are enabled when found: `OpenSslTlsEngine` / `OpenSslClientTlsEngine` when OpenSSL is available and `JSPRONET_TLS` is on (default), and on Windows `SchannelTlsEngine` / `SchannelClientTlsEngine` with `JSPRONET_SCHANNEL` (default on) using the OS provider - see [Built-in TLS](#built-in-tls-openssl-and-schannel). Otherwise terminate TLS at a reverse proxy, or implement the engine seam against the library you already trust and test it there. The seam remains the place for mbedTLS, wolfSSL or a custom stack.
 
 #### Writing the transport behind the engine
 
@@ -1109,7 +1135,7 @@ auto socket = transport::AsyncSocket::Wrap(
 Two properties make this practical:
 
 - **`ReadString` is on the interface**, so a TLS transport decides the read size and returns *decrypted plaintext*: the HTTP layer never sees a record boundary. That is why the buffer is owned per transport instead of passed in by the caller.
-- **Deadlines stay in the inner transport**, so a TLS handshake or read that stalls is rejected by the same `Timeouts` machinery as plain TCP. Map `SSL_ERROR_WANT_READ`/`WANT_WRITE` onto the inner transport's readiness rather than blocking.
+- **Deadlines stay in the transport**, so a stalled handshake, read or write is bounded by the same `Timeouts` machinery as plain TCP. Map `SSL_ERROR_WANT_READ`/`WANT_WRITE` (or Schannel's equivalent) onto readiness waits with a deadline rather than blocking. `SetReadDeadline` is the hook `HttpRequestReader` uses for overall read bounds; a decorator that does not override it keeps only its own per-read timeout. The built-in TLS transports implement the deadline and readiness handling themselves.
 
 For `https://` and `wss://` at the edge, terminating TLS in a reverse proxy is still the simplest deployment; the decorator above is for when you need it in-process.
 
@@ -1119,14 +1145,14 @@ Every limit is **runtime configuration** through `Limits`, not a compile-time co
 
 | `Limits` field | Default | Exceeded → |
 | --- | --- | --- |
-| `header_bytes_` | 8 KiB | `HTTP request headers exceed the size limit`, `ErrorCode::TOO_LARGE` |
-| `body_bytes_` | 1 MiB | `HTTP request body exceeds the size limit`, `ErrorCode::TOO_LARGE` |
-| `trailer_bytes_` | 8 KiB | `HTTP request trailers exceed the size limit` |
-| `ws_message_bytes_` | 16 MiB | Close code 1009, then `Read` resolves with `std::nullopt` |
-| `ws_output_bytes_` | 2 MiB queued and in flight | `WebSocket output queue limit exceeded` |
-| `read_buffer_bytes_` | 16 KiB | How much one `Read`/`ReadString` asks for at a time |
+| `header_bytes_` | 8 KiB | `TransportError`, `ErrorCode::TOO_LARGE`, `HTTP request headers exceed the size limit` |
+| `body_bytes_` | 1 MiB | `TransportError`, `ErrorCode::TOO_LARGE`, `HTTP request body exceeds the size limit` |
+| `trailer_bytes_` | 8 KiB | `TransportError`, `ErrorCode::TOO_LARGE`, `HTTP request trailers exceed the size limit` |
+| `ws_message_bytes_` | 16 MiB | Incoming wire message: close code 1009 and `Read` resolves with `std::nullopt`. Incoming compressed message inflated past the limit: `Read` rejects with `WebSocket decompressed message is too large`. Outgoing `WriteText`/`WriteBinary`: rejects with `WebSocket message exceeds limit` before framing. For `WebSocketProtocol` zero selects the default; `WebSocketStream` skips its own outbound size check when zero, while the protocol still applies its incoming default |
+| `ws_output_bytes_` | 2 MiB queued and in flight | `WriteText`/`WriteBinary` rejects with `WebSocket output queue limit exceeded`; zero means 2 MiB for `WebSocketStream` |
+| `read_buffer_bytes_` | 16 KiB | Not an error: how much one `PlainTransport::Read`/`ReadString` asks for at a time |
 
-`Limits::Default()` holds the values above; `Limits::Local()` is a smaller profile for a loopback add-on. Pass them to the `Server`, or to `HttpRequestParser`/`PlainTransport` directly:
+`Limits::Default()` holds the values above; `Limits::Local()` is a smaller profile for a loopback add-on (same header cap, 256 KiB bodies, 4 KiB trailers, 4 MiB incoming WebSocket messages, 1 MiB WebSocket output and 8 KiB read buffers). Pass them to the `Server`, or to `HttpRequestParser`/`PlainTransport` directly:
 
 ```cpp
 transport::Limits limits{};
@@ -1139,7 +1165,7 @@ transport::HttpRequestParser parser{limits};
 config.limits_ = limits;
 ```
 
-`Server` passes `config.limits_` to the reader, so every field applies to HTTP/1.1 requests served through the facade. A `Content-Length` beyond `body_bytes_` is refused with `413` as soon as the header block completes, before a single body byte is read or buffered; a chunked body is cut off as it crosses the limit.
+`Server` passes `config.limits_` to the reader, so the header, body and trailer limits apply to HTTP/1.1 requests served through the facade. A `Content-Length` beyond `body_bytes_` is refused before a single body byte is read or buffered (with `413`/`TOO_LARGE` on the wire); a chunked body is cut off as it crosses the limit. Streaming handlers use the same `body_bytes_` cap. HTTP/2 enforces the header and body limits per stream and rejects an oversized stream with the matching 4xx status. WebSocket limits are a property of the stream, not of the listener: `WebSocketStream::Accept` defaults to `Limits::Default()` unless the handler forwards `request.ConfiguredLimits()`, as the examples above do. `WebSocketClientOptions` defaults to `Limits::Local()`.
 
 ### Deadlines
 
@@ -1153,69 +1179,83 @@ config.limits_ = limits;
 | `idle_` | 60 s | The wait for the first byte of the next request on a keep-alive connection |
 | `request_` | 120 s | From the first byte of a request to a complete body, capping both phases |
 
-`Timeouts::Relaxed()` multiplies every deadline by ten, for debugging sessions where a breakpoint must not close the connection. A zero duration disables that deadline. The `Server` facade passes its `Limits` and `Timeouts` to `HttpRequestReader::Read`; a caller driving the reader directly should pass them too, or only the transport's per-stall bound applies. The per-phase deadlines are enforced on the HTTP/1.1 path; on HTTP/2 connections the transport's per-stall timeout applies, because multiplexed streams share one connection and are not read by `HttpRequestReader`.
+`Timeouts::Relaxed()` multiplies every deadline by ten, for debugging sessions where a breakpoint must not close the connection. A zero duration disables that deadline. The `Server` facade passes its `Limits` and `Timeouts` to `HttpRequestReader::Read`; a caller driving the reader directly should pass them too, or only the transport's per-stall bound applies. A request deadline expiry rejects with a `TransportError` whose code is `TIMEOUT`: `Request phase exceeded its deadline` for the header/body phase, `Request exceeded its overall deadline` for `request_`, and `Request body exceeded its deadline` from `RequestStream`; the transport itself can report `Read exceeded its deadline`. `write_stall_` is also used by the plain and TLS transports as their per-write-stall bound and `header_` as the TLS handshake budget when nonzero (otherwise the built-in TLS transports use 30 s). The per-phase request deadlines are enforced on the HTTP/1.1 path; on HTTP/2 connections the transport's per-stall timeout applies, because multiplexed streams share one connection and are not read by `HttpRequestReader`.
 
 ### Connection policy
 
-`ConnectionPolicy` controls admission: `max_connections_` (default 10 000), `max_per_peer_` (100), `accept_backoff_` (1 s, the ceiling for the exponential back-off), `shed_with_503_` (answer overload with 503 instead of a bare close) and `keep_alive_`. Pipelined requests are always accepted - a peer may send several requests in one segment and each is answered in order - so there is no depth knob to tune.
+`ConnectionPolicy` controls admission: `max_connections_` (default 10 000), `max_per_peer_` (100), `accept_backoff_` (1 s, the ceiling for the exponential back-off), `accept_backoff_initial_` (5 ms, where the back-off starts and returns after an accept or empty queue), `shed_with_503_` (answer an over-limit connection with 503 instead of closing it outright; default `true`), `max_pending_refusals_` (256, how many over-limit connections may be receiving that 503 at once; beyond it they are dropped without a response, zero is unlimited) and `keep_alive_` (default `true`). Over-limit sockets are drained from the kernel backlog so other clients are not starved. A TLS listener cannot send a cleartext 503 to an over-limit peer, so it closes over-limit connections outright. Pipelined requests are always accepted - a peer may send several requests in one segment and each is answered in order - so there is no depth knob to tune.
 
 ## Lifetime and shutdown
 
-The pool outlives the readiness service, which outlives every socket, stream and pending operation:
+The recommended order keeps the completion pool outliving every operation and stops the poller before tearing down its users:
 
 1. Create the `Pool`, then `SocketReadiness`, then listeners and sockets.
-2. To shut down, call `readiness.Stop()` first. Pending waits reject and later waits fail at once, so the accept loop and the sessions unwind.
+2. To shut down, call `readiness.Stop()` first (for `Server`, call `Drain(deadline)` or `Stop()` and let the handle's destructor join its threads). Pending waits reject and later waits fail at once, so the accept loop and the sessions unwind.
 3. Wait until the accept loop is `Done()`, so it cannot add any more sessions.
 4. `Stop()` the sockets or streams that are still open, wait until every session has released its socket, then let the listener's `SocketPlatform::Socket` owner close it.
-5. Let the objects go out of scope in reverse order.
+5. Let the objects go out of scope in reverse order, with the pool last.
 
 [Basic usage](#basic-usage) puts these steps in a scope-bound shutdown guard. Two more rules:
 
 - Destroying an unfinished `Promise` that was not detached waits for it to finish. Keep such handles and call `WaitDone()`, as `ServerShutdown` does with `accept`, or `Detach()` them.
-- `AsyncSocket` and `WebSocketStream` keep themselves alive while operations are pending, but they do not keep `SocketReadiness` alive.
+- `AsyncSocket` and `WebSocketStream` keep themselves alive while operations are pending. `PlainTransport` (and `AsyncSocket::Adopt`, which builds one) holds a `SocketReadiness::Retained` lease, so it does not hold a dangling pointer if the `SocketReadiness` facade is destroyed first. The lease keeps the *state* alive while it finishes unwinding; it does not keep the poller running. Destroying the facade or calling `Stop()` stops the poller, and any new wait on a retained lease rejects (`Socket readiness poller is stopped`; an empty `Retained` rejects with `Socket readiness poller is not available`). The built-in TLS engines retain the poller the same way; `NullTlsEngine` and the built-in server engines retain it for the wrapped connection. A custom `ITransport` is responsible for retaining whatever it needs.
+- The pool is not retained by the readiness service: it must stay alive until pending continuations have finished, because completions are dispatched onto it. `Server` owns its worker pools and joins them in its destructor after stopping its accept and connection pollers; in-flight sessions share ownership of the server state, so releasing the `Server` handle does not free state a handler is using. A retained transport still has to finish its operations before the pool is destroyed.
 
 ## Error reference
 
-Errors arrive as promise rejections, except where the table says *throws*.
+Errors arrive as promise rejections, except where the table says *throws*. `TransportError` derives from `std::runtime_error`; `Code()` returns the machine-readable `ErrorCode` and `Describe()` prefixes the message with its code name. Branch on `Code()` rather than on message text.
 
 | Message | Type | Raised when |
 | --- | --- | --- |
 | `Socket readiness wait cancelled` | `std::runtime_error` | A pending wait is cancelled by `Cancel`, `Stop`, or by stopping its socket or stream |
-| `Socket readiness poller is stopped` | `std::runtime_error` | `Wait` after `SocketReadiness::Stop` |
-| `Invalid socket` | `std::invalid_argument` | `Wait` with an invalid handle; `AsyncSocket::Adopt` *throws* it |
+| `Socket readiness poller is stopped` | `std::runtime_error` | `Wait` after `Stop` or after the `SocketReadiness` facade was destroyed |
+| `Socket readiness poller is not available` | `std::runtime_error` | `Wait` on an empty `SocketReadiness::Retained` |
+| `Invalid socket` | `std::invalid_argument` | `Wait` with an invalid handle; `AsyncSocket::Adopt` / `PlainTransport::Adopt` *throw* it |
 | `Invalid socket readiness event` | `std::invalid_argument` | `Wait` with a value other than `Event::READ` or `Event::WRITE` |
 | `Invalid polled socket` | `std::runtime_error` | The poller found the handle closed or invalid |
-| `socket readiness poll: ...`, `socket readiness wake receive: ...` | `std::system_error` | `poll` or `WSAPoll` failed, or the poller could not drain its internal wake socket; every pending wait rejects and the poller stops |
-| `Socket is stopped` | `std::runtime_error` | `AsyncSocket::Read` or `Write` after `Stop` |
-| `A socket operation is already in progress` | `std::logic_error` | A second concurrent `Read`, or `Write`, on one socket |
-| `socket receive: ...`, `socket send: ...` | `std::system_error` | The operating system reported a socket error |
-| `Socket send made no progress` | `std::runtime_error` | A send returned 0 |
-| `EOF before HTTP request was complete` | `std::runtime_error` | `HttpRequestReader::Read` reached EOF |
-| `Invalid HTTP request: HPE_...` | `std::runtime_error` | Malformed request, with llhttp's error name (for example `HPE_INVALID_METHOD`) |
-| `HTTP request headers exceed the size limit` | `std::runtime_error` | See [Limits](#limits); the same for `body` and `trailers` |
+| `Socket readiness wait timed out` | `TransportError`, `TIMEOUT` | A readiness wait reached its deadline |
+| `socket readiness poll: ...`, `socket readiness wake receive: ...` | `std::system_error` | `poll`/`epoll_wait` failed, or the poller could not drain its wake socket; pending and later waits receive the failure and the poller stops |
+| `Socket is stopped` | `TransportError`, `STOPPED` (in transport I/O); plain `std::runtime_error` from `AsyncSocket`'s operation guard | Calling `Read`/`Write`/`WriteMany` after `AsyncSocket::Stop`, or a transport operation that was stopped. `TransportError` derives from `std::runtime_error`, so catching that still works |
+| `A socket operation is already in progress` | `std::logic_error`, thrown | A second concurrent `Read`/`Write`/`WriteMany` of the same direction on one socket |
+| `socket receive: ...`, `socket send: ...` | `std::system_error` | The operating system reported a socket error on the plain transport |
+| `Read exceeded its deadline` | `TransportError`, `TIMEOUT` | A plain, IOCP or TLS read's armed deadline has passed |
+| `Socket operation exceeded its deadline` | `TransportError`, `TIMEOUT` | An IOCP operation was aborted by its timer |
+| `Socket send made no progress` | `TransportError`, `WRITE_STALLED` | A send returned 0 (plain or IOCP transport) |
+| `EOF before HTTP request was complete` | `TransportError`, `END_OF_STREAM` | `HttpRequestReader::Read` or `RequestStream` reached EOF before finishing a request/head |
+| `Incomplete HTTP request body` | `TransportError`, `INVALID_HTTP` | `RequestStream::Read` reached EOF before the body completed |
+| `HPE_...` (for example `HPE_INVALID_METHOD`) | `TransportError`, `INVALID_HTTP` | Malformed request or response fed to llhttp; `what()` is llhttp's bare error name with no prefix |
+| `HTTP request headers exceed the size limit`, `HTTP request body exceeds the size limit`, `HTTP request trailers exceed the size limit` | `TransportError`, `TOO_LARGE` | A limit from [Limits](#limits) was crossed; see also `HTTP parser made no progress`, `INVALID_HTTP` |
+| `Request phase exceeded its deadline`, `Request exceeded its overall deadline`, `Request body exceeded its deadline` | `TransportError`, `TIMEOUT` | `HttpRequestReader`/`RequestStream` deadline accounting |
+| `Expect: 100-continue was refused` | `TransportError`, `INVALID_HTTP` | The `ContinueHandler` returned false; the `417` response was already written |
+| `HTTP request headers are incomplete` | `std::logic_error` | `HttpRequestParser::Headers` *throws* it before the header block is complete |
 | `HTTP request is incomplete` | `std::logic_error` | `HttpRequestParser::Request` *throws* it before completion |
 | `HTTP request is already complete` | `std::logic_error` | `HttpRequestParser::Feed` *throws* it after completion |
-| `WebSocket upgrade requires HTTP/1.1 GET` | `std::runtime_error` | Handshake with another method or version |
-| `Incomplete WebSocket upgrade` | `std::runtime_error` | Handshake without `Host`, `Upgrade: websocket`, `Connection: Upgrade`, version or key |
-| `Invalid WebSocket Host header` | `std::runtime_error` | Empty or repeated `Host` |
-| `Invalid WebSocket version` | `std::runtime_error` | Version other than 13, or repeated |
-| `Invalid WebSocket key` | `std::runtime_error` | Key that is not the base64 of 16 bytes, or repeated |
-| `WebSocket output queue limit exceeded` | `std::runtime_error` | `WriteText` beyond 2 MiB of pending output |
-| `WebSocket is stopped` | `std::runtime_error` | `WriteText` after `Stop`, or a queued write when the stream stops |
-| `WebSocket queue failed: -302` | `std::runtime_error` | `WriteText` *throws* it after the close handshake |
-| `WebSocket is not accepting input` | `std::logic_error` | `WebSocketProtocol::Feed` *throws* it after a close |
-| `Invalid HTTP status line`, `Invalid HTTP response header` | `std::invalid_argument` | `HttpResponse::Serialize` *throws* them |
-| `TCP listener socket`, `TCP listener reuse address`, `TCP listener bind`, `TCP listener listen`, `TCP accept` | `std::system_error` | `SocketPlatform::Listen` and `Accept` *throw* them, followed by the system message |
-| `ioctlsocket: ...`, `fcntl: ...` | `std::system_error` | A socket cannot be made non-blocking: `Listen`, `AsyncSocket::Adopt` (for example with a closed handle) and the `SocketReadiness` constructor *throw* them |
-| `WSAStartup: ...`, `wake socket: ...`, `wake bind: ...`, `wake address: ...`, `wake connect: ...` | `std::system_error` | The `SocketReadiness` constructor *throws* them when Winsock or the poller's internal wake sockets cannot start |
+| `Invalid HTTP response header` | `std::invalid_argument` | `HttpResponse::Serialize` *throws* it for an invalid header name/value (empty name, `:` in a name, CR/LF) |
+| `Invalid HTTP reason phrase` | `std::invalid_argument` | `HttpResponse::Serialize` *throws* it when `status_text_` contains CR or LF |
+| `WebSocket upgrade requires HTTP/1.1 GET`, `Incomplete WebSocket upgrade` | `TransportError`, `INVALID_UPGRADE` (a `std::runtime_error`) | Handshake with another method/version, or missing `Host`, `Upgrade: websocket`, `Connection: Upgrade`, version or key |
+| `Invalid WebSocket Host header`, `Invalid WebSocket version`, `Invalid WebSocket key` | `TransportError`, `INVALID_UPGRADE` | Empty/repeated `Host`, version other than 13 or repeated, key that is not Base64 of 16 bytes or repeated |
+| `WebSocket message exceeds limit` | `std::runtime_error`, as a rejected promise | `WriteText`/`WriteBinary` payload exceeds `ws_message_bytes_` |
+| `WebSocket output queue limit exceeded` | `std::runtime_error`, as a rejected promise | A write would push queued plus in-flight output past `ws_output_bytes_` (default 2 MiB) |
+| `WebSocket is stopped` | `std::runtime_error`, as a rejected promise | A write queued when the stream stops, or a new write after `Stop`/a failed write |
+| `WebSocket queue failed: ...`, `WebSocket receive failed: ...`, `WebSocket send failed: ...` | `std::runtime_error`: a rejected promise from `WebSocketStream` writes/reads, *thrown* by the corresponding `WebSocketProtocol` call | wslay framing failure, with a negative wslay code: for example `-302` when queueing after a completed close handshake, `-500` when the queue is closed. `WriteText`/`WriteBinary` turn the protocol call into a rejected promise; `QueueText`/`QueueBinary`/`Feed`/`TakeOutput` throw directly |
+| `Invalid compressed WebSocket message`, `WebSocket decompressed message is too large`, `Compressed WebSocket message was not negotiated`, `Compressed WebSocket message received without compression support`, `WebSocket compression failed` | `std::runtime_error`: a rejected promise from `WebSocketStream::Read` or writes, or *thrown* by `WebSocketProtocol::Feed` | A receive/queue callback or compression/decompression failed; `Read` rejects rather than returning `std::nullopt` |
+| `WebSocket output is too large` | `std::length_error` | wslay's output buffer limit was reached while producing frames |
+| `WebSocket is not accepting input` | `std::logic_error`, thrown | `WebSocketProtocol::Feed` once `WantsInput()` is false (after a close or a fatal protocol error) |
+| `WebSocket compression is not built in this configuration` | `std::logic_error`, thrown | `WebSocketProtocol::EnableDeflate` in a build without zlib |
+| `TCP listener socket`, `TCP listener reuse address`, `TCP listener IPv6-only option`, `TCP listener bind`, `TCP listener listen`, `TCP accept` | `std::system_error`, thrown | `SocketPlatform::Listen` and `Accept`, followed by the system message; `reuse address` is POSIX-only |
+| `Invalid listen address '...'` | `std::invalid_argument` | `SocketPlatform::Listen(port, address)` or `Server::Create` with an address that is not an IPv4 or IPv6 literal |
+| `ioctlsocket: ...`, `fcntl: ...` | `std::system_error` | A socket cannot be made non-blocking: `Listen`, `AsyncSocket::Adopt` (for example with a closed handle) and the readiness constructor *throw* them |
+| `WSAStartup: ...`, `wake socket: ...`, `wake bind: ...`, `wake address: ...`, `wake connect: ...`, `epoll_create1: ...` | `std::system_error` | Starting the platform runtime or a poller's backend failed: the poll backend's internal wake sockets or the epoll descriptor could not be created |
 
-The remaining messages report internal failures: `HTTP parser made no progress` (llhttp), `Unable to initialize WebSocket framing: ...`, `WebSocket receive failed: ...`, `WebSocket send failed: ...` and `WebSocket output is too large` (wslay), `Unable to open SHA-1 provider: ...` and `SHA-1 failed` (SHA-1), and `socket readiness wake receive: ...` (the poller's wake socket).
+The built-in TLS engines reject with `TransportError` and `ErrorCode::TLS` (for example `TLS handshake failed: ...`, `TLS read failed: ...`, `TLS write failed: ...`, `Schannel server TLS handshake failed`, `Schannel TLS handshake failed: client certificate required`); a backend that was not compiled in rejects with `ErrorCode::UNSUPPORTED` (`... TLS backend is not built in this configuration`). Client failures use codes such as `INVALID_URL`, `DNS`, `CONNECT`, `TLS`, `TIMEOUT`, `TOO_LARGE`, `TOO_MANY_REDIRECTS`, `INVALID_UPGRADE`, `HTTP2`, `UNSUPPORTED` and `STOPPED`; examples include `URL scheme is not ws or wss`, `wss requires a client TLS engine`, `https requires a client TLS engine`, `HTTP client is stopped`, `TCP connect exceeded its deadline`, `HTTP redirect limit exceeded`, `HTTP/2 client is not enabled in this build` and `Invalid gzip response body` / `Invalid brotli response body` (decoder failures are `INVALID_HTTP`; a build without that decoder reports `UNSUPPORTED`).
 
-`SocketReadiness` also writes three messages to `std::cerr`: `Socket readiness wake failed: ...` when waking the poller fails (nothing is rejected), `Socket readiness completion failed: ...` when the completion dispatcher throws `QueueStopped` (the wait is rejected with that exception), and the message of the poller failure that stopped it (the `socket readiness poll` and `socket readiness wake receive` row above).
+Other WebSocket construction failures are `Unable to initialize WebSocket framing: ...`, `Unable to initialize WebSocket compression` and `Unable to initialize WebSocket decompression` (`std::runtime_error`). The handshake digest failure is `SHA-1 failed` (or `SHA-1 failed: <NTSTATUS>` on Windows BCrypt).
+
+**Diagnostics** are not exceptions. The library reports its own warnings and errors through `ReportDiagnostic(level, message)` to the process-wide `LogSink` installed with `SetLogSink`; `Server::Create` / the server state constructor installs `ServerConfig::log_` (calling `SetLogSink(config_.log_)`). With no sink installed, diagnostics are printed to `std::cerr` as `[LEVEL] message`, so passing a null `log_` restores that default rather than silencing the library; to silence it, install a no-op `LogSink`. This is process-wide, not per server. Messages include `Socket readiness wake failed: ...` (a warning; nothing is rejected), `Socket readiness completion failed: ...` when the dispatcher throws `QueueStopped` (the affected waits are rejected with that exception), `Failed to name socket readiness thread: ...`, `Socket readiness poller stopped on an unknown failure`, `Socket cancellation on destruction failed: ...`, `TLS socket cancellation on destruction failed: ...`, `Socket readiness cancellation dispatch failed` / `Socket readiness cancellation failed`, and the message of a fatal poller failure (`socket readiness poll: ...`, `socket readiness wake receive: ...`) reported when the poller stops. `LogLevel` is `DBG`, `INFO`, `WARNING` or `ERR` (spelled `DBG`/`ERR` to avoid the Windows `DEBUG`/`ERROR` macros); `LogLevelName` renders them `DEBUG`, `INFO`, `WARNING`, `ERROR`. `ServerConfig::access_log_` is a separate per-exchange hook, not a diagnostic sink.
 
 ## Client (HTTP/1.1, WebSocket and HTTP/2)
 
-The client layer is built on the same `SocketReadiness`, `ITransport` and `Promise` primitives as the server. Cleartext `http://` and `ws://` work with no TLS backend; `https://` and `wss://` go through the `IClientTlsEngine` seam, and the default `NullClientTlsEngine` refuses secure URLs with `ErrorCode::TLS` rather than falling back to plaintext. `OpenSslClientTlsEngine` is the built-in OpenSSL implementation when `JSPRONET_TLS` finds OpenSSL, and `SchannelClientTlsEngine` is the built-in Windows Schannel implementation. The client dials IPv4 and IPv6 addresses and runs DNS resolution off the completion pool.
+The client layer is built on the same `SocketReadiness`, `ITransport` and `Promise` primitives as the server. Cleartext `http://` and `ws://` work with no TLS backend; `https://` and `wss://` go through the `IClientTlsEngine` seam, and the default `NullClientTlsEngine` refuses secure URLs with `ErrorCode::TLS` rather than falling back to plaintext. `OpenSslClientTlsEngine` is the built-in OpenSSL implementation when `JSPRONET_TLS` finds OpenSSL, and `SchannelClientTlsEngine` is the built-in Windows Schannel implementation. The client dials IPv4 and IPv6 addresses (iterating the resolved candidates) and resolves DNS on a detached background thread per lookup, not on a completion-pool worker; `TcpConnector::Connect(readiness, host, port, timeout)` is usable directly for outbound TCP, and its connect wait applies `timeout` per candidate with `TCP connect exceeded its deadline` on expiry. `WebSocketClientOptions::limits_` defaults to `Limits::Local()` rather than `Default()`.
 
 ```cpp
 #include <jspronet/client/HttpClient.h>
@@ -1232,21 +1272,24 @@ transport::HttpClientConfig config{};
 transport::HttpClient client{readiness, config};
 
 auto response = co_await client.Get(transport::Url::Parse("https://example.com/api"));
-// response.status_code_, response.headers_, response.body_, response.protocol_ ("http/1.1" or "h2")
+// response.status_code_, response.status_, response.headers_, response.body_, response.final_url_,
+// response.protocol_ ("http/1.1" or "h2"), response.redirect_count_
 
+transport::WebSocketClientOptions ws_options{};
+// ws_options.tls_ = your client TLS engine for wss://; ws_options.headers_ adds handshake headers.
 auto stream = co_await transport::WebSocketClient::Connect(
-  readiness, transport::Url::Parse("wss://example.com/chat")
+  readiness, transport::Url::Parse("wss://example.com/chat"), ws_options
 );
 co_await stream->WriteText("hello");
 auto message = co_await stream->Read();
 ```
 
-- **`HttpClient`**: `Get`, `Post` and `Send(HttpClientRequest)`. HTTP/1.1 connections are pooled per origin with keep-alive and retried only when an idle connection fails before a safe idempotent request is sent. Redirects (`301`/`302`/`303`/`307`/`308`) are followed up to `max_redirects_`, cross-origin credentials are stripped, and `303`/POST redirects switch to `GET`. `Stop()` closes active and pooled connections and waits for HTTP/2 read loops to exit, so the poller can be torn down right after it returns.
-- **HTTP/2**: when built with `JSPRONET_HTTP2=ON`, HTTPS requests offer ALPN `h2` followed by `http/1.1`; if the TLS engine selects `h2`, concurrent requests multiplex over one `Http2ClientConnection` (nghttp2 handles HPACK, flow control and stream state). Cleartext h2c uses prior knowledge through `HttpClientConfig::prior_knowledge_http2_` or `HttpClientRequest::prior_knowledge_http2_`. Response headers and bodies obey `Limits`; a stream that exceeds them is rejected with `TOO_LARGE`.
-- **`IClientTlsEngine`**: implement `Wrap(ClientTlsParams, inner, limits, timeouts)` to SNI/verify/negotiate TLS and return `ClientTlsResult{transport, negotiated_alpn}`. The engine receives the hostname and ALPN list the client wants to offer.
-- **Client WebSocket**: `WebSocketClient::Connect` dials `ws://` or `wss://`, generates a random `Sec-WebSocket-Key`, validates status `101`, `Upgrade`/`Connection` tokens and `Sec-WebSocket-Accept`, and returns a client-role `WebSocketStream`. Client frames are masked, incoming messages preserve text/binary type, and bytes arriving in the same segment as the `101` response are kept for the first `Read`. `WebSocketStream::Connect(socket, host, target, ...)` is available for callers that already have a socket.
-- **Compression**: the client advertises `gzip`/`br` only when the corresponding decoder is compiled in, and transparently decodes `Content-Encoding` on responses.
-- **Errors**: client failures use `TransportError` codes including `INVALID_URL`, `DNS`, `CONNECT`, `TLS`, `TIMEOUT`, `TOO_LARGE`, `TOO_MANY_REDIRECTS`, `INVALID_UPGRADE`, `HTTP2`, `UNSUPPORTED` and `STOPPED`.
+- **`HttpClient`**: `Get`, `Post` and `Send(HttpClientRequest)`. `HttpClientRequest` carries `Method method_` (plus `method_raw_` for an `UNKNOWN`/custom token), an absolute HTTP/HTTPS `Url`, headers and a body. HTTP/1.1 connections are pooled per origin (`max_connections_per_origin_`, default 8 idle connections) with keep-alive, and retried only when an idle connection fails or answers `408` before a safe idempotent request is sent. Redirects (`301`/`302`/`303`/`307`/`308` with a `Location`) are followed by default (`follow_redirects_`) up to `max_redirects_` (default 10); cross-origin redirects strip `Authorization` and `Cookie`, `301`/`302` on `POST` and `303` on non-`HEAD` switch to `GET` and drop the body, while `307`/`308` preserve method and body. `response.final_url_`, `response.redirect_count_`, `response.status_` and `response.protocol_` describe the result. `Stop()` closes active and pooled connections and waits for HTTP/2 read loops to exit, so the poller can be torn down right after it returns.
+- **HTTP/2**: when built with `JSPRONET_HTTP2=ON`, HTTPS requests offer ALPN `h2` followed by `http/1.1` by default (`enable_http2_`); if the TLS engine selects `h2`, concurrent requests multiplex over one `Http2ClientConnection` (nghttp2 handles HPACK, flow control and stream state). With `enable_http2_ = false`, HTTPS offers only `http/1.1` and stays on HTTP/1.1. Cleartext h2c uses prior knowledge through `HttpClientConfig::prior_knowledge_http2_` or `HttpClientRequest::prior_knowledge_http2_`; without HTTP/2 built in that fails with `ErrorCode::UNSUPPORTED`. Response headers and bodies obey `Limits`; a stream that exceeds them is rejected with `TOO_LARGE`. HTTP/2 over cleartext is also used for `http://` requests when prior knowledge is requested; `Upgrade: h2c` is not implemented.
+- **`IClientTlsEngine`**: implement `Wrap(ClientTlsParams, inner, limits, timeouts)` to SNI/verify/negotiate TLS and return `ClientTlsResult{transport, negotiated_alpn}`. The engine receives `server_name_` (the URL hostname, for SNI and verification) and `alpn_protocols_` in preference order. `NullClientTlsEngine::Secured()` is false, and `Wrap` rejects with `ErrorCode::TLS` and `HTTPS/WSS requires a client TLS engine`. `HttpClient` and `WebSocketClient` reject a secure URL before dialling when the configured engine reports `Secured() == false` (`https requires a client TLS engine` / `wss requires a client TLS engine`). The WebSocket client offers only `http/1.1` through ALPN; HTTP/2 WebSockets are not supported.
+- **Client WebSocket**: `WebSocketClient::Connect` dials `ws://` or `wss://`, generates a random `Sec-WebSocket-Key`, validates status `101`, `Upgrade`/`Connection` tokens and `Sec-WebSocket-Accept`, and returns a client-role `WebSocketStream`. A URL that is not a WebSocket URL is rejected with `ErrorCode::INVALID_URL` (`URL scheme is not ws or wss`); a non-101 answer is rejected with `ErrorCode::INVALID_UPGRADE` (`WebSocket upgrade was rejected`), and a malformed answer or wrong accept token with the same code (`Invalid WebSocket handshake response`). Client frames are masked, incoming messages preserve text/binary type, bytes arriving in the same segment as the `101` response are kept for the first `Read`. By default it offers `permessage-deflate` when the build supports it (`permessage_deflate_`); `headers_` adds handshake headers such as `Origin` or `Sec-WebSocket-Protocol`; `limits_` defaults to `Limits::Local()`, `timeouts_` to `Timeouts::Default()` and `connect_timeout_` to 30 s. `WebSocketStream::Connect(socket, host, target, extra_headers, limits, timeouts, permessage_deflate)` is available for callers that already have a socket; it sends `permessage-deflate` unless `extra_headers` already supplies `Sec-WebSocket-Extensions`.
+- **Compression**: the client advertises `gzip`/`br` only when the corresponding decoder is compiled in (`enable_compression_` defaults to `true`), and transparently decodes `Content-Encoding: gzip`/`x-gzip`/`br` on responses, removing `Content-Encoding` and `Content-Length` from the returned headers. A `Content-Encoding` it does not recognise (for example `deflate`) is left untouched with its raw body.
+- **Errors**: client failures use `TransportError` codes including `INVALID_URL`, `DNS`, `CONNECT`, `TLS`, `TIMEOUT`, `TOO_LARGE`, `TOO_MANY_REDIRECTS`, `INVALID_UPGRADE`, `HTTP2`, `UNSUPPORTED` and `STOPPED`. URLs are validated by `Url::Parse` (`INVALID_URL` with the specific reason, such as `URL requires a scheme` or `Unsupported URL scheme`); `WebSocketClient::Connect` accepts a `Url` value, so callers that need that validation apply `Url::Parse` first.
 
 ## Routing, streaming, cookies, sessions and TLS
 
@@ -1320,9 +1363,22 @@ server->OnRequest([&sessions](transport::Server::Request const& request) {
 
 ### Built-in TLS (OpenSSL and Schannel)
 
-When OpenSSL with `libssl` is available (the default on Linux; auto-detected on Windows), `JSPRONET_TLS=ON` enables `OpenSslTlsEngine` and `OpenSslClientTlsEngine`. On Windows, `JSPRONET_SCHANNEL=ON` (the default) enables `SchannelTlsEngine` and `SchannelClientTlsEngine` backed by the native Windows Schannel provider, with no third-party TLS library to ship. `NullTlsEngine` stays the default, so nothing changes until you set `ServerConfig::tls_` / `HttpClientConfig::tls_`. The server engines require TLS 1.2+, load a certificate chain and key (PEM for OpenSSL, PKCS#12 for Schannel), and wrap each accepted connection into the same `ITransport` used by plain TCP, so HTTP/1.1 and WebSocket work over TLS unchanged. The client engines verify the certificate chain and hostname, send SNI, offer ALPN and return the negotiated protocol. The OpenSSL and Schannel server transports are driven by the readiness poller; completion-port decoration is not supported. Without the corresponding backend the classes exist as stubs that reject with `ErrorCode::UNSUPPORTED`.
+When OpenSSL with `libssl` is available (the default on Linux; auto-detected on Windows), `JSPRONET_TLS=ON` enables `OpenSslTlsEngine` and `OpenSslClientTlsEngine` (the server also needs `OpenSSL::SSL`; on Linux libcrypto is linked regardless for SHA-1). On Windows, `JSPRONET_SCHANNEL=ON` (the default there) enables `SchannelTlsEngine` and `SchannelClientTlsEngine` backed by the native Windows Schannel provider, with no third-party TLS library to ship. On non-Windows platforms Schannel is not built. `NullTlsEngine` and `NullClientTlsEngine` stay the defaults, so nothing changes until you set `ServerConfig::tls_` / `HttpClientConfig::tls_` (or use `WebSocketClientOptions::tls_`). The server engines load a certificate chain and key (PEM for OpenSSL, PKCS#12 for Schannel), share the ready-made `ITransport` seam (the returned transport also exposes `NegotiatedProtocol()`), and HTTP/1.1, WebSocket and HTTP/2 work over TLS unchanged. Both server engines default to a minimum of TLS 1.2. The client engines verify the certificate chain and, by default, the hostname (`verify_peer_` defaults to `true`), send SNI from `ClientTlsParams::server_name_`, offer ALPN in the caller's order and return the negotiated protocol. The OpenSSL and Schannel server transports are driven by the readiness poller; neither implements completion-port decoration, so with `proactor_threads_ > 0` they reject the connection with `ErrorCode::TLS` (`This TLS engine cannot wrap a transport it did not build; ...`) instead of serving it unencrypted. Without the corresponding backend the factories reject with `ErrorCode::UNSUPPORTED` (`... TLS backend is not built in this configuration`); `OpenSslClientTlsEngine` and `SchannelClientTlsEngine` additionally require a `PlainTransport` created by the library as the inner transport.
 
-Both server engines accept a TLS policy and can be reloaded without dropping the listener: `OpenSslServerConfig` / `SchannelServerConfig` expose `min_version_`, `max_version_`, `cipher_list_` (TLS 1.2 and below), `ciphersuites_` (TLS 1.3, OpenSSL), `client_ca_file_` + `require_client_cert_` for mutual TLS, and `alpn_protocols_` (`{"http/1.1"}` by default). Set `alpn_protocols_ = {"h2", "http/1.1"}` to serve HTTP/2 over TLS: the server picks the first entry the client also offers, a connection whose handshake selects `h2` is handed to the HTTP/2 driver, and every other connection stays on HTTP/1.1. Advertising `"h2"` requires a build with `JSPRONET_HTTP2=ON`; without it the engine constructor rejects the list with `ErrorCode::TLS` rather than negotiating a protocol the server cannot speak, and the same validation rejects empty or over-long names and the cleartext-only `"h2c"` token. `ITlsEngine::Reload()` rebuilds the SSL context from the configured files while established connections keep their original context; `SecurityPolicy::ReloadTls()` forwards to it for certificate rotation. On POSIX the OpenSSL engine uses a custom socket BIO built on `SocketPlatform::Send` (`MSG_NOSIGNAL`), so a peer reset surfaces as a TLS write error instead of `SIGPIPE`. The TLS integration tests generate self-signed certificates at run time and cover version policy, hot reload, mTLS and ALPN (`tests/TlsSecurityTest.cpp`), including end-to-end HTTP/2 over TLS and its HTTP/1.1 fallback on both engines when built with HTTP/2.
+The two server configurations differ:
+
+| Setting | `OpenSslServerConfig` | `SchannelServerConfig` |
+| --- | --- | --- |
+| Certificate material | `certificate_chain_file_` (PEM chain) and `private_key_file_` (PEM key); both required | `pfx_file_` (PKCS#12 with chain and key) and `pfx_password_`; file required |
+| Version policy | `min_version_` default `"1.2"` (accepts `"1.0"`, `"1.1"`, `"1.2"`, `"1.3"`); `max_version_` default empty = OpenSSL's maximum (normally TLS 1.3) | `min_protocol_` default `"1.2"`, `max_protocol_` default `"1.3"`; only the ranges `1.2..1.3`, `1.2..1.2` or `1.3..1.3` are accepted, anything else throws `ErrorCode::TLS` |
+| Cipher policy | `cipher_list_` for TLS 1.2 and below and `ciphersuites_` for TLS 1.3; empty keeps OpenSSL defaults; an invalid list throws `ErrorCode::TLS` | none exposed (uses Schannel/OS defaults for the enabled protocols) |
+| Client certificates (mTLS) | `client_ca_file_` enables client-certificate verification against that PEM CA bundle; `require_client_cert_` (default `false`) makes a client certificate mandatory; empty `client_ca_file_` means no client-certificate check | none exposed |
+| ALPN | `alpn_protocols_`, default `{"http/1.1"}` | `alpn_protocols_`, default `{"http/1.1"}` |
+| Reload | `Reload()` rebuilds the `SSL_CTX` from the configured files | `Reload()` re-imports the PKCS#12 file |
+
+Set `alpn_protocols_ = {"h2", "http/1.1"}` to serve HTTP/2 over TLS: the server picks the first entry the client also offers, a connection whose handshake selects `h2` is handed to the HTTP/2 driver, and every other connection stays on HTTP/1.1. Advertising `"h2"` requires a build with `JSPRONET_HTTP2=ON`; without it the engine constructor rejects the list with `ErrorCode::TLS` rather than negotiating a protocol the server cannot speak, and the same validation rejects empty or over-long names and the cleartext-only `"h2c"` token. An empty list disables ALPN advertisement.
+
+`ITlsEngine::Reload()` swaps in freshly loaded material while established connections keep the context/credentials they handshook with; a reload failure throws and leaves the previous material active. `SecurityPolicy::ReloadTls()` forwards to it for certificate rotation. On POSIX the OpenSSL transport uses a custom socket BIO built on `SocketPlatform::Send` (`MSG_NOSIGNAL`), so a peer reset surfaces as a TLS write error instead of `SIGPIPE`. Client tuning is engine-specific: `OpenSslClientConfig` has `ca_file_`, `ca_path_` (empty uses the system trust store), `verify_peer_`, and `client_certificate_file_` / `client_key_file_` for client mTLS; `SchannelClientConfig` has `ca_file_` (PEM or DER roots; empty uses the Windows system roots), `verify_peer_`, and `client_pfx_file_` / `client_pfx_password_` for client mTLS. OpenSSL and Schannel client transports require the inner transport to be a `PlainTransport`. The TLS integration tests generate self-signed certificates at run time and cover version policy, hot reload, mTLS and ALPN (`tests/TlsSecurityTest.cpp`), including end-to-end HTTP/2 over TLS and its HTTP/1.1 fallback on the engines when built with HTTP/2.
 
 ```cpp
 #include <jspronet/server/OpenSslTls.h>
@@ -1385,11 +1441,11 @@ auto policy = transport::Secure(config, transport::SecurityOptions{
 What the policy provides:
 
 - **Authentication and sessions** - constant-time secret checks; `RotateSecret()` keeps the previous secret valid for rolling proxy/backend restarts; opaque 256-bit session identifiers with sliding TTL and an absolute cap; revoke one or all sessions; bootstrap cookies on successful local/secret-authenticated responses. Session storage goes through `ISessionStore`: the default `InMemorySessionStore` is bounded and process-local, while an application running several instances or needing sessions across restarts can supply a shared implementation (Redis, SQLite, ...) to `SecurityPolicy` / `Secure`.
-- **Admission controls** - strict `Host` allow-list, `Origin` checks for WebSocket upgrades (with an explicit opt-out for originless native clients), per-client token-bucket rate limiting with separate buckets for normal requests and upgrades, temporary and automatic bans (threshold/window/duration), and trusted-proxy hop counting for `X-Forwarded-For`.
+- **Admission controls** - strict `Host` allow-list, `Origin` checks for WebSocket upgrades (with an explicit opt-out for originless native clients), per-client token-bucket rate limiting with separate buckets for normal requests and upgrades (defaults: 20 requests/s sustained, burst 40, up to 1024 tracked clients), temporary and automatic bans (threshold/window/duration; automatic bans are off by default because `auto_ban_threshold_` is `0`, set a positive failure count to enable them), and trusted-proxy hop counting for `X-Forwarded-For`.
 - **Response hardening** - `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, configurable `Content-Security-Policy`, `Permissions-Policy`, cross-origin isolation headers, `Cache-Control: no-store`, `Strict-Transport-Security` over TLS, per-request correlation IDs (`X-Request-Id`) and `WWW-Authenticate`/`Retry-After` on refusals.
 - **Access logging** - one JSON object per exchange (`LogAccess`) with tokens redacted from query strings; `SetAccessLogSink` accepts a custom sink, and `SecurityOptions::log_file_` installs a `RotatingLogSink` with size-based rotation and retention (`log_max_bytes_`, `log_max_files_`). Logging failures never throw into the request path.
 - **Hardened defaults** - `Secure` applies `HardenedLimits()` (8 KiB headers, 64 KiB bodies, 1 MiB WebSocket messages, 8 KiB read buffers), `HardenedTimeouts()` (5 s header, 10 s body/write stall, 30 s idle, 60 s request) and `HardenedPolicy()` (256 connections, 64 per peer, 64 pending refusals, 503 shedding).
-- **TLS lifecycle** - shared `OpenSslServerConfig` / `SchannelServerConfig` options for minimum/maximum TLS versions, cipher lists/cipher suites, client CA + mandatory client certificates (mTLS) and ALPN protocols (set `alpn_protocols_ = {"h2", "http/1.1"}` for HTTP/2 over TLS; the default `{"http/1.1"}` serves HTTP/1.1 only); `ReloadTls()` hot-reloads certificate/key material while keeping the listener and existing connections alive.
+- **TLS lifecycle** - both `OpenSslServerConfig` and `SchannelServerConfig` expose minimum/maximum TLS version settings and ALPN protocols (set `alpn_protocols_ = {"h2", "http/1.1"}` for HTTP/2 over TLS; the default `{"http/1.1"}` serves HTTP/1.1 only). OpenSSL additionally exposes `cipher_list_` / `ciphersuites_` and `client_ca_file_` + `require_client_cert_` for mutual TLS; Schannel exposes neither (see [Built-in TLS](#built-in-tls-openssl-and-schannel)). `ReloadTls()` hot-reloads certificate/key material while keeping the listener and existing connections alive.
 
 On top of the policy the transport exposes two deployment controls: `ServerConfig::proxy_protocol_` accepts a HAProxy PROXY protocol v1 header (`PROXY TCP4/TCP6 ...` or `PROXY UNKNOWN`) from a load balancer and uses that source address for policy and logging, and `ServerConfig::max_in_flight_requests_` caps simultaneous handler executions across HTTP/1.1, HTTP/2, streaming and upgrades, answering excess work with `503 Service Unavailable` and `Retry-After: 1`. The hardened verification suite (`tests/SecurityTest.cpp`, `tests/SecurityCoverageTest.cpp`, `tests/TlsSecurityTest.cpp`, `scripts/security_probes_secure.py`, `scripts/security-scan.sh`, `scripts/security-stress.sh`, `FuzzSecurityParsers`) is exercised by the `Security` workflow on every push and pull request; failures open or update a `security-regression` issue.
 
@@ -1402,14 +1458,14 @@ On top of the policy the transport exposes two deployment controls: `ServerConfi
 `JSProNet` is a transport library that also ships the convenience layers above:
 
 - Clients cover HTTP/1.1, WebSocket (`ws`/`wss`) and, with `JSPRONET_HTTP2`, HTTP/2. HTTP/3 is not implemented; `Upgrade: h2c` is not supported (cleartext HTTP/2 uses prior knowledge), and WebSocket over HTTP/2 (RFC 8441) is not supported.
-- HTTP/1.1 and HTTP/2 ([opt-in](#http2) through `JSPRONET_HTTP2=ON`), the latter over TLS through ALPN `h2` or in cleartext as `h2c`; no HTTP/3. The optional OpenSSL (Linux) and Schannel (Windows) backends secure HTTP/1.1, WebSocket and HTTP/2 over TLS; without either backend no TLS engine is linked (implement `ITlsEngine`/`IClientTlsEngine` yourself or terminate at a reverse proxy).
-- `Router`, query parsing, cookies and in-memory sessions are provided as opt-in layers; `target_` and `headers_` remain raw on `HttpRequest`. There is no template engine, form/multipart body parser, signed-cookie layer or persistent session backend. JSON is not bundled: use [alx-home/json](https://github.com/alx-home/json).
-- Buffered request bodies are retained up to `Limits::body_bytes_` (1 MiB by default) and delivered whole; use `Server::OnRequest(StreamingRequestHandler)` (HTTP/1.1) to read a body incrementally. Client requests and responses are whole-message.
-- Keep-alive is managed by `Server` (idle timeout, `Connection: close` in both directions) and by `HttpClient` for pooled client connections. When using `HttpRequestReader` directly, the application decides when to close a connection and whether to read another request.
-- WebSocket has no application pings, no extensions such as permessage-deflate, no subprotocol negotiation, and no close frame on `Stop()`. Text and binary messages are both supported in both directions.
-- The server is IPv4 only and always bound to all interfaces; the client dials IPv4 and IPv6.
-- One poller thread per `SocketReadiness`, and `ServerConfig::pollers_` defaults to `1`. `epoll` is available on Linux ([I/O backends](#io-backends)) and costs O(ready) per cycle; Windows uses `WSAPoll`, which is O(n), unless `ServerConfig::proactor_threads_` switches connection I/O to an I/O completion port ([completion ports](#completion-ports)). Sharding multiplies the poller ceiling by its count. See the measured ceiling in [Performance](#performance).
-- Writes are coalesced per call, not buffered across calls: `WriteMany` and `WebSocketStream` gather what is already queued, but there is no output buffer a caller can append to and flush later, and no write behind an `AsyncSocket` operation that is already in flight.
+- The server speaks HTTP/1.1 and, with `JSPRONET_HTTP2=ON`, HTTP/2 over TLS through ALPN `h2` or in cleartext as `h2c`; no HTTP/3. The optional OpenSSL (built where OpenSSL `libssl` is found) and Schannel (Windows) backends secure HTTP/1.1, WebSocket and HTTP/2 over TLS; the defaults are `NullTlsEngine`/`NullClientTlsEngine`, and without a built backend or a custom engine no connection is encrypted (implement `ITlsEngine`/`IClientTlsEngine` yourself or terminate at a reverse proxy). Built-in engines work with the readiness poller, not with completion ports. WebSocket compression (`permessage-deflate`) is available when zlib is linked (`JSPRONET_WS_DEFLATE`, default on).
+- `Router`, query parsing, cookies and in-memory sessions are provided as opt-in layers; `target_` and `headers_` remain raw on `HttpRequest`. The plain `SessionStore` is in-memory only; the hardened `SecurityPolicy` has a pluggable `ISessionStore` seam (default still in-memory). There is no template engine, form/multipart body parser, signed-cookie layer or built-in persistent session backend. JSON is not bundled: use [alx-home/json](https://github.com/alx-home/json).
+- Buffered request bodies are retained up to `Limits::body_bytes_` (1 MiB by default) and delivered whole; use `Server::OnRequest(StreamingRequestHandler)` (HTTP/1.1) to read a body incrementally. Client requests and responses are whole-message. `StaticFiles` serves embedded or mapped bytes, not files read from disk.
+- Keep-alive is managed by `Server` (per-request idle/phase timeouts, `Connection: close` when closing, `ServerConfig::keep_alive_`) and by `HttpClient` for pooled client connections. When using `HttpRequestReader` directly, the application decides when to close a connection, must pass any `remaining_` bytes as the next request's `prefix`, and must supply `Timeouts` if it wants phase deadlines.
+- WebSocket has automatic pong replies and close-frame handling in wslay, but no public API to initiate application pings, no subprotocol negotiation on the server and no close frame on `Stop()`. `permessage-deflate` is supported on both client and server when built in; other extensions are ignored. Text and binary messages are both supported in both directions.
+- The server listens on the address in `ServerConfig::listen_address_` (default `127.0.0.1`; IPv4 dotted quad or IPv6 literal). `0.0.0.0` binds every IPv4 interface, `::` is dual-stack where the OS supports it, and a specific IPv6 address is IPv6-only. The client resolves and dials IPv4 and IPv6 candidates.
+- One poller thread per `SocketReadiness`, and `ServerConfig::pollers_` defaults to `1`. On Linux the default backend is `epoll` (O(ready) syscall, O(n) registration diff in userspace); `poll` is the portable backend and `WSAPoll` is the O(n) Windows one. `Server` also runs a separate accept thread and accept poller; connections are distributed round-robin over the `pollers_` shards. On Windows `ServerConfig::proactor_threads_ > 0` switches connection I/O to an I/O completion port ([completion ports](#completion-ports)), and `pollers_` is then unused. Sharding multiplies the poller ceiling by its count. See the measured ceiling in [Performance](#performance).
+- Writes are coalesced per call, not buffered across calls: `WriteMany` and `WebSocketStream` gather what is already queued (up to 16 frames per gathered send in the stream), but there is no output buffer a caller can append to and flush later, and no write behind an `AsyncSocket` operation that is already in flight. Server response compression and WebSocket compression are separate opt-ins; the latter uses zlib when available.
 
 ## I/O backends
 
@@ -1481,7 +1537,7 @@ Two details of the design are worth knowing:
 
 So choose the completion port for the problem it actually solves - the O(n) scan when many connections are registered but only a few are busy - not as a blanket speed-up for request throughput. Because every operation must round-trip through the port, a hybrid that tries `recv`/`send` first and posts only on `WSAEWOULDBLOCK` is the obvious next step; it is not implemented here. The same measurement applies to the reactor's own ceiling: at these sizes neither path is limited by the poll scan, they are limited by the per-request work above the transport.
 
-TLS composes with it: the port builds the transport, then `ITlsEngine::Wrap(std::shared_ptr<ITransport>, ...)` decorates it. An engine that only implements the readiness overload rejects the connection with `ErrorCode::TLS` instead of serving it unencrypted.
+`NullTlsEngine` composes with it: the port builds the transport and `ITlsEngine::Wrap(std::shared_ptr<ITransport>, ...)` returns it unchanged. A TLS engine needs to override that decorating overload to compose with completion ports; an engine that only implements the readiness overload rejects the connection with `ErrorCode::TLS` instead of serving it unencrypted. Neither built-in server engine (`OpenSslTlsEngine`, `SchannelTlsEngine`) overrides it, so with `proactor_threads_ > 0` and either of them every TLS connection fails with `ErrorCode::TLS`; use the readiness poller for TLS or supply an engine implementing the decorating overload. The client-side OpenSSL engines likewise require a library-built `PlainTransport` inner transport.
 
 ### Sharding
 
@@ -1495,12 +1551,12 @@ server->Pollers();                        // 4 - clamped to at least 1
 ```
 
 - **What it buys**: readiness work and the dispatch it causes spread over cores. One poller is one thread, and a busy server reaches 100 % of that thread long before it reaches the machine's capacity.
-- **What it does not do**: the listener stays on the first poller. Accepting is one syscall per connection, so spreading accepts would need `SO_REUSEPORT` and one listener per poller for no measurable gain - and it would make the connection ceiling and backlog behaviour harder to reason about, since each listener would have its own backlog.
-- **What stays global**: the connection ceiling (`ConnectionPolicy::max_connections_`), the metrics counters (relaxed atomics, so every shard increments the same numbers) and shutdown. `Drain()` closes connections whichever poller owns them.
-- **What it costs**: one thread per poller and one wake pair per poller. `pollers_ = 1` is exactly the previous single-poller behaviour, which is the default.
+- **What it does not do**: accepting does not use any of the shards. `Server` owns a separate single-thread accept pool with its own `SocketReadiness` just for the listener; the accepted connection is handed to the next shard round-robin. One listener needs no `SO_REUSEPORT` and has one backlog, so the connection ceiling and backlog behaviour stay simple.
+- **What stays global**: the connection ceiling (`ConnectionPolicy::max_connections_`), the metrics counters (relaxed atomics, so every shard increments the same numbers) and shutdown. `Drain()` and `Stop()` close connections whichever poller owns them.
+- **What it costs**: one thread per poller and one wake pair per poller, plus the accept thread and its wake pair. `pollers_ = 1` is the single-connection-poller behaviour and the default; `proactor_threads_ > 0` on Windows bypasses the connection pollers for connection I/O (accepting still uses the accept poller).
 ## Observability
 
-A server you cannot see into is not operable. The counters are **always maintained** (cheap atomics); a sink only decides where they go.
+A server you cannot see into is not operable. `Metrics` counters are cheap relaxed atomics maintained by the poller and server paths that update them; a sink only observes changes. Not every enum member is wired into a server path yet (see the table below).
 
 ```cpp
 #include <jspronet/core/Observability.h>
@@ -1515,27 +1571,32 @@ public:
 
 auto config      = transport::ServerConfig{};
 config.metrics_  = std::make_shared<transport::Metrics>(std::make_shared<MySink>());
-config.log_      = my_logger;   // optional, null silences the library
+config.log_      = my_logger;   // optional; installs a process-wide diagnostic sink (null -> stderr)
 ```
 
-| Counter | Meaning |
-| --- | --- |
-| `connections_open` | Gauge: connections currently served |
-| `connections_accepted` | Accepted since start |
-| `connections_shed` | Refused past `max_connections_` |
-| `connections_closed` | Closed by peer, error or timeout |
-| `requests_total` | Requests that produced a response |
-| `requests_rejected` | Rejected instead of handled (503, 417, parse error) |
-| `bytes_in`, `bytes_out` | Byte throughput |
-| `waits_completed` | Readiness waits that fired |
-| `waits_expired` | Readiness waits that hit their deadline |
-| `accept_exhausted` | Accept attempts that ran out of descriptors |
+The counters are cheap relaxed atomics; a `Metrics::Sink` receives `Observe(metric, value)` after each `Add`/`Set` on the thread that changed it. Not every enum member is updated by every server path yet; this table reflects where each is actually changed in the current implementation:
+
+| Counter | Updated by | Meaning |
+| --- | --- | --- |
+| `connections_open` | `Server` after transport setup and when a session ends | Gauge: live accounted connections |
+| `connections_accepted` | `Server` when a session starts (including refused over-limit ones) | Connections whose transport opened since start |
+| `connections_shed` | `Server` for over-limit connections it admits, including those dropped without a response | Refused past the connection policy |
+| `connections_dropped` | `Server` when an over-limit connection is closed without a response (TLS listener, or `max_pending_refusals_` reached; also when a refusal permit cannot be allocated) | Over-limit connections dropped outright |
+| `connections_closed` | `Server` at the end of every session | Sessions ended (peer, error, timeout or shutdown) |
+| `requests_total` | `Server::WriteResponseBody` (buffered and streaming HTTP/1.1 responses, including POST reads; also HEAD) | HTTP/1.1 requests answered |
+| `bytes_out` | `Server::WriteResponseBody` for non-HEAD responses | Serialized response bytes written on HTTP/1.1 |
+| `waits_completed` | `SocketReadiness` (when constructed with shared metrics) | Readiness waits that fired in the poll cycle |
+| `waits_expired` | `SocketReadiness` | Readiness waits rejected at their deadline |
+| `requests_rejected`, `bytes_in`, `accept_exhausted` | Reserved enum values; not incremented by the current server code | Do not rely on them for dashboards yet |
+
+HTTP/2 streams are not included in `requests_total`/`bytes_out` (the server's `HandleHttp2` path only applies the in-flight budget and handler; the HTTP/2 driver applies compression and reports through the access log).
 
 Names come from `MetricName()`, which is a stable contract: dashboards can key on them.
 
-- **`LogSink`** receives every diagnostic the library emits - thread naming, reactor failures, completion dispatch, socket cancellation, wake failures - so they route into your logger instead of `std::cerr`. `ServerConfig::log_` installs it; leaving it null keeps the `std::cerr` default. `LogLevel` is `DBG`/`INFO`/`WARNING`/`ERR` - spelled that way because `DEBUG` and `ERROR` are Windows macros.
-- **`Clock`** is the time source for deadlines, wired through `ServerConfig::clock_` into every poller and read by the transports attached to it. Injecting a fake clock expires a timeout without sleeping.
-- Reading without a sink works too: `metrics.Get(Metric::REQUESTS_TOTAL)` from anywhere.
+- **`LogSink`** receives the library's own diagnostics - thread naming, poller failures, completion dispatch, socket cancellation, wake failures - through `ReportDiagnostic`. `ServerConfig::log_` installs it with `SetLogSink` (process-wide, not per server); leaving it null restores the default, which prints to `std::cerr` as `[LEVEL] message`. A no-op `LogSink` is how you silence diagnostics. `LogLevel` is `DBG`/`INFO`/`WARNING`/`ERR` - spelled that way because `DEBUG` and `ERROR` are Windows macros; `LogLevelName` returns `DEBUG`/`INFO`/`WARNING`/`ERROR`.
+- **`Clock`** is the time source for deadlines, wired through `ServerConfig::clock_` into the accept poller and every connection poller, and read by the transports attached to them (`PlainTransport::SetReadDeadline`, writes and TLS reads derive deadlines from the poller's clock). Injecting a fake clock expires a timeout without sleeping.
+- Reading without a sink works too: `metrics.Get(Metric::REQUESTS_TOTAL)` from anywhere, and `Add`/`Set` work without a sink.
+- `ServerConfig::access_log_` is the per-exchange hook (`ExchangeResult{status_, bytes_, keep_alive_, peer_}`, request) called before the response is written; `SecurityPolicy::SetAccessLogSink` is a separate JSON access-log sink, not `LogSink`.
 
 ## Compression
 
@@ -1563,8 +1624,10 @@ What it does, and what it deliberately does not:
 
 - **Negotiation follows RFC 9110 12.5.3.** `q=0` is a refusal, unlisted codings need a `*` wildcard, and the stronger accepted coding of the two wins. An absent or empty `Accept-Encoding` gets identity.
 - **Only worth it.** Bodies under `threshold_bytes_` are left alone: compressing 200 bytes costs more CPU than it saves, and a tiny gzip can be larger than its input.
-- **Never twice, never for nothing.** A response that already carries `Content-Encoding` is untouched, and an encoding that did not shrink the body is discarded. `image/*`, `video/*`, `audio/*`, `font/woff2`, `zip` and `pdf` are skipped: re-compressing them costs CPU and can grow the body.
-- **`Vary: Accept-Encoding` is added whenever compression is possible**, not only when applied. That is what stops a shared cache handing a compressed body to a client that cannot decode it - the bug that makes a correct implementation look broken.
+- **Never twice, never for nothing.** A response that already carries a non-empty `Content-Encoding` other than `identity` is untouched, and an encoding that did not shrink the body is discarded. One coding per response; the server only produces `gzip` and `br` when those coders are compiled in. Empty bodies and bodyless statuses (`204`, `304`, etc.) are never encoded.
+- **Already-compressed media are skipped** by `IsCompressible`: `image/jpeg`, `image/png`, `image/gif`, `image/webp`, `image/avif`, `image/x-icon`, every `video/*` and `audio/*`, `font/woff`, `font/woff2`, `application/zip`, `application/gzip`, `application/x-gzip`, `application/zstd`, `application/x-brotli`, `application/pdf` and `application/octet-stream`. Text, JSON, JavaScript, CSS, WASM, `image/svg+xml`, other image types, other fonts and an absent `Content-Type` are treated as compressible.
+- **`Vary: Accept-Encoding` is added whenever compression is possible for an eligible response**, not only when applied: an already-present `Vary` is extended rather than duplicated. That includes responses under `threshold_bytes_` or with no `Accept-Encoding`: this stops a shared cache handing a compressed body to a client that cannot decode it. Ineligible responses (no body, bodyless status, already encoded, incompressible type) get no `Vary`. A build with no coder linked makes `ApplyCompression` a no-op that adds neither header.
+- Server compression is applied to both HTTP/1.1 (buffered and streaming responses, including refusals written through `WriteResponse`) and HTTP/2 handler responses. `CompressionPolicy::Fast()` uses a 2 KiB threshold, gzip level 3, brotli quality 3 and window 18. The client decodes `gzip`/`br` only when those decoders are built in, and advertises only what it can decode.
 
 Measured on Release, 100 KiB of repetitive HTML, over six clean runs (a seventh was discarded when the counter self-check tripped): **gzip 72-174 us (median 154), brotli 196-224 us (median 216)**. The gzip spread is real and bimodal rather than noise - the same binary lands near 72 us or near 170 us depending on whether the OS schedules it on a performance or an efficiency core - so treat it as a range; brotli is stable within about 15 %. The ratio is unrealistically good (0.4 % and 0.1 %) because the body is one repeated string; realistic mixed markup lands at 10-20 %. The `CompressionTest` suite covers the negotiation corner cases, the skip rules, double-encoding and the bodyless-status case.
 
@@ -1594,14 +1657,15 @@ server->OnUpgrade(...);  // your WebSocket relay, mounted outside /ui
 
 What it decides for you, and why:
 
-- **`Content-Type` from the extension**, with the four that matter spelled correctly: `text/javascript` (not the older `application/javascript`, per RFC 9239), `text/css`, `text/html`, `font/woff2`. Extensions are matched case-insensitively, and anything unknown becomes `application/octet-stream` so the browser downloads it instead of guessing.
-- **A missing file stays a 404 even with the SPA fallback on.** This is the rule that is usually wrong: answering `index.html` for a missing `.js` makes the browser parse HTML as JavaScript and report a syntax error in a file that is not the one at fault. The fallback applies to extensionless paths only — which is exactly what a client-side router produces.
-- **The mount point is stripped**, so `/ui` and `/ui/` both resolve to the index, `/ui/assets/app.css` resolves to `assets/app.css`, and `/uix/...` is correctly *not* matched.
+- **`Content-Type` from the extension**, with the four that matter spelled correctly: `text/javascript` (not the older `application/javascript`, per RFC 9239), `text/css`, `text/html`, `font/woff2`. The embedded table covers `html`, `htm`, `js`, `mjs`, `css`, `json`, `map`, `svg`, `png`, `jpg`, `jpeg`, `gif`, `webp`, `avif`, `ico`, `woff`, `woff2`, `ttf`, `otf`, `txt`, `md`, `xml`, `wasm`, `pdf` and `webmanifest`; `MimeType()` exposes the same lookup. Extensions are matched case-insensitively (only the part after the last `.`), and anything unknown or without an extension becomes `application/octet-stream` so the browser downloads it instead of guessing.
+- **A missing file stays a 404 even with the SPA fallback on.** This is the rule that is usually wrong: answering `index.html` for a missing `.js` makes the browser parse HTML as JavaScript and report a syntax error in a file that is not the one at fault. The fallback applies to extensionless paths only — which is exactly what a client-side router produces. `SpaFallback::NONE` disables it.
+- **The mount point is stripped**, so `/ui` and `/ui/` both resolve to the index, `/ui/assets/app.css` resolves to `assets/app.css`, and `/uix/...` is correctly *not* matched. A request outside the mount is answered `404 Not Found`.
 - **The query and fragment are removed** before the lookup, so `app.js?v=abc` finds `app.js` instead of 404-ing.
-- **`Cache-Control` applies to matches only** — a 404 must not be cached, or the browser remembers the failure after you deploy the fix.
-- **Folder and resource lookups are a seam**: a `std::map` by reference, or your own `ResourceLookup` over a memory-mapped archive. Nothing is read from disk.
+- **`Cache-Control` applies to matches only** — a 404 must not be cached, or the browser remembers the failure after you deploy the fix. `honour_head_` (default `true`) is reserved for direct callers and does not strip the body itself; `Server` removes the body for `HEAD`.
+- **Folder and resource lookups are a seam**: a `std::map` by reference (it must outlive the server; the `ResourceLookup` overload copies the callable), or your own `ResourceLookup` over a memory-mapped archive. Nothing is read from disk. Empty resource bytes are treated as missing, so a missing entry and an empty one both produce 404 (or the SPA fallback).
+- **`HEAD` on a static file** is answered like `GET`: the handler still builds the full response with its `Content-Length` and the bytes in `body_`; `Server` removes the body from the serialized response, and a direct caller can inspect the request method or `honour_head_`. Extensionless paths missing from the bundle return `index.html` with status `200` and the index's MIME type, not the original extensionless name.
 
-The bodies are copied into the response, because `HttpResponse` owns its bytes once compression may rewrite them. For a bundle of a few hundred kilobytes that is one copy per request; `ETag`/`Last-Modified` in front is the next step if it ever shows in a profile.
+The bodies are copied into the response, because `HttpResponse` owns its bytes once compression may rewrite them. For a bundle of a few hundred kilobytes that is one copy per request; `ETag`/`Last-Modified` is not generated, which is the next step if it ever shows in a profile. The returned handler is `std::function<HttpResponse(HttpRequest const&)>`, which converts directly to `Server::OnRequest(RequestHandler)`.
 
 ## HTTP/2
 
@@ -1616,17 +1680,18 @@ cmake -S . -B build -DJSPRONET_HTTP2=ON
 - **nghttp2 owns the protocol.** HPACK, stream state, flow control, `CONTINUATION` and the settings handshake are its code; this library owns the socket, the handler seam and the access log. A hand-written state machine is how a server acquires a request-smuggling bug, which is why this is a dependency rather than code.
 - **One decision chooses the protocol.** Over TLS it is the ALPN result; without TLS the HTTP/2 preface is not a valid HTTP/1.1 request line, so `Server` reads once before parsing: a buffer starting with `PRI * HTTP/2.0` goes to `ServeHttp2`, and anything else is handed to the HTTP/1.1 parser unchanged.
 - **The same handler answers both.** `OnRequest` is called for a multiplexed stream exactly as for a request on its own connection, and `Head`/`Date`/compression are applied on both paths from the same objects - a client should not be able to tell which protocol it got.
-- **Limits apply per stream.** `Limits::body_bytes_`, `header_bytes_` and 128 concurrent streams are advertised in `SETTINGS` and enforced as data arrives, not after the handler returns.
-- **Flow control is released as it is consumed.** Credits are returned while the body is still arriving, so one slow request cannot stall the connection behind it.
-- **Streams run in parallel.** Each completed request is dispatched to the handler pool as its own task, so multiplexed streams of one connection execute concurrently and a slow handler does not delay the others; responses are submitted as they complete.
+- **Limits apply per stream.** The `SETTINGS` frame advertises two values: `MAX_CONCURRENT_STREAMS` = 128 and `MAX_FRAME_SIZE` = 16384 (16 KiB). `Limits::header_bytes_` (8 KiB default) and `Limits::body_bytes_` (1 MiB default) are local limits, not `SETTINGS` values: they are enforced per stream in nghttp2 callbacks as headers and DATA arrive, not after the handler returns. An oversized header block or body rejects that stream outright with `431` or `413` rather than buffering it. `ServerConfig::limits_` is shared by all connections; it is not per-stream tuning.
+- **Flow control is released as it is consumed.** Credits are returned for DATA as it arrives (`nghttp2_session_consume`), so one request's upload does not stall the connection behind it.
+- **Streams run in parallel.** Each completed request is dispatched to the handler pool as its own task, so multiplexed streams of one connection execute concurrently and a slow handler does not delay the others; responses are submitted as they complete. The same `ServerConfig::max_in_flight_requests_` budget applies to each stream. HTTP/2 uses the buffered `RequestHandler`/`Request` path: `StreamingRequestHandler` (and `RequestStream`) is HTTP/1.1-only, and an `OnUpgrade` WebSocket handler is HTTP/1.1-only too. Responses use the same `response_filter_`, `HttpDate()` and compression policy as HTTP/1.1; `Date` is added unless supplied, `HEAD` gets headers with `Content-Length` and no DATA, and `Content-Length` describes the encoded body. HTTP/2 responses are built as nghttp2 header blocks rather than through `HttpResponse::Serialize()`.
+- **Framing checks stay ahead of nghttp2 where it is permissive.** The library scans frame headers before nghttp2 sees bytes and rejects a `HEADERS` stream identifier that goes backwards with `GOAWAY(PROTOCOL_ERROR)`, even though nghttp2 would ignore it. Out-of-order/closed-stream frames are handled by nghttp2; nghttp2's defaults govern the rest of the settings handshake.
 
-What it does not do: no `Upgrade: h2c` from an HTTP/1.1 request, no server push, no trailers, no priority scheduling of its own, no `SETTINGS` tuning beyond the defaults, no HTTP/2 over TLS without ALPN selecting `h2`, and no HTTP/3.
+What it does not do: no `Upgrade: h2c` from an HTTP/1.1 request, no server push, no request trailers surfaced on the handler request (a trailing `HEADERS` frame is not treated as a new request, and request trailers are ignored), no priority scheduling of its own, no `SETTINGS` tuning beyond the stream and frame-size settings above, no HTTP/2 over TLS without ALPN selecting `h2`, no WebSocket over HTTP/2, and no HTTP/3.
 
-`Http2Test` drives a real nghttp2 **client** session against a loopback server - HPACK-encoded headers in, response frames out - and asserts on what a client observes: status, body, `Date`, `content-length`, gzip when asked for it, a HEAD response with no `DATA` frame, three streams multiplexed over one connection, and an HTTP/1.1 request still being answered on the same server.
+`Http2Test` drives a real nghttp2 **client** session against a loopback server - HPACK-encoded headers in, response frames out - and asserts on what a client observes: status, body, `Date`, `content-length`, gzip when asked for it, a HEAD response with no `DATA` frame, three streams multiplexed over one connection, parallel execution on workers, per-stream header/body limits and an HTTP/1.1 request still being answered on the same server.
 
 ## Performance
 
-JSProNet is designed so the hot paths do the minimum: a request is validated in one pass, a response is written with one allocation, writes are gathered, waits go through one shared poller, and promise operations allocate only what they need.
+JSProNet is designed so the hot paths do the minimum: a request is validated in one pass, a response is written with one allocation, writes are gathered (`SendVectored` for the 16-part gathered-send path), readiness waits are batched through each `SocketReadiness` poller (one poll cycle completes every ready waiter, dispatched as one task per cycle), and promise operations allocate only what they need. The benchmark rows below measure the reactor path; on Linux the default backend is `epoll`, while `transport_benchmark` can be built and run as described below.
 
 ### Benchmark automation
 
@@ -1703,7 +1768,7 @@ Copying a promise handle remains allocation-free (`Promise copy of a pre-resolve
 
 ## Testing and coverage
 
-The tests use Catch2 v3 through CTest. The core transport suites are `socket_readiness_test`, `http_request_parser_test`, `http_request_reader_test`, `http_response_test`, `http_response_parser_test`, `websocket_protocol_test`, `websocket_client_test`, `transport_integration_test`, `http_client_test`, `http2_test`, `http2_client_test`, `compression_test`, `static_files_test`, `features_test` and `client_unit_test`. Security-specific coverage lives in `security_test` (profiles, sessions, rotations, bans, header/request-ID hardening, proxy headers, PROXY protocol, in-flight budget and browser bootstrap), `security_coverage_test` (helper edge cases, option validation, rotating logs, session-store failure containment, rate-limit eviction) and `tls_security_test` (OpenSSL/Schannel HTTPS, TLS version policy, certificate hot reload, mTLS, ALPN HTTP/2 and the custom socket BIO). On Linux, `socket_fault_test` and `coverage_fault_test` exercise error paths with linker-wrapped socket, WebSocket and OpenSSL calls; `coverage_fault_test` also covers zlib/brotli failures. `deep_coverage_test` and `gap_test` cover the remaining client, streaming and parser branches. The socket tests use real loopback TCP connections. Run them as shown in [Quick start](#quick-start). Benchmarks live in `transport_benchmark` and are described in [Performance](#performance).
+The tests use Catch2 v3 through CTest. The core transport suites are `socket_readiness_test`, `http_request_parser_test`, `http_request_reader_test`, `http_response_test`, `types_test`, `robustness_test`, `websocket_protocol_test`, `transport_integration_test`, `compression_test`, `static_files_test`, `features_test`, `client_unit_test`, `transport_behavior_test` (including retained-readiness lifetime behavior), `http_client_test` and `websocket_client_test`. `http2_test` and `http2_client_test` exist only when `JSPRONET_HTTP2=ON`, and `iocp_transport_test` only on Windows. There is no `http_response_parser_test` target; response parsing is covered by the client and integration suites. Security-specific coverage lives in `security_test` (profiles, sessions, rotations, bans, header/request-ID hardening, proxy headers, PROXY protocol, in-flight budget and browser bootstrap), `security_coverage_test` (helper edge cases, option validation, rotating logs, session-store failure containment, rate-limit eviction) and `tls_security_test` (OpenSSL/Schannel HTTPS, TLS version policy, certificate hot reload, mTLS, ALPN HTTP/2 and the custom socket BIO), plus `features_test` and `deep_coverage_test` for WebSocket compression/extension behavior. On Linux, `socket_fault_test` and `coverage_fault_test` exercise error paths with linker-wrapped socket, WebSocket and OpenSSL calls; `coverage_fault_test` also covers zlib/brotli failures. `deep_coverage_test` and `gap_test` cover the remaining client, streaming, WebSocket and parser branches. The socket tests use real loopback TCP connections. Run them as shown in [Quick start](#quick-start). Benchmarks live in `transport_benchmark` and are described in [Performance](#performance).
 
 Three further harnesses exist because their failures only appear over time, at scale or against hostile input, and none is registered with CTest:
 
