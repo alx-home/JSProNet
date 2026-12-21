@@ -100,7 +100,7 @@ If you can write a JSProCpp coroutine, you can write a JSProNet server.
 
 ### Fast, and measured
 
-The promise layer costs little because it does little: a wait that can be satisfied immediately is one `recv` and one coroutine resume, a wait that blocks is one poll wake and one cross-thread dispatch. The Release benchmark suite measures parsing, serialization, WebSocket framing, loopback round trips, readiness batching, gathered sends and the promise layer, reporting wall time, process CPU time and calibrated cycles per operation. The numbers are **not hand-maintained**: the [Benchmark workflow](.github/workflows/benchmark.yml) runs on every push to `master`, proposes the refreshed table in [Performance](#performance) through a pull request, and opens a `performance-regression` issue when a metric slows beyond tolerance. See [Performance](#performance) for the generated results and [Benchmark automation](#benchmark-automation) for how they are produced.
+The promise layer costs little because it does little: a wait that can be satisfied immediately is one `recv` and one coroutine resume, a wait that blocks is one poll wake and one cross-thread dispatch. Its allocation footprint is small too: JSProNet pins a JSProCpp revision whose resolver and resolve/reject handles share one control block, resolved values are stored inline, and `CVPromise`/`StatePromise` allocate wait cycles only when a waiter asks for one. The Release benchmark suite measures parsing, serialization, WebSocket framing, loopback round trips, readiness batching, gathered sends and the promise layer, reporting wall time, process CPU time and calibrated cycles per operation. The numbers are **not hand-maintained**: the [Benchmark workflow](.github/workflows/benchmark.yml) runs on every push to `master`, proposes the refreshed table in [Performance](#performance) through a pull request, and opens a `performance-regression` issue when a metric slows beyond tolerance. See [Performance](#performance) for the generated results and [Benchmark automation](#benchmark-automation) for how they are produced.
 
 
 ## At a glance
@@ -119,6 +119,7 @@ The promise layer costs little because it does little: a wait that can be satisf
 | HTTP/2 over TLS | With `JSPRONET_HTTP2=ON`: ALPN negotiation (`h2` / `http/1.1`) on the OpenSSL and Schannel server engines when `alpn_protocols_` advertises `"h2"`; `Secure` keeps cleartext `h2c` disabled and serves HTTP/2 only when ALPN selects `h2` |
 | JSON | Not bundled: parse and serialize bodies with [alx-home/json](https://github.com/alx-home/json), a C++20 typed JSON library with reflection |
 | Promise-based sockets | `AsyncSocket::Read`, `Write`, `Stop`, with one read and one write in flight |
+| Promise runtime | JSProCpp promises with a single control block for a resolver and its handles, inline value storage, an allocation-free condition variable, lazy `CVPromise`/`StatePromise` wait cycles and contended-only mutex waiters |
 | Shared readiness poller | `SocketReadiness::Wait(socket, Event::READ, deadline)`, `Cancel`, `Stop` |
 | Accept loop | `Acceptor`: backlog draining, `EMFILE` back-off, connection ceiling with 503 shedding |
 | HTTP/1.1 requests | `HttpRequestReader::Read` → `HttpRequest` (typed method, target, version, headers, upgrade flag, leftover bytes) |
@@ -1610,7 +1611,7 @@ What it does not do: no `Upgrade: h2c` from an HTTP/1.1 request, no server push,
 
 ## Performance
 
-JSProNet is designed so the hot paths do the minimum: a request is validated in one pass, a response is written with one allocation, writes are gathered, and waits go through one shared poller.
+JSProNet is designed so the hot paths do the minimum: a request is validated in one pass, a response is written with one allocation, writes are gathered, waits go through one shared poller, and promise operations allocate only what they need.
 
 ### Benchmark automation
 
@@ -1664,13 +1665,25 @@ cmake --build build --target transport_benchmark
 ./build/transport_benchmark "[promise]"                                        # promise layer and allocations
 ```
 
+### Promise layer allocations
+
+JSProNet pins a JSProCpp revision with a reduced-allocation promise core, so the `Allocs` and `Bytes` columns above reflect only what each operation actually needs:
+
+- **Shared resolver control block.** `Resolver<T>::Create()` builds a single `details::ResolverBlock<T>` holding the resolver and its `Resolve<T>` / `Reject` handles; the returned `shared_ptr`s alias that block, and the handles keep a non-owning back-reference instead of a second owning pointer.
+- **Inline value storage.** Resolved values live in a `std::optional<T>` inside the resolver, and a coroutine's pending return value is stored inline in its promise type instead of a separate heap allocation.
+- **Allocation-free condition variable.** Promise waits use a small atomic-wait condition variable instead of `std::condition_variable_any`, shrinking each promise state.
+- **Lazy wait cycles.** `CVPromise` and `StatePromise` create their promise/resolver cycles on the first waiter; `Notify()`, `Reject()`, `Ready()` and `Done()` allocate nothing when no wait cycle exists, and `Reset()` only replaces cycles that already exist.
+- **Contended-only mutex waiters.** `promise::Mutex::Lock()` allocates its queued waiter only when the lock is already held; an uncontended acquisition only allocates the returned promise.
+
+Copying a promise handle remains allocation-free (`Promise copy of a pre-resolved promise` reports 0 allocs and 0 bytes). The generated benchmark table is refreshed by the [Benchmark workflow](.github/workflows/benchmark.yml) from the pinned JSProCpp revision.
+
 ### What the numbers mean
 
 - **In-memory rows** (`HttpRequestParser::Feed`, `WebSocketHandshake::Accept`, `WebSocketProtocol::Feed`/`QueueText`, `HttpResponse::Serialize`, `memcpy`) are pure CPU loops; `wall` and `CPU` should be nearly equal. HTTP parsing and response serialization are essentially memory-bound: the parser never copies the request, and `Serialize()` performs a single exactly-sized allocation. The `Serialize` line compares it with a plain `memcpy` of the same 4 KiB in the same process, which is the roofline reference that generalises across machines.
 - **WebSocket rows** are bounded on the receive path by `wslay` unmasking frames byte by byte; `QueueText` is a single masked copy and is the number that matters for fan-out.
 - **Socket rows** (`AsyncSocket round trip`, `AsyncSocket read`, `SocketReadiness batch`, `Send`/`SendVectored`) include kernel and scheduler costs. A read of already-buffered data resolves inline (one syscall and one coroutine resume); a read that has to wait includes the poller wake and the completion hand-off to a worker thread, which is why the polling-wake row is several times slower and shows `cpu/wall` above 1 when a second thread runs. The 64-socket batch row is divided per socket: one poll cycle serves all 64.
 - **Gathered sends** (`SendVectored`) send 16 small parts in one syscall instead of 16; the same 1 KiB on the wire shows the cost of syscall batching rather than of copying.
-- **The promise layer** reports per-operation wall/CPU time, cycles, allocation count and bytes. Creating/resolving a promise costs a few allocations; copying a handle costs none, and a full `co_await` costs one coroutine frame plus resolver state. At socket latencies the promise layer is a small fraction of a round trip.
+- **The promise layer** reports per-operation wall/CPU time, cycles, allocation count and bytes. Creating and resolving a resolver-backed promise costs two allocations (the promise state and the shared resolver/handle block); copying a handle costs none, and a full `co_await` adds one coroutine frame. At socket latencies the promise layer is a small fraction of a round trip.
 - **Tolerance and notifications.** The workflow compares medians with `benchmarks/baseline.json`; CPU-bound metrics allow 20 % slower before being flagged, socket/syscall metrics 35 % because they move with the runner scheduler. Regressed metrics keep their previous baseline until performance recovers, so the issue remains actionable. The issue body and the step summary contain the exact before/after values and the workflow run link.
 
 ## Testing and coverage
