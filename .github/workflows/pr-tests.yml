@@ -163,26 +163,6 @@ jobs:
           name: jspronet-coverage
           path: coverage
 
-      # Move into a PR-specific folder
-      - name: Prepare PR folder
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          mkdir -p "public/pr-${PR_NUMBER}"
-          cp -r coverage/html/* "public/pr-${PR_NUMBER}/"
-
-      # Upload to GitHub Pages
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
-        with:
-          path: public
-
-      # Deploy
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
-
       - name: Extract coverage values
         id: coverage-values
         run: |
@@ -202,6 +182,54 @@ jobs:
           echo "line=$LINE" >> "$GITHUB_OUTPUT"
           echo "function=$FUNCTION" >> "$GITHUB_OUTPUT"
           echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+
+      # Move into a PR-specific folder
+      - name: Prepare PR folder
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          mkdir -p "public/pr-${PR_NUMBER}"
+          cp -r coverage/html/* "public/pr-${PR_NUMBER}/"
+
+      # Upload to GitHub Pages (id lets us wait for the exact uploaded artifact)
+      - name: Upload Pages artifact
+        id: pages_upload
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: public
+
+      # `upload-pages-artifact` finalizes `github-pages` a moment before the Actions artifacts
+      # service lists it; `deploy-pages` looks that listing up by name and fails with "No artifacts
+      # named github-pages" when it runs immediately after the upload (actions/deploy-pages#451).
+      # Poll the same run's artifact listing until the uploaded archive is visible, then deploy.
+      - name: Wait for Pages artifact to become listable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          expected_id="${{ steps.pages_upload.outputs.artifact_id }}"
+          if [ -n "${expected_id}" ]; then
+            echo "Uploaded github-pages artifact id: ${expected_id}"
+          fi
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            listed="$(gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}/artifacts?per_page=100" \
+              --jq '[.artifacts[] | select(.name == "github-pages") | .id] | join(",")' 2>/dev/null || true)"
+            if [ -n "${listed}" ]; then
+              echo "Pages artifact visible after ${attempt} check(s): ${listed}"
+              exit 0
+            fi
+            echo "Pages artifact not listed yet (attempt ${attempt}); waiting 5 s..."
+            sleep 5
+          done
+          echo "::warning::Pages artifact still not listed after retries; deploy-pages will try its own lookup."
+
+      # Deploy
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
       - name: Comment PR with coverage link
         uses: marocchino/sticky-pull-request-comment@c3e6139e1aa911ef0265c0fbefdcf036f68acdfe # v4.0.2
