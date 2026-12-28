@@ -223,6 +223,8 @@ ExposureName(Exposure exposure) noexcept {
    switch (exposure) {
       case Exposure::LOCAL:
          return "local";
+      case Exposure::LAN:
+         return "lan";
       case Exposure::REVERSE_PROXY:
          return "proxy";
       case Exposure::DIRECT:
@@ -237,6 +239,10 @@ ParseExposure(std::string_view name) noexcept {
    auto const trimmed = Trim(name);
    if (trimmed.empty() || AsciiIEquals(trimmed, "local")) {
       return Exposure::LOCAL;
+   }
+
+   if (AsciiIEquals(trimmed, "lan") || AsciiIEquals(trimmed, "local-network")) {
+      return Exposure::LAN;
    }
 
    if (
@@ -330,6 +336,28 @@ PrepareLocalOptions(SecurityOptions& options) {
 }
 
 void
+PrepareLanOptions(SecurityOptions& options) {
+   if (options.bind_address_.empty()) {
+      options.bind_address_ = "0.0.0.0";
+   }
+
+   // LAN is intentionally reachable from other devices, but never only on a loopback address: a
+   // misconfigured loopback bind would silently defeat the profile's purpose.
+   if (IsLoopbackBind(options.bind_address_)) {
+      throw std::invalid_argument(
+        "LAN exposure must bind a non-loopback address (0.0.0.0 or an interface address)"
+      );
+   }
+
+   if (options.allowed_hosts_.empty()) {
+      options.allowed_hosts_ = LocalAllowedHosts();
+   }
+
+   // Forwarded headers are only meaningful behind a trusted proxy.
+   options.trusted_proxies_.clear();
+}
+
+void
 PrepareProxyOptions(SecurityOptions& options) {
    if (options.bind_address_.empty()) {
       options.bind_address_ = "127.0.0.1";
@@ -396,6 +424,10 @@ PrepareExposureOptions(SecurityOptions& options) {
          PrepareLocalOptions(options);
          break;
 
+      case Exposure::LAN:
+         PrepareLanOptions(options);
+         break;
+
       case Exposure::REVERSE_PROXY:
          PrepareProxyOptions(options);
          break;
@@ -438,6 +470,11 @@ ResolveAllowedOrigins(SecurityOptions const& options, bool explicit_origins) {
    switch (options.exposure_) {
       case Exposure::LOCAL:
          return DeriveOrigins(options.allowed_hosts_, options.port_, false);
+      case Exposure::LAN:
+         // Same-origin browser requests are matched against the request authority at runtime, so
+         // deriving an origins list from every allowed host would additionally accept those
+         // unrelated origins from any peer. Only explicitly allowed origins are accepted globally.
+         return {};
       case Exposure::REVERSE_PROXY: {
          auto origins = DeriveOrigins(options.allowed_hosts_, 0, true);
          for (auto& origin : DeriveOrigins(options.allowed_hosts_, 0, false)) {
@@ -507,18 +544,31 @@ Secure(
       );
    }
 
-   config.port_            = settled.port_;
-   config.listen_address_  = settled.bind_address_;
-   config.limits_          = HardenedLimits();
-   config.timeouts_        = HardenedTimeouts();
-   config.policy_          = HardenedPolicy();
+   config.port_           = settled.port_;
+   config.listen_address_ = settled.bind_address_;
+
+   if (settled.exposure_ == Exposure::LAN) {
+      // A trusted local network is not an internet-facing endpoint: keep the regular transport
+      // budgets, which allow larger transfers and tolerate slower local devices than the hardened
+      // presets intended for public listeners.
+      config.limits_   = Limits::Default();
+      config.timeouts_ = Timeouts::Default();
+      config.policy_   = ConnectionPolicy::Default();
+   } else {
+      config.limits_   = HardenedLimits();
+      config.timeouts_ = HardenedTimeouts();
+      config.policy_   = HardenedPolicy();
+   }
+
    config.allowed_hosts_   = settled.allowed_hosts_;
    config.allowed_origins_ = policy->AllowedOrigins();
 
    // When the deployment promises that every upgrade carries an Origin, let the transport enforce
    // the list as well. Otherwise the policy enforces the same explicit list (plus the originless
-   // client cases) before the handshake.
-   config.require_same_origin_ = !settled.allow_originless_upgrades_;
+   // client cases) before the handshake. LAN always delegates to the policy: its same-origin check
+   // depends on the request Host and on the bound port, which are not fixed when `Secure` runs.
+   config.require_same_origin_ =
+     (settled.exposure_ != Exposure::LAN) && !settled.allow_originless_upgrades_;
 
 #if JSPRONET_HAS_HTTP2
    // Cleartext HTTP/2 (h2c) belongs in front of the application, on the TLS-terminating proxy.

@@ -518,11 +518,14 @@ TEST_CASE("Security primitives encode, compare, format and redact", "[security]"
 
 TEST_CASE("Exposure profiles and hardened presets are published", "[security]") {
    REQUIRE(std::string{ExposureName(Exposure::LOCAL)} == "local");
+   REQUIRE(std::string{ExposureName(Exposure::LAN)} == "lan");
    REQUIRE(std::string{ExposureName(Exposure::REVERSE_PROXY)} == "proxy");
    REQUIRE(std::string{ExposureName(Exposure::DIRECT)} == "direct");
 
    REQUIRE(ParseExposure("local") == Exposure::LOCAL);
    REQUIRE(ParseExposure("") == Exposure::LOCAL);
+   REQUIRE(ParseExposure("lan") == Exposure::LAN);
+   REQUIRE(ParseExposure(" Local-Network ") == Exposure::LAN);
    REQUIRE(ParseExposure("proxy") == Exposure::REVERSE_PROXY);
    REQUIRE(ParseExposure("Reverse-Proxy") == Exposure::REVERSE_PROXY);
    REQUIRE(ParseExposure("DIRECT") == Exposure::DIRECT);
@@ -2065,4 +2068,372 @@ TEST_CASE(
    );
    REQUIRE(StatusCodeOf(response) == 500);
    REQUIRE_FALSE(upgrade_called);
+}
+
+namespace {
+
+constexpr std::uint16_t LAN_PORT = 8081;
+constexpr std::uint32_t LAN_RATE = 100;
+
+SecurityOptions
+LanOptions() {
+   SecurityOptions options{};
+   options.exposure_            = Exposure::LAN;
+   options.allowed_hosts_       = {"192.168.1.42", "localhost", "[::1]"};
+   options.port_                = LAN_PORT;
+   options.log_access_          = false;
+   options.requests_per_second_ = LAN_RATE;
+   options.request_burst_       = LAN_RATE;
+   return options;
+}
+
+}  // namespace
+
+TEST_CASE(
+  "The LAN profile discovers local hosts and keeps regular transport budgets",
+  "[security]"
+) {
+   auto const hosts = LocalAllowedHosts();
+   REQUIRE(std::ranges::find(hosts, "localhost") != hosts.end());
+   REQUIRE(std::ranges::find(hosts, "127.0.0.1") != hosts.end());
+   REQUIRE(std::ranges::find(hosts, "[::1]") != hosts.end());
+   REQUIRE(std::ranges::is_sorted(hosts));
+   REQUIRE(std::ranges::adjacent_find(hosts) == hosts.end());
+
+   auto const addresses = LocalHostAddresses();
+   REQUIRE(std::ranges::is_sorted(addresses));
+   REQUIRE(std::ranges::adjacent_find(addresses) == addresses.end());
+   for (auto const& address : addresses) {
+      REQUIRE(std::ranges::all_of(address, [](char character) {
+         return (character >= '0' && character <= '9') || character == '.';
+      }));
+      REQUIRE_FALSE(address.starts_with("127."));
+      REQUIRE_FALSE(address.starts_with("169.254."));
+      REQUIRE(std::ranges::find(hosts, address) != hosts.end());
+   }
+
+   auto const names = LocalHostNames();
+   REQUIRE(std::ranges::is_sorted(names));
+   REQUIRE(std::ranges::adjacent_find(names) == names.end());
+   for (auto const& name : names) {
+      REQUIRE_FALSE(name.empty());
+      REQUIRE(name.front() != '.');
+      REQUIRE_FALSE(name.ends_with('.'));
+      REQUIRE(std::ranges::all_of(name, [](char character) {
+         return (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9')
+                || character == '-' || character == '.';
+      }));
+      REQUIRE(std::ranges::find(hosts, name) != hosts.end());
+   }
+
+   auto default_lan = LanOptions();
+   default_lan.allowed_hosts_.clear();
+   SecurityPolicy policy{default_lan};
+   REQUIRE(policy.GetExposure() == Exposure::LAN);
+   REQUIRE_FALSE(policy.RequiresSecret());
+   REQUIRE_FALSE(policy.IsTls());
+   REQUIRE(policy.Options().bind_address_ == "0.0.0.0");
+   REQUIRE(policy.Options().allowed_hosts_ == hosts);
+   REQUIRE(policy.AllowedOrigins().empty());
+
+   SecurityPolicy explicit_policy{LanOptions()};
+   REQUIRE(
+     explicit_policy.Options().allowed_hosts_
+     == std::vector<std::string>{"192.168.1.42", "localhost", "[::1]"}
+   );
+
+   auto custom             = LanOptions();
+   custom.allowed_hosts_   = {"localhost", "192.0.2.10"};
+   custom.allowed_origins_ = {"custom://client", "https://allowed.example"};
+   custom.trusted_proxies_ = {"127.0.0.1"};
+   custom.bind_address_    = "192.0.2.10";
+   SecurityPolicy custom_policy{custom};
+   REQUIRE(
+     custom_policy.Options().allowed_hosts_ == std::vector<std::string>{"localhost", "192.0.2.10"}
+   );
+   REQUIRE(custom_policy.Options().bind_address_ == "192.0.2.10");
+   REQUIRE(custom_policy.Options().trusted_proxies_.empty());
+   REQUIRE(
+     custom_policy.AllowedOrigins()
+     == std::vector<std::string>{"custom://client", "https://allowed.example"}
+   );
+
+   auto loopback_v4          = LanOptions();
+   loopback_v4.bind_address_ = "127.0.0.1";
+   REQUIRE_THROWS_AS(SecurityPolicy{loopback_v4}, std::invalid_argument);
+   auto loopback_v6          = LanOptions();
+   loopback_v6.bind_address_ = "::1";
+   REQUIRE_THROWS_AS(SecurityPolicy{loopback_v6}, std::invalid_argument);
+
+   ServerConfig config{};
+   auto const   secured = Secure(config, LanOptions());
+   REQUIRE(config.port_ == LAN_PORT);
+   REQUIRE(config.listen_address_ == "0.0.0.0");
+   REQUIRE(config.allowed_hosts_ == explicit_policy.Options().allowed_hosts_);
+   REQUIRE(config.allowed_origins_.empty());
+   REQUIRE_FALSE(config.require_same_origin_);
+#if JSPRONET_HAS_HTTP2
+   REQUIRE_FALSE(config.http2_);
+#endif
+   REQUIRE(config.limits_.body_bytes_ == Limits::Default().body_bytes_);
+   REQUIRE(config.timeouts_.header_ == Timeouts::Default().header_);
+   REQUIRE(config.policy_.max_connections_ == ConnectionPolicy::Default().max_connections_);
+   REQUIRE(static_cast<bool>(config.request_guard_));
+   REQUIRE(static_cast<bool>(config.response_filter_));
+   REQUIRE(static_cast<bool>(config.access_log_));
+   REQUIRE(secured->GetExposure() == Exposure::LAN);
+
+   ServerConfig strict_config{};
+   auto         strict_lan               = LanOptions();
+   strict_lan.allow_originless_upgrades_ = false;
+   auto const strict_policy              = Secure(strict_config, strict_lan);
+   REQUIRE_FALSE(strict_config.require_same_origin_);
+   REQUIRE_FALSE(strict_policy->Options().allow_originless_upgrades_);
+}
+
+TEST_CASE("LAN profile allows same-origin browsers and restricts other upgrades", "[security]") {
+   auto const     options = LanOptions();
+   SecurityPolicy policy{options};
+   auto const     port            = std::to_string(LAN_PORT);
+   auto const     lan_host        = "192.168.1.42:" + port;
+   auto const     local_host      = "localhost:" + port;
+   auto const     remote          = std::string{"192.168.1.77"};
+   auto const     loopback_origin = "http://localhost:3000";
+
+   REQUIRE(policy.Authorize(MakeRequest(Method::GET, "/"), remote, false).allowed_);
+   REQUIRE(policy.Authorize(MakeRequest(Method::GET, "/"), "127.0.0.1", false).allowed_);
+
+   auto const same_origin =
+     MakeRequest(Method::GET, "/", {{"Host", lan_host}, {"Origin", "http://" + lan_host}});
+   auto const authorized = policy.Authorize(same_origin, remote, true);
+   REQUIRE(authorized.allowed_);
+   REQUIRE_FALSE(authorized.credential_presented_);
+
+   for (auto const& [host, origin] : std::vector<std::pair<std::string, std::string>>{
+          {"192.168.1.42", "http://192.168.1.42:80"},
+          {"192.168.1.42:80", "http://192.168.1.42"},
+          {"LOCALHOST:" + port, "http://LocalHost:" + port},
+          {"[::1]:" + port, "http://[0:0:0:0:0:0:0:1]:" + port},
+        }) {
+      INFO(host << " / " << origin);
+      REQUIRE(policy
+                .Authorize(
+                  MakeRequest(Method::GET, "/", {{"Host", host}, {"Origin", origin}}), remote, true
+                )
+                .allowed_);
+   }
+
+   std::vector<std::string> const refused_origins{
+     "https://192.168.1.42:" + port,
+     "http://192.168.1.42:9999",
+     "http://192.168.1.43:" + port,
+     "http://localhost:" + port,
+     "http://127.0.0.1:" + port,
+     "http://192.168.1.42.evil.example:" + port,
+     "http://evil.example@192.168.1.42:" + port,
+     "http://192.168.1.42:" + port + "/path",
+     "custom://client",
+     "null",
+     "not-an-origin",
+   };
+   for (auto const& origin : refused_origins) {
+      INFO(origin);
+      auto const refused = policy.Authorize(
+        MakeRequest(Method::GET, "/", {{"Host", lan_host}, {"Origin", origin}}), remote, true
+      );
+      REQUIRE_FALSE(refused.allowed_);
+      REQUIRE(refused.status_ == Status::FORBIDDEN);
+   }
+
+   auto const remote_originless =
+     policy.Authorize(MakeRequest(Method::GET, "/", {{"Host", lan_host}}), remote, true);
+   REQUIRE_FALSE(remote_originless.allowed_);
+   REQUIRE(remote_originless.status_ == Status::FORBIDDEN);
+
+   auto const loopback_originless =
+     policy.Authorize(MakeRequest(Method::GET, "/", {{"Host", local_host}}), "127.0.0.1", true);
+   REQUIRE(loopback_originless.allowed_);
+
+   for (auto const& loopback : {"127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1"}) {
+      INFO(loopback);
+      REQUIRE(
+        policy
+          .Authorize(
+            MakeRequest(Method::GET, "/", {{"Host", local_host}, {"Origin", loopback_origin}}),
+            loopback,
+            true
+          )
+          .allowed_
+      );
+   }
+
+   auto const bad_credential = policy.Authorize(
+     MakeRequest(Method::GET, "/", {{"Authorization", "Bearer wrong"}}), "127.0.0.1", true
+   );
+   REQUIRE_FALSE(bad_credential.allowed_);
+   REQUIRE(bad_credential.status_ == Status::UNAUTHORIZED);
+
+   // An accepted browser origin does not turn an invalid credential into an anonymous request.
+   auto const bad_browser_credential = policy.Authorize(
+     MakeRequest(
+       Method::GET,
+       "/",
+       {{"Host", lan_host}, {"Origin", "http://" + lan_host}, {"Authorization", "Bearer wrong"}}
+     ),
+     remote,
+     true
+   );
+   REQUIRE_FALSE(bad_browser_credential.allowed_);
+   REQUIRE(bad_browser_credential.status_ == Status::UNAUTHORIZED);
+
+   REQUIRE_FALSE(policy.OriginAllowed(MakeRequest(Method::GET, "/")));
+   REQUIRE(policy.OriginAllowed(same_origin));
+   REQUIRE_FALSE(policy.OriginAllowed(
+     MakeRequest(Method::GET, "/", {{"Host", lan_host}, {"Origin", "https://evil.example"}})
+   ));
+
+   HttpResponse anonymous = HttpResponse::Text(Status::OK, "page");
+   policy.Filter(MakeRequest(Method::GET, "/", {{"Host", lan_host}}), anonymous, remote);
+   REQUIRE_FALSE(HeaderValue(anonymous, "Set-Cookie").has_value());
+   REQUIRE(HeaderValue(anonymous, "X-Content-Type-Options") == "nosniff");
+
+   // Explicit origins add to the LAN profile's same-origin rule; disabling that rule leaves only
+   // the explicit list.
+   auto custom             = options;
+   custom.allowed_origins_ = {"custom://client"};
+   SecurityPolicy custom_policy{custom};
+   REQUIRE(custom_policy
+             .Authorize(
+               MakeRequest(Method::GET, "/", {{"Host", lan_host}, {"Origin", "custom://client"}}),
+               "127.0.0.1",
+               true
+             )
+             .allowed_);
+   REQUIRE(custom_policy
+             .Authorize(
+               MakeRequest(Method::GET, "/", {{"Host", lan_host}, {"Origin", "custom://client"}}),
+               remote,
+               true
+             )
+             .allowed_);
+   REQUIRE(custom_policy.Authorize(same_origin, remote, true).allowed_);
+
+   // Loopback-only origins admit a local application's scheme without opening it to remote peers.
+   auto local_origin               = options;
+   local_origin.loopback_origins_  = {"local-app://client"};
+   local_origin.allow_lan_origins_ = false;
+   SecurityPolicy local_origin_policy{local_origin};
+   auto const local_app_request = MakeRequest(Method::GET, "/", {{"Origin", "local-app://client"}});
+   REQUIRE(local_origin_policy.Authorize(local_app_request, "127.0.0.1", true).allowed_);
+   auto const remote_local_app = local_origin_policy.Authorize(local_app_request, remote, true);
+   REQUIRE_FALSE(remote_local_app.allowed_);
+   REQUIRE(remote_local_app.status_ == Status::FORBIDDEN);
+
+   auto strict_origins               = custom;
+   strict_origins.allow_lan_origins_ = false;
+   SecurityPolicy strict_policy{strict_origins};
+   REQUIRE(strict_policy
+             .Authorize(
+               MakeRequest(Method::GET, "/", {{"Host", lan_host}, {"Origin", "custom://client"}}),
+               "127.0.0.1",
+               true
+             )
+             .allowed_);
+   REQUIRE_FALSE(strict_policy.Authorize(same_origin, remote, true).allowed_);
+   REQUIRE_FALSE(
+     strict_policy
+       .Authorize(
+         MakeRequest(Method::GET, "/", {{"Host", local_host}, {"Origin", loopback_origin}}),
+         "127.0.0.1",
+         true
+       )
+       .allowed_
+   );
+
+   auto no_originless                       = options;
+   no_originless.allow_originless_upgrades_ = false;
+   SecurityPolicy no_originless_policy{no_originless};
+   REQUIRE_FALSE(
+     no_originless_policy
+       .Authorize(MakeRequest(Method::GET, "/", {{"Host", local_host}}), "127.0.0.1", true)
+       .allowed_
+   );
+   REQUIRE(no_originless_policy.Authorize(same_origin, remote, true).allowed_);
+}
+
+TEST_CASE("Secure LAN listener serves browsers and loopback clients", "[security][integration]") {
+   auto options             = LanOptions();
+   options.port_            = 0;
+   options.allowed_hosts_   = {"localhost", "127.0.0.1", "192.168.1.42"};
+   options.allowed_origins_ = {"custom://client"};
+
+   ServerConfig config{};
+   auto const   policy = Secure(config, options);
+   REQUIRE(config.listen_address_ == "0.0.0.0");
+   REQUIRE_FALSE(config.require_same_origin_);
+
+   auto const server_owner = Server::Create(config);
+   Server&    server       = *server_owner;
+   server.OnRequest([](Server::Request const&) {
+      return HttpResponse::Text(Status::OK, "lan");
+   });
+   server.OnUpgrade([](Server::Request const&, std::shared_ptr<AsyncSocket> socket) {
+      return ReplyAccepted(std::move(socket));
+   });
+
+   auto const        running = server.Run();
+   ServerGuard const guard{server, running};
+   auto const        port = server.Port();
+   REQUIRE(port != 0);
+   auto const host = "192.168.1.42:" + std::to_string(port);
+
+   auto const post = [port](std::string const& request) {
+      RawConnection connection{port};
+      return connection.Request(request);
+   };
+
+   auto const page = post("GET / HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n");
+   REQUIRE(StatusCodeOf(page) == 200);
+   REQUIRE(BodyOf(page) == "lan");
+   REQUIRE_FALSE(HeaderFromWire(page, "Set-Cookie").has_value());
+   REQUIRE(HeaderFromWire(page, "X-Content-Type-Options") == "nosniff");
+
+   auto const wrong_host =
+     post("GET / HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n");
+   REQUIRE(StatusCodeOf(wrong_host) != 200);
+   REQUIRE(BodyOf(wrong_host) != "lan");
+
+   auto const browser_upgrade = post(
+     "GET / HTTP/1.1\r\nHost: " + host
+     + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: http://" + host
+     + "\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+   );
+   REQUIRE(StatusCodeOf(browser_upgrade) == 200);
+   REQUIRE(BodyOf(browser_upgrade) == "ACCEPTED");
+
+   auto const hijack = post(
+     "GET / HTTP/1.1\r\nHost: " + host
+     + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: https://evil.example"
+       "\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+   );
+   REQUIRE(StatusCodeOf(hijack) == 403);
+   REQUIRE(HeaderFromWire(hijack, "X-Content-Type-Options") == "nosniff");
+
+   auto const app_upgrade = post(
+     "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+     "Origin: custom://client\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+     "Sec-WebSocket-Version: 13\r\n\r\n"
+   );
+   REQUIRE(StatusCodeOf(app_upgrade) == 200);
+   REQUIRE(BodyOf(app_upgrade) == "ACCEPTED");
+
+   auto const native_upgrade = post(
+     "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+     "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+   );
+   REQUIRE(StatusCodeOf(native_upgrade) == 200);
+   REQUIRE(BodyOf(native_upgrade) == "ACCEPTED");
+
+   REQUIRE(policy->GetExposure() == Exposure::LAN);
+   REQUIRE(policy->AllowedOrigins() == std::vector<std::string>{"custom://client"});
 }

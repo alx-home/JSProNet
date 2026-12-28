@@ -40,11 +40,11 @@ SOFTWARE.
  * layer. Policy refusals themselves (401, 403, 429, invalid Host) are plain text produced before
  * any handler runs.
  *
- * Usage: rest_api [--port N] [--exposure local|reverse-proxy] [--allowed-host HOST]...
+ * Usage: rest_api [--port N] [--exposure local|lan|reverse-proxy] [--allowed-host HOST]...
  *                 [--secret S] [--rps N] [--burst N] [--log-file FILE]
- *   --port N             port on 127.0.0.1 (default 8080, 0 picks a free port)
- *   --exposure E         `local` (default) or `reverse-proxy`; `direct` needs a TLS engine that
- *                        this example does not configure
+ *   --port N             port (default 8080, 0 picks a free port)
+ *   --exposure E         `local` (default), `lan` or `reverse-proxy`; `direct` needs a TLS engine
+ *                        that this example does not configure
  *   --allowed-host HOST  public authority served behind the proxy, repeatable (required for
  *                        `reverse-proxy`, e.g. `--allowed-host api.example.com`)
  *   --secret S           shared secret the proxy injects (16 characters or more, required for
@@ -232,12 +232,12 @@ ArgAt(std::span<char*> args, std::size_t index) {
 void
 PrintUsage() {
    std::cerr
-     << "usage: rest_api [--port N] [--exposure local|reverse-proxy] [--allowed-host HOST]...\n"
+     << "usage: rest_api [--port N] [--exposure local|lan|reverse-proxy] [--allowed-host HOST]...\n"
         "                [--secret S] [--rps N] [--burst N] [--log-file FILE]\n"
-        "  --port N             port on 127.0.0.1 (default 8080, 0 picks a free port)\n"
-        "  --exposure E         `local` (default) or `reverse-proxy`\n"
-        "  --allowed-host HOST  public authority behind the proxy, repeatable (required for\n"
-        "                       `reverse-proxy`, for example `--allowed-host api.example.com`)\n"
+        "  --port N             port (default 8080, 0 picks a free port)\n"
+        "  --exposure E         `local` (default), `lan` or `reverse-proxy`\n"
+        "  --allowed-host HOST  authority to accept, repeatable (required for `reverse-proxy`;\n"
+        "                       optional absolute host/address selection for `lan`)\n"
         "  --secret S           shared secret the proxy injects (16 characters or more, required\n"
         "                       for `reverse-proxy`)\n"
         "  --rps N              sustained requests per second per client (default 20)\n"
@@ -255,8 +255,8 @@ Parse(std::span<char*> args, Arguments& arguments) {
       } else if (flag == "--exposure" && i + 1 < args.size()) {
          auto const exposure = transport::ParseExposure(ArgAt(args, ++i));
          if (!exposure || *exposure == transport::Exposure::DIRECT) {
-            std::cerr << "rest_api: --exposure must be 'local' or 'reverse-proxy'; 'direct' needs "
-                         "a TLS engine, which this example does not configure\n";
+            std::cerr << "rest_api: --exposure must be 'local', 'lan' or 'reverse-proxy'; "
+                         "'direct' needs a TLS engine, which this example does not configure\n";
             return false;
          }
          arguments.exposure_ = *exposure;
@@ -574,6 +574,13 @@ Run(std::span<char*> args) {
              << " burst=" << policy->Options().request_burst_;
    if (policy->RequiresSecret()) {
       std::cerr << " allowed_hosts=" << JoinAllowed(policy->Options().allowed_hosts_);
+   } else if (policy->GetExposure() == transport::Exposure::LAN) {
+      auto const addresses = transport::LocalHostAddresses();
+
+      std::cerr << " addresses=";
+      for (std::size_t index = 0; index < addresses.size(); ++index) {
+         std::cerr << (index == 0 ? "" : ",") << "http://" << addresses.at(index) << ':' << bound;
+      }
    }
    std::cerr << '\n';
 

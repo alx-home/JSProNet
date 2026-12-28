@@ -9,6 +9,7 @@ All controls are implemented in the library (`transport::Secure`, `SecurityPolic
 | Profile | Listener | TLS | Admission |
 |---|---|---|---|
 | `Exposure::LOCAL` (default) | `127.0.0.1` only | none | Loopback only. Browsers need a session cookie + a loopback/`app://` origin; originless non-browser clients are admitted; ephemeral token for native tools. |
+| `Exposure::LAN` | `0.0.0.0` by default | none (LAN only) | Cleartext listener for other devices on a trusted private network. `allowed_hosts_` defaults to `LocalAllowedHosts()`; same-origin browser WebSocket upgrades are accepted without a credential, originless upgrades are loopback-only, and explicit `allowed_origins_` entries cover custom application schemes (`loopback_origins_` restricts one to local peers). Keep the regular transport limits rather than the internet-facing hardened presets. |
 | `Exposure::REVERSE_PROXY` | `127.0.0.1` behind a proxy | terminated by the proxy | Shared secret required on every HTTP request and WebSocket upgrade (`X-JSProNet-Auth` from a trusted proxy peer, `Authorization: Bearer`, or `?token=`), or a valid session cookie. |
 | `Exposure::DIRECT` | `0.0.0.0` by default | mandatory (`Secured()` TLS engine) | Same shared-secret rules as `REVERSE_PROXY`, HSTS, `Secure` cookies, forwarded headers never trusted. |
 
@@ -25,10 +26,44 @@ server->OnRequest(/* ... */);
 ```
 
 `Secure` also applies hardened limits (body 64 KiB, WS message 1 MiB, header 5 s, idle 30 s,
-256 connections, 64 per peer, pending refusals 64), sets `ServerConfig::http2_ = false` so cleartext
-HTTP/2 (`h2c`) is disabled for every exposure profile, and wires `request_guard_`,
-`response_filter_` and `access_log_`. HTTP/2 over TLS does not depend on `http2_`: in `DIRECT`, it is
-served whenever the installed TLS engine advertises `"h2"` through ALPN and the client selects it.
+256 connections, 64 per peer, pending refusals 64) for `LOCAL`, `REVERSE_PROXY` and `DIRECT`;
+`LAN` keeps `Limits::Default()`, `Timeouts::Default()` and `ConnectionPolicy::Default()` instead.
+It sets `ServerConfig::http2_ = false` so cleartext HTTP/2 (`h2c`) is disabled for every exposure
+profile, and wires `request_guard_`, `response_filter_` and `access_log_`. HTTP/2 over TLS does not
+depend on `http2_`: in `DIRECT`, it is served whenever the installed TLS engine advertises `"h2"`
+through ALPN and the client selects it.
+
+### Local-network access (`Exposure::LAN`)
+
+Use `LAN` for browser applications reached by phones, tablets or other machines on the same trusted
+network:
+
+```cpp
+transport::ServerConfig config{};
+auto policy = transport::Secure(config, transport::SecurityOptions{
+   .exposure_ = transport::Exposure::LAN,
+   .port_     = 8080,
+   // allowed_hosts_ empty => LocalAllowedHosts()
+   // allowed_origins_ = {"custom://client"} for a custom application scheme
+   // loopback_origins_ = {"local-app://client"} to restrict one to this machine
+});
+auto server = transport::Server::Create(config);
+// LocalHostAddresses() enumerates the URLs other devices can use.
+```
+
+- `allowed_hosts_` defaults to `LocalAllowedHosts()` (loopback, active adapter addresses and computer/DNS names); `Host`
+  validation still rejects unknown authorities (DNS rebinding). Refresh the list and rebind if DHCP
+  changes an address while the server is running.
+- Browser WebSockets from a page served by this listener are accepted when the `Origin` is `http://`
+  and its host/effective port matches the request `Host` (with `allow_lan_origins_`, enabled by
+  default). Entries in `allowed_origins_` are accepted from any peer; entries in
+  `loopback_origins_` are accepted only when the peer address is loopback.
+- An upgrade without `Origin` is admitted without a credential only from a loopback peer; remote
+  peers must send an accepted browser origin. Set `allow_originless_upgrades_ = false` to refuse
+  originless upgrades from loopback too. A credential presented on an upgrade must be valid; an
+  invalid one is answered with `401 Unauthorized` even when the origin would otherwise be admitted.
+- The profile is cleartext and does not authenticate same-origin browsers: use `REVERSE_PROXY` or
+  `DIRECT` when traffic crosses an untrusted network or callers need authentication.
 
 ## 2. Reverse proxy templates
 
@@ -274,9 +309,10 @@ for tests and single-node deployments.
   trusted only from peers listed in `trusted_proxies_`; when PROXY protocol replaces the peer with
   the real client address, use bearer/query tokens or `DIRECT`/`LOCAL` semantics instead (normally
   `{"127.0.0.1","::1"}` with PROXY protocol disabled).
-- `ServerConfig::limits_` (from `Secure` → `HardenedLimits`): header 8 KiB, body 64 KiB, trailer
-  4 KiB, WebSocket message 1 MiB (wire and inflated after permessage-deflate), WebSocket output
-  queue 1 MiB, read buffer 8 KiB. `Server::Request::ConfiguredLimits()` passes them to
+- `ServerConfig::limits_` (from `Secure` → `HardenedLimits` for `LOCAL`, `REVERSE_PROXY` and
+  `DIRECT`; `Limits::Default()` for `LAN`): header 8 KiB, body 64 KiB, trailer 4 KiB, WebSocket
+  message 1 MiB (wire and inflated after permessage-deflate), WebSocket output queue 1 MiB, read
+  buffer 8 KiB. `Server::Request::ConfiguredLimits()` passes them to
   `WebSocketStream::Accept(socket, request.Raw(), request.ConfiguredLimits())`.
 - `SecurityOptions` rate limits: `requests_per_second_` (20), `request_burst_` (40),
   `max_rate_limit_clients_` (1024); sessions `session_ttl_` (12 h sliding) and
@@ -289,8 +325,9 @@ for tests and single-node deployments.
 
 Already in the repository:
 
-- `security_test` (`tests/SecurityTest.cpp`): 29 cases, 487 assertions covering cryptographic
-  primitives, exposure profiles, sessions and the pluggable session store, authorization/origin
+- `security_test` (`tests/SecurityTest.cpp`): 33 cases, 620 assertions covering cryptographic
+  primitives, exposure profiles (including `LAN` host discovery and same-origin policy), sessions
+  and the pluggable session store, authorization/origin
   matrix, rate limiter, forwarded header spoofing and /64 aggregation, security headers, request
   ids, access-log redaction, secret rotation, bans/auto-ban, proxy-trust rules, WebSocket
   message/deflate limits, rotating log sink, in-flight budget, PROXY protocol v1, and TLS
@@ -533,3 +570,7 @@ and the process exits non-zero; reproduce with `./build-fuzz/<target> <crash-fil
   network edge or provider.
 - Sessions are in-memory; a restart invalidates them. Multi-instance deployments need sticky
   sessions at the proxy or an external session store (not provided).
+- `Exposure::LAN` serves clear HTTP and admits same-origin browsers without a secret: it is for
+  trusted private networks only. `LocalHostAddresses()` reports IPv4 literals from active,
+  non-loopback adapters; IPv6 addresses and link-local interfaces are not included in the automatic
+  list.

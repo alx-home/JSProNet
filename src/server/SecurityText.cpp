@@ -38,17 +38,24 @@ SOFTWARE.
 namespace transport::detail {
 namespace {
 
-constexpr std::size_t   MAX_IP_LITERAL_LENGTH   = 64;
-constexpr std::size_t   MAX_TOKEN_NAME_LENGTH   = 64;
-constexpr int           HEX_LETTER_OFFSET       = 10;
-constexpr std::size_t   IPV4_BYTES              = 4;
-constexpr std::size_t   IPV6_BYTES              = 16;
-constexpr std::size_t   IPV6_PREFIX_BYTES       = 8;
-constexpr std::size_t   IPV4_MAPPED_OFFSET      = 12;
-constexpr unsigned char JSON_CONTROL_LIMIT      = 0x20;
-constexpr unsigned char HEX_NIBBLE_MASK         = 0x0f;
-constexpr unsigned      HEX_NIBBLE_BITS         = 4;
-constexpr std::size_t   JSON_ESCAPE_EXTRA_BYTES = 8;
+constexpr std::size_t      MAX_IP_LITERAL_LENGTH   = 64;
+constexpr std::size_t      MAX_TOKEN_NAME_LENGTH   = 64;
+constexpr int              HEX_LETTER_OFFSET       = 10;
+constexpr std::size_t      IPV4_BYTES              = 4;
+constexpr std::size_t      IPV6_BYTES              = 16;
+constexpr std::size_t      IPV6_PREFIX_BYTES       = 8;
+constexpr std::size_t      IPV4_MAPPED_OFFSET      = 12;
+constexpr unsigned char    JSON_CONTROL_LIMIT      = 0x20;
+constexpr unsigned char    ASCII_SPACE             = 0x20;
+constexpr unsigned char    ASCII_DELETE            = 0x7f;
+constexpr unsigned char    HEX_NIBBLE_MASK         = 0x0f;
+constexpr unsigned         HEX_NIBBLE_BITS         = 4;
+constexpr std::size_t      JSON_ESCAPE_EXTRA_BYTES = 8;
+constexpr unsigned         OCTET_SHIFT_BITS        = 24;
+constexpr unsigned         IPV4_LOOPBACK_FIRST     = 127;
+constexpr unsigned         PORT_DECIMAL_BASE       = 10;
+constexpr unsigned         MAX_PORT_NUMBER         = 65535;
+constexpr std::string_view FORBIDDEN_HOST_CHARACTERS{"/\\@?#[]:"};
 
 int
 HexDigit(char character) noexcept {
@@ -264,6 +271,292 @@ IsIpLiteral(std::string_view candidate) noexcept {
 
    in6_addr v6{};
    return inet_pton(AF_INET6, text.data(), &v6) == 1;
+}
+
+bool
+IsLoopbackPeer(std::string_view peer) noexcept {
+   if (peer.empty() || peer.size() > MAX_IP_LITERAL_LENGTH) {
+      return false;
+   }
+
+   std::array<char, MAX_IP_LITERAL_LENGTH + 1> text{};
+   std::memcpy(text.data(), peer.data(), peer.size());
+
+   in_addr v4{};
+   if (inet_pton(AF_INET, text.data(), &v4) != 1) {
+      return false;
+   }
+
+   return (ntohl(v4.s_addr) >> OCTET_SHIFT_BITS) == IPV4_LOOPBACK_FIRST;
+}
+
+bool
+IsLoopbackPeerText(std::string_view peer) noexcept {
+   peer = Trim(peer);
+   if (auto const scope = peer.find('%'); scope != std::string_view::npos) {
+      peer = peer.substr(0, scope);
+   }
+
+   if (peer.empty() || peer.size() > MAX_IP_LITERAL_LENGTH) {
+      return false;
+   }
+
+   if (IsLoopbackPeer(peer)) {
+      return true;
+   }
+
+   std::array<char, MAX_IP_LITERAL_LENGTH + 1> text{};
+   std::memcpy(text.data(), peer.data(), peer.size());
+
+   in6_addr v6{};
+   if (inet_pton(AF_INET6, text.data(), &v6) != 1) {
+      return false;
+   }
+
+   std::span<std::uint8_t const> const                   address{v6.s6_addr};
+   static constexpr std::array<std::uint8_t, IPV6_BYTES> LOOPBACK{
+     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+   };
+   if (std::ranges::equal(address, LOOPBACK)) {
+      return true;
+   }
+
+   static constexpr std::array<std::uint8_t, IPV4_MAPPED_OFFSET> MAPPED_PREFIX{
+     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff
+   };
+   if (!std::ranges::equal(address.first(IPV4_MAPPED_OFFSET), MAPPED_PREFIX)) {
+      return false;
+   }
+
+   std::array<std::uint8_t, IPV6_BYTES> bytes{};
+   std::ranges::copy(address, bytes.begin());
+   return bytes.at(IPV4_MAPPED_OFFSET) == IPV4_LOOPBACK_FIRST;
+}
+
+bool
+AllowsOriginlessUpgrade(SecurityOptions const& options, std::string_view peer) noexcept {
+   return options.allow_originless_upgrades_
+          && !((options.exposure_ == Exposure::LAN) && !IsLoopbackPeerText(peer));
+}
+
+bool
+OriginMatchesHost(HttpRequest const& request, std::vector<std::string> const& allowed_hosts) {
+   auto const origin = request.Get("Origin");
+   auto const host   = request.Get("Host");
+   if (!origin || origin->empty() || !host || host->empty()) {
+      return false;
+   }
+
+   auto const origin_parts = ParseOriginAuthority(*origin);
+   if (!origin_parts || !AsciiIEquals(origin->substr(0, origin->find("://")), "http")) {
+      return false;
+   }
+
+   auto const host_parts = ParseAuthority(*host);
+   if (!host_parts || origin_parts->first != host_parts->first) {
+      return false;
+   }
+
+   // The Host header needs no port; both sides default to 80. Browsers include the port in
+   // Origin when it is non-default, so compare the effective ports.
+   auto const origin_port = origin_parts->second.value_or("80");
+   auto const host_port   = host_parts->second.value_or("80");
+   if (origin_port != host_port) {
+      return false;
+   }
+
+   return std::ranges::any_of(allowed_hosts, [&host_parts](std::string_view candidate) {
+      auto const allowed = ParseAuthority(candidate);
+      return allowed && allowed->first == host_parts->first;
+   });
+}
+
+std::string
+NormalizeHostName(std::string_view host) {
+   host = Trim(host);
+   while (!host.empty() && host.back() == '.') {
+      host.remove_suffix(1);
+   }
+
+   if (host.empty()) {
+      return {};
+   }
+
+   for (char const character : host) {
+      auto const c = static_cast<unsigned char>(character);
+      if (
+        (c <= ASCII_SPACE) || (c == ASCII_DELETE)
+        || (FORBIDDEN_HOST_CHARACTERS.find(character) != std::string_view::npos)
+      ) {
+         return {};
+      }
+   }
+
+   std::string normalized{host};
+   std::ranges::transform(normalized, normalized.begin(), [](char character) {
+      return static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+   });
+   return normalized;
+}
+
+std::string
+NormalizeAddress(std::string_view address) {
+   auto const trimmed = Trim(address);
+   if (trimmed.empty() || trimmed.size() > MAX_IP_LITERAL_LENGTH) {
+      return {};
+   }
+
+   std::array<char, MAX_IP_LITERAL_LENGTH + 1> text{};
+   std::memcpy(text.data(), trimmed.data(), trimmed.size());
+
+   in_addr v4{};
+   if (inet_pton(AF_INET, text.data(), &v4) == 1) {
+      std::array<char, INET_ADDRSTRLEN> output{};
+      if (inet_ntop(AF_INET, &v4, output.data(), output.size()) == nullptr) {
+         return {};
+      }
+
+      return output.data();
+   }
+
+   in6_addr v6{};
+   if (inet_pton(AF_INET6, text.data(), &v6) == 1) {
+      std::array<char, INET6_ADDRSTRLEN> output{};
+      if (inet_ntop(AF_INET6, &v6, output.data(), output.size()) == nullptr) {
+         return {};
+      }
+
+      return output.data();
+   }
+
+   return {};
+}
+
+void
+SortUnique(std::vector<std::string>& values) {
+   std::ranges::sort(values);
+   values.erase(std::ranges::unique(values).begin(), values.end());
+}
+
+std::optional<std::pair<std::string, std::optional<std::string>>>
+ParseAuthority(std::string_view authority) {
+   authority = Trim(authority);
+   if (authority.empty()) {
+      return std::nullopt;
+   }
+
+   auto const parse_port = [](std::string_view port) -> std::optional<std::string> {
+      if (port.empty() || !std::ranges::all_of(port, [](char character) {
+             return character >= '0' && character <= '9';
+          })) {
+         return std::nullopt;
+      }
+
+      unsigned value = 0;
+      for (auto const character : port) {
+         auto const digit = static_cast<unsigned>(character - '0');
+
+         if (value > (MAX_PORT_NUMBER - digit) / PORT_DECIMAL_BASE) {
+            return std::nullopt;
+         }
+
+         value = value * PORT_DECIMAL_BASE + digit;
+      }
+
+      if (value == 0) {
+         return std::nullopt;
+      }
+
+      return std::to_string(value);
+   };
+
+   if (authority.front() == '[') {
+      auto const close = authority.find(']');
+      if (close == std::string_view::npos || close <= 1) {
+         return std::nullopt;
+      }
+
+      auto const inner = authority.substr(1, close - 1);
+      if (inner.find_first_of("[]") != std::string_view::npos) {
+         return std::nullopt;
+      }
+
+      if (authority.find(']', close + 1) != std::string_view::npos) {
+         return std::nullopt;
+      }
+
+      auto const normalized = NormalizeAddress(inner);
+      if (normalized.find(':') == std::string_view::npos) {
+         return std::nullopt;
+      }
+
+      std::optional<std::string> port{};
+      auto const                 rest = authority.substr(close + 1);
+      if (!rest.empty()) {
+         if (rest.front() != ':') {
+            return std::nullopt;
+         }
+
+         port = parse_port(rest.substr(1));
+         if (!port) {
+            return std::nullopt;
+         }
+      }
+
+      return std::pair{"[" + normalized + "]", std::move(port)};
+   }
+
+   if (authority.find_first_of("[]") != std::string_view::npos) {
+      return std::nullopt;
+   }
+
+   auto const colon = authority.find(':');
+   auto const host  = authority.substr(0, colon);
+   if (host.empty()) {
+      return std::nullopt;
+   }
+
+   std::optional<std::string> port{};
+   if (colon != std::string_view::npos) {
+      port = parse_port(authority.substr(colon + 1));
+
+      if (!port) {
+         return std::nullopt;
+      }
+   }
+
+   if (auto const address = NormalizeAddress(host); !address.empty()) {
+      // The unbracketed path splits at the first colon, so an IPv6 literal cannot reach here.
+      return std::pair{address, std::move(port)};
+   }
+
+   auto normalized = NormalizeHostName(host);
+   if (normalized.empty()) {
+      return std::nullopt;
+   }
+
+   return std::pair{std::move(normalized), std::move(port)};
+}
+
+std::optional<std::pair<std::string, std::optional<std::string>>>
+ParseOriginAuthority(std::string_view origin) {
+   origin                = Trim(origin);
+   auto const scheme_end = origin.find("://");
+   if (scheme_end == std::string_view::npos) {
+      return std::nullopt;
+   }
+
+   auto const scheme = origin.substr(0, scheme_end);
+   if (!AsciiIEquals(scheme, "http") && !AsciiIEquals(scheme, "https")) {
+      return std::nullopt;
+   }
+
+   auto const authority = origin.substr(scheme_end + 3);
+   if (authority.find_first_of("/?#") != std::string_view::npos) {
+      return std::nullopt;
+   }
+
+   return ParseAuthority(authority);
 }
 
 std::string

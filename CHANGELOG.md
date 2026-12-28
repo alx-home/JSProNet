@@ -11,6 +11,7 @@ pieces a production server needs. See *Migrating from 1.x* below.
 
 ### Added
 
+- **Local-network exposure and host discovery**: `Exposure::LAN` (named `lan` / `local-network`) exposes a listener on all interfaces for trusted private networks without requiring a shared secret. It accepts same-origin browser WebSocket upgrades based on the request authority, admits originless non-browser clients from loopback only, keeps the regular transport limits, and (when `allowed_hosts_` is empty) derives its authorities from this machine's active IPv4 interfaces and host names. `LocalHostAddresses()`, `LocalHostNames()` and `LocalAllowedHosts()` publish that discovery for connection URLs and custom host lists; `SecurityOptions::allowed_origins_`, `loopback_origins_` and `allow_lan_origins_` tune accepted origins.
 - **Client support**:
   - **`HttpClient`** (`jspronet/client/HttpClient.h`): HTTP/1.1 GET/POST/`Send`, per-origin keep-alive connection pooling, redirect following with method rewriting and credential stripping across origins, phase/request timeouts, response compression decoding, and deterministic `Stop()`.
   - **HTTP/2 client** (`jspronet/client/Http2Client.h`): nghttp2-backed multiplexed connections (`Http2ClientConnection`), selected automatically through ALPN `h2` on HTTPS when `JSPRONET_HTTP2=ON`, or through prior-knowledge cleartext `h2c` with `HttpClientConfig::prior_knowledge_http2_`.

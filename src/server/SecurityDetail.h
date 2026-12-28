@@ -31,6 +31,7 @@ SOFTWARE.
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace transport::detail {
@@ -78,6 +79,26 @@ CookieValue(HttpRequest const& request, std::string_view wanted);
 [[nodiscard]] bool IsLoopbackBind(std::string_view address) noexcept;
 /** @brief Whether `origin` names a loopback host. */
 [[nodiscard]] bool IsLoopbackOrigin(std::string_view origin) noexcept;
+/** @brief Whether `peer` is an IPv4 loopback address (`127.0.0.0/8`). */
+[[nodiscard]] bool IsLoopbackPeer(std::string_view peer) noexcept;
+/** @brief Whether `peer` is an IPv4 or IPv6 loopback address (including IPv4-mapped IPv6). */
+[[nodiscard]] bool IsLoopbackPeerText(std::string_view peer) noexcept;
+/** @brief Whether an Origin-less upgrade from `peer` is admitted by `options`. */
+[[nodiscard]] bool
+AllowsOriginlessUpgrade(SecurityOptions const& options, std::string_view peer) noexcept;
+/** @brief Append `text` when it normalizes to a LAN-usable IPv4 address. */
+void AppendLanAddress(std::vector<std::string>& addresses, std::string_view text);
+/** @brief Append `raw` when it normalizes to a non-empty host name. */
+void AppendLanHostName(std::vector<std::string>& names, std::string_view raw);
+/** @brief Whether cleartext `origin` matches the request's `Host` and that host is allowed. */
+[[nodiscard]] bool
+OriginMatchesHost(HttpRequest const& request, std::vector<std::string> const& allowed_hosts);
+/** @brief Parse and normalize a host authority entry, or return an empty string. */
+[[nodiscard]] std::string NormalizeHostName(std::string_view host);
+/** @brief Normalize an IP literal address (IPv4 dotted quad or canonical IPv6) or return empty. */
+[[nodiscard]] std::string NormalizeAddress(std::string_view address);
+/** @brief Sort and deduplicate a list of strings. */
+void SortUnique(std::vector<std::string>& values);
 /** @brief Whether `candidate` parses as an IPv4 or IPv6 literal. */
 [[nodiscard]] bool IsIpLiteral(std::string_view candidate) noexcept;
 /** @brief Render IPv6 clients as their /64 prefix; leave IPv4 addresses unchanged. */
@@ -87,6 +108,13 @@ CookieValue(HttpRequest const& request, std::string_view wanted);
 /** @brief Build scheme-qualified origins from a list of host names. */
 [[nodiscard]] std::vector<std::string>
 DeriveOrigins(std::vector<std::string> const& hosts, std::uint16_t port, bool tls);
+/** @brief Extract the normalized host name and optional port from an origin or authority. */
+[[nodiscard]] std::optional<std::pair<std::string, std::optional<std::string>>> ParseAuthority(
+  std::string_view authority
+);
+/** @brief Extract the normalized host and optional port from an `Origin` header value. */
+[[nodiscard]] std::optional<std::pair<std::string, std::optional<std::string>>>
+ParseOriginAuthority(std::string_view origin);
 /** @brief Whether `name` is a valid HTTP header field name. */
 [[nodiscard]] bool ValidHeaderName(std::string_view name) noexcept;
 /** @brief Whether `name` is a valid query parameter or cookie name. */

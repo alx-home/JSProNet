@@ -477,6 +477,7 @@ src/server/ServerRequest.cpp
 src/server/ServerSupport.cpp
 src/server/Security.cpp
 src/server/SecurityAuth.cpp
+src/server/SecurityHosts.cpp
 src/server/SecurityLog.cpp
 src/server/SecurityRequest.cpp
 src/server/SecuritySession.cpp
@@ -563,7 +564,7 @@ option(JSPRONET_SCHANNEL "Build the native Windows Schannel TLS backend on Windo
 set(JSPRONET_TLS_ENABLED OFF)
 if(WIN32)
     target_compile_definitions(JSProNet PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
-    target_link_libraries(JSProNet PRIVATE ws2_32 bcrypt)
+    target_link_libraries(JSProNet PRIVATE ws2_32 bcrypt iphlpapi)
     if(JSPRONET_TLS)
         find_package(OpenSSL QUIET COMPONENTS Crypto SSL)
         if(OpenSSL_FOUND AND TARGET OpenSSL::SSL)
@@ -739,7 +740,8 @@ if(JSPRONET_BUILD_TESTS)
             -Wl,--wrap=RAND_bytes -Wl,--wrap=EVP_Digest -Wl,--wrap=send -Wl,--wrap=setsockopt
             -Wl,--wrap=epoll_create1 -Wl,--wrap=epoll_ctl -Wl,--wrap=epoll_wait
             -Wl,--wrap=wslay_event_queue_msg_ex -Wl,--wrap=pthread_setname_np
-            -Wl,--wrap=getaddrinfo -Wl,--wrap=freeaddrinfo)
+            -Wl,--wrap=getaddrinfo -Wl,--wrap=freeaddrinfo -Wl,--wrap=gethostname
+            -Wl,--wrap=getifaddrs -Wl,--wrap=freeifaddrs -Wl,--wrap=inet_ntop)
         if(JSPRONET_TLS_ENABLED AND TARGET OpenSSL::SSL)
             target_link_options(coverage_fault_test PRIVATE
                 -Wl,--wrap=SSL_CTX_new -Wl,--wrap=SSL_CTX_ctrl

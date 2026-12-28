@@ -91,7 +91,7 @@ That is the whole server: HTTP and WebSocket on one port, a worker pool, keep-al
 | --- | --- |
 | **One-call `Server`** | Listener, worker pool, keep-alive, per-phase deadlines, size limits, connection caps, `Expect: 100-continue`, in-flight budget and graceful `Drain()` in one object. |
 | **Coroutine-native I/O** | Every accept wait, read, write, upgrade and client call is a JSProCpp `Promise` you can `co_await` or chain. On Linux the poller uses `epoll`; on Windows it uses `WSAPoll` or I/O completion ports. |
-| **Security in one call** | `transport::Secure` turns a default config into a hardened `LOCAL`, `REVERSE_PROXY` or `DIRECT` listener: authentication, sessions, `Host`/`Origin` checks, rate limiting, CSP/HSTS headers and JSON access logs. |
+| **Security in one call** | `transport::Secure` turns a default config into a hardened `LOCAL`, `LAN`, `REVERSE_PROXY` or `DIRECT` listener: authentication, sessions, `Host`/`Origin` checks, rate limiting, CSP/HSTS headers and JSON access logs. |
 | **Full protocol stack** | HTTP/1.1, HTTP/2 (`h2` over ALPN and cleartext `h2c`), WebSocket with `permessage-deflate` - plus first-class HTTP/1.1, HTTP/2 and WebSocket clients. |
 | **Native TLS** | OpenSSL engines on Linux and Windows, Schannel engines on Windows; ALPN, certificate hot reload, configurable TLS versions, and mutual TLS / cipher policy on OpenSSL. |
 | **Lean by design** | [llhttp](https://github.com/nodejs/llhttp), [wslay](https://github.com/tatsuhiro-t/wslay) and [JSProCpp](https://github.com/alx-home/JSProCpp) do the heavy lifting. TLS, Brotli, compression and HTTP/2 are optional pieces, linked only when enabled. |
@@ -105,7 +105,7 @@ That is the whole server: HTTP and WebSocket on one port, a worker pool, keep-al
 
 transport::ServerConfig    config{};
 transport::SecurityOptions options{};
-options.exposure_      = transport::Exposure::REVERSE_PROXY;  // or DIRECT with TLS, or LOCAL
+options.exposure_      = transport::Exposure::REVERSE_PROXY;  // or DIRECT with TLS, LAN, or LOCAL
 options.port_          = 8080;
 options.allowed_hosts_ = {"api.example.com"};
 options.shared_secret_ = secret;                               // 16+ characters
@@ -114,7 +114,7 @@ auto policy = transport::Secure(config, options);  // guards, headers and JSON a
 auto server = transport::Server::Create(config);   // keep `policy` alive to rotate secrets / revoke sessions
 ```
 
-Shared-secret, bearer-token and session authentication use constant-time comparisons. Per-client token buckets rate-limit requests and upgrades, optional auto-ban is one setting, TLS certificates hot-reload, and `ISessionStore` lets sessions live in Redis, SQLite or memory. Details: [Security wiki page](https://github.com/alx-home/JSProNet/wiki/Security) and the [security deployment runbook](docs/SECURITY_DEPLOYMENT.md).
+For trusted private networks, `Exposure::LAN` binds all interfaces, discovers `LocalAllowedHosts()` for the `Host` and same-origin checks, and lets same-origin browser pages open WebSockets without a shared secret. Shared-secret, bearer-token and session authentication use constant-time comparisons. Per-client token buckets rate-limit requests and upgrades, optional auto-ban is one setting, TLS certificates hot-reload, and `ISessionStore` lets sessions live in Redis, SQLite or memory. Details: [Security wiki page](https://github.com/alx-home/JSProNet/wiki/Security) and the [security deployment runbook](docs/SECURITY_DEPLOYMENT.md).
 
 ## Route like a modern web framework
 
