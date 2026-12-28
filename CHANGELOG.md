@@ -118,6 +118,14 @@ pieces a production server needs. See *Migrating from 1.x* below.
   process with a dependent multiply-add chain, and prints a `cycles` column (`wall ns x GHz`) next
   to the nanoseconds in the `[cpu]` and promise tables. A `memcpy` of the same 4 KiB is reported as
   a roofline reference for `HttpResponse::Serialize`, with the ratio printed explicitly.
+- **Hardware-relative benchmark regression detection**: the Benchmark workflow no longer compares
+  absolute timings with a stored `benchmarks/baseline.json`, which moved with the GitHub-hosted
+  runner instance (CPU model, memory bandwidth, scheduler noise). It now builds the base commit
+  alongside the pushed commit, runs five interleaved head/base passes on the same runner instance
+  and flags a metric only when its median paired wall-time ratio exceeds the tolerance (20 % CPU,
+  35 % socket/syscall); the full table lands in `ab-comparison.md` in the report artifact. The
+  README table is still refreshed from the head passes, and a manual dispatch accepts an optional
+  `base_commit` to compare against.
 
 ### Changed
 

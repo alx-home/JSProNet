@@ -1,15 +1,25 @@
 name: Benchmark
 
 # Measures the Release `transport_benchmark` on every push to `master`, refreshes the generated
-# benchmark tables in README.md and `benchmarks/baseline.json`, proposes the result as a pull
-# request (master is protected against direct pushes), and opens or updates a
-# `performance-regression` issue when a metric degrades beyond the tolerance defined in
-# `scripts/update_benchmark_readme.py`.
+# benchmark tables in README.md, proposes the result as a pull request (master is protected
+# against direct pushes), and opens or updates a `performance-regression` issue when a metric
+# degrades beyond the tolerance defined in `scripts/update_benchmark_readme.py`.
+#
+# GitHub-hosted runners vary too much between instances (CPU model, memory bandwidth, scheduler
+# noise) for absolute timings to be compared across runs. Regression detection is therefore
+# relative to the hardware: the base commit and the pushed commit are both built from source and
+# measured interleaved on the same runner instance, and each metric is judged on the median of its
+# paired head/base wall-time ratios. Only the absolute table in README.md is refreshed per run.
 on:
   push:
     branches:
       - master
   workflow_dispatch:
+    inputs:
+      base_commit:
+        description: Commit to compare against (defaults to the previous master head)
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -64,33 +74,119 @@ jobs:
           set -euo pipefail
           cmake --build build-benchmark --target transport_benchmark --parallel "$(nproc)"
 
+      - name: Resolve benchmark base commit
+        id: base
+        env:
+          INPUT_BASE_COMMIT: ${{ inputs.base_commit }}
+          EVENT_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # Push events name the previous master head in github.event.before; a manual dispatch
+          # can override the base explicitly (for example to re-measure against an older tag).
+          base="${INPUT_BASE_COMMIT:-}"
+          if [ -z "${base}" ] && [ -n "${EVENT_BEFORE:-}" ] && [ "${EVENT_BEFORE}" != "0000000000000000000000000000000000000000" ]; then
+            base="${EVENT_BEFORE}"
+          fi
+          if [ -z "${base}" ]; then
+            base="$(git rev-parse --verify --quiet "${GITHUB_SHA}^" || true)"
+          fi
+          if [ -n "${base}" ] && [ "${base}" = "${GITHUB_SHA}" ]; then
+            echo "::warning::Base commit equals the measured commit; same-job A/B comparison will be skipped."
+            base=""
+          fi
+          if [ -n "${base}" ] && ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            git fetch --quiet --no-tags origin "${base}" || true
+          fi
+          if [ -z "${base}" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "::warning::No base commit is available; same-job A/B comparison will be skipped."
+            base=""
+          fi
+          echo "sha=${base}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build base benchmark
+        if: ${{ steps.base.outputs.sha != '' }}
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # A detached worktree of the base commit, built with the same configure flags as the
+          # pushed commit and measured on the same runner instance below.
+          worktree="${RUNNER_TEMP}/benchmark-base"
+          build="${RUNNER_TEMP}/build-benchmark-base"
+          git worktree add --detach "${worktree}" "${BASE_SHA}"
+          cmake -S "${worktree}" -B "${build}" -G Ninja \
+            -DCMAKE_C_COMPILER=gcc-14 \
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DJSPRONET_BUILD_TESTS=ON \
+            -DJSPRONET_COMPRESSION=zlib \
+            -DJSPROCPP_BUILD_TESTS=OFF
+          cmake --build "${build}" --target transport_benchmark --parallel "$(nproc)"
+
       - name: Run benchmark
+        id: benchmark
+        env:
+          BASE_COMMIT: ${{ steps.base.outputs.sha }}
         run: |
           set -euo pipefail
           mkdir -p benchmark-output
-          # Five independent passes: the update script takes the median of every metric so a
-          # single noisy sample on a shared runner cannot hide or fake a regression.
+          base_binary="${RUNNER_TEMP}/build-benchmark-base/transport_benchmark"
+          head_binary="./build-benchmark/transport_benchmark"
+          # Five paired passes of the base and pushed binaries, interleaved on this runner
+          # instance: the update script compares each pair and takes the median ratio, so the
+          # host's CPU model, memory bandwidth and load affect both binaries alike. A pass that
+          # cannot produce metrics is recorded as failed and excluded from the pairing; the job
+          # only fails when the A/B comparison confirms a regression (or no head pass succeeds).
+          base_ok=0
+          head_ok=0
+          mark_unusable() {
+            # An empty output file is what the update script treats as "no metrics".
+            : > "$1"
+          }
           for run in 1 2 3 4 5; do
-            ./build-benchmark/transport_benchmark \
-              --benchmark-samples 10 --benchmark-resamples 100 \
-              > "benchmark-output/run-${run}.txt" 2>&1
+            if [ -n "${BASE_COMMIT}" ]; then
+              if "${base_binary}" --benchmark-samples 10 --benchmark-resamples 100 \
+                > "benchmark-output/base-${run}.txt" 2>&1; then
+                base_ok=$((base_ok + 1))
+              else
+                echo "::warning::Base pass ${run} failed; it will not be paired."
+                mark_unusable "benchmark-output/base-${run}.txt"
+              fi
+            fi
+            if "${head_binary}" --benchmark-samples 10 --benchmark-resamples 100 \
+              > "benchmark-output/run-${run}.txt" 2>&1; then
+              head_ok=$((head_ok + 1))
+            else
+              echo "::warning::Head pass ${run} failed; it will not be paired."
+              mark_unusable "benchmark-output/run-${run}.txt"
+            fi
           done
+          echo "base_passes=${base_ok}" >> "${GITHUB_OUTPUT}"
+          echo "head_passes=${head_ok}" >> "${GITHUB_OUTPUT}"
+          if [ "${head_ok}" -eq 0 ]; then
+            echo "::error::No head benchmark pass produced metrics."
+            exit 1
+          fi
 
-      - name: Refresh README and baseline
+      - name: Refresh README and compare benchmarks
         id: refresh
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          BASE_COMMIT: ${{ steps.base.outputs.sha }}
         run: |
           set -euo pipefail
-          python3 scripts/update_benchmark_readme.py \
-            --readme README.md \
-            --baseline benchmarks/baseline.json \
-            --output-dir benchmark-output \
-            --runs benchmark-output/run-*.txt \
-            --commit "${GITHUB_SHA}" \
-            --run-url "${RUN_URL}" \
-            --runner "GitHub Actions ubuntu-24.04 (GCC 14, Release)" \
-            --update-baseline
+          args=(
+            --readme README.md
+            --output-dir benchmark-output
+            --runs benchmark-output/run-*.txt
+            --commit "${GITHUB_SHA}"
+            --run-url "${RUN_URL}"
+            --runner "GitHub Actions ubuntu-24.04 (GCC 14, Release)"
+          )
+          if [ -n "${BASE_COMMIT}" ]; then
+            args+=(--base-runs benchmark-output/base-*.txt --base-commit "${BASE_COMMIT}")
+          fi
+          python3 scripts/update_benchmark_readme.py "${args[@]}"
           if [ -s benchmark-output/regressions.md ]; then
             echo "regressions=true" >> "$GITHUB_OUTPUT"
           else
@@ -106,7 +202,7 @@ jobs:
           SOURCE_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if git diff --quiet -- README.md benchmarks/baseline.json; then
+          if git diff --quiet -- README.md; then
             echo "No benchmark changes to commit."
             exit 0
           fi
@@ -178,7 +274,7 @@ jobs:
                   "path": path,
                   "contents": base64.b64encode(Path(path).read_bytes()).decode("ascii"),
               }
-              for path in ("README.md", "benchmarks/baseline.json")
+              for path in ("README.md",)
           ]
           payload = {
               "query": (
@@ -217,7 +313,7 @@ jobs:
           fi
 
           pr_title="chore(benchmark): refresh results for ${short_sha} [skip ci]"
-          pr_body="Automated refresh of the benchmark tables in \`README.md\` and \`benchmarks/baseline.json\`.
+          pr_body="Automated refresh of the benchmark table in \`README.md\`.
 
           - Source commit: \`${SOURCE_COMMIT}\`
           - Workflow run: ${RUN_URL}
@@ -228,7 +324,7 @@ jobs:
           if [ -s benchmark-output/regressions.md ]; then
             pr_body="${pr_body}
 
-          One or more metrics exceeded their tolerance: the affected baseline entries were kept unchanged and the \`performance-regression\` issue was updated. See the \`jspronet-benchmark-report\` artifact for the before/after table."
+          One or more metrics slowed down beyond tolerance against the base commit built and measured in the same job: the \`performance-regression\` issue was updated. See the \`jspronet-benchmark-report\` artifact for the before/after table."
           fi
 
           existing="$(gh pr list --head "${branch}" --base master --state open --limit 1 --json number --jq '.[0].number // empty')"
