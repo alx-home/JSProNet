@@ -100,7 +100,7 @@ If you can write a JSProCpp coroutine, you can write a JSProNet server.
 
 ### Fast, and measured
 
-The promise layer costs little because it does little: a wait that can be satisfied immediately is one `recv` and one coroutine resume, a wait that blocks is one poll wake and one cross-thread dispatch. Its allocation footprint is small too: JSProNet pins a JSProCpp revision whose resolver and resolve/reject handles share one control block, resolved values are stored inline, and `CVPromise`/`StatePromise` allocate wait cycles only when a waiter asks for one. The Release benchmark suite measures parsing, serialization, WebSocket framing, loopback round trips, readiness batching, gathered sends and the promise layer, reporting wall time, process CPU time and calibrated cycles per operation. The numbers are **not hand-maintained**: the [Benchmark workflow](.github/workflows/benchmark.yml) runs on every push to `master`, proposes the refreshed table in [Performance](#performance) through a pull request, and opens a `performance-regression` issue when a metric slows beyond tolerance. See [Performance](#performance) for the generated results and [Benchmark automation](#benchmark-automation) for how they are produced.
+The promise layer costs little because it does little: a wait that can be satisfied immediately is one `recv` and one coroutine resume, a wait that blocks is one poll wake and one cross-thread dispatch. Its allocation footprint is small too: JSProNet pins a JSProCpp revision whose resolver and resolve/reject handles share one control block, resolved values are stored inline, and `CVPromise`/`StatePromise` allocate wait cycles only when a waiter asks for one. The Release benchmark suite measures parsing, serialization, WebSocket framing, loopback round trips, readiness batching, gathered sends and the promise layer, reporting wall time, process CPU time and calibrated cycles per operation. The numbers are **not hand-maintained**: the [Benchmark workflow](.github/workflows/benchmark.yml) runs on every push to `master`, proposes the refreshed table in [Performance](#performance) through a pull request, and opens a `performance-regression` issue when a metric slows beyond tolerance relative to the base commit measured on the same runner. See [Performance](#performance) for the generated results and [Benchmark automation](#benchmark-automation) for how they are produced.
 
 
 ## At a glance
@@ -1698,45 +1698,47 @@ JSProNet is designed so the hot paths do the minimum: a request is validated in 
 
 ### Benchmark automation
 
-The numbers in this section are **not hand-maintained**. On every push to `master` the [Benchmark workflow](.github/workflows/benchmark.yml) builds `transport_benchmark` in Release on `ubuntu-24.04` with GCC 14, runs five independent passes, takes the median of every metric and rewrites the block between the markers below via [`scripts/update_benchmark_readme.py`](scripts/update_benchmark_readme.py). The same run refreshes [`benchmarks/baseline.json`](benchmarks/baseline.json). Because `master` is protected against direct pushes and requires verified signatures, the result is committed through GitHub's `createCommitOnBranch` GraphQL mutation (which signs it server-side) onto the `automation/benchmark-refresh` branch (reset to the current `master` head on each run) and proposed as a pull request by `github-actions[bot]`; the commit carries `[skip ci]` so merging it does not retrigger the workflow. When a metric slows beyond tolerance (20 % for CPU-bound rows, 35 % for socket/syscall rows), the workflow opens or updates a `performance-regression` issue with the before/after table and keeps the regressed metric's baseline entry unchanged in the pull request.
+The numbers in this section are **not hand-maintained**. On every push to `master` the [Benchmark workflow](.github/workflows/benchmark.yml) builds `transport_benchmark` in Release on `ubuntu-24.04` with GCC 14, runs five independent passes, takes the median of every metric and rewrites the block between the markers below via [`scripts/update_benchmark_readme.py`](scripts/update_benchmark_readme.py). Because `master` is protected against direct pushes and requires verified signatures, the result is committed through GitHub's `createCommitOnBranch` GraphQL mutation (which signs it server-side) onto the `automation/benchmark-refresh` branch (reset to the current `master` head on each run) and proposed as a pull request by `github-actions[bot]`; the commit carries `[skip ci]` so merging it does not retrigger the workflow.
+
+Regression detection is **relative to the hardware**, not to a stored absolute baseline. GitHub-hosted runners vary too much between instances (CPU model, memory bandwidth, scheduler noise) for timings from two runs to be compared directly, and the harness's calibrated `cycles` column only removes the clock-frequency part of the difference. Each run therefore checks out the base commit (`github.event.before`, the previous `master` head, or the optional `base_commit` input of a manual dispatch), builds `transport_benchmark` from it with the same compiler and flags, and runs five interleaved base/head pass pairs on the same runner instance. Every metric is judged on the median of its paired head/base wall-time ratios, so host model and load affect both binaries alike; a metric is flagged when that median exceeds its tolerance (20 % for CPU-bound rows, 35 % for socket/syscall rows). The full before/after table is written to `ab-comparison.md` in the `jspronet-benchmark-report` artifact, and a flagged metric opens or updates the `performance-regression` issue. There is no stored baseline to refresh: each run's absolute table is simply the head passes of that run, stamped with its commit and run link.
 
 <!-- benchmark:start -->
 <!-- Generated by scripts/update_benchmark_readme.py; refreshed by the Benchmark workflow. -->
-_Measured on GitHub Actions ubuntu-24.04 (GCC 14, Release) at commit `a57f631` (2026-12-21 15:05 UTC). Values are medians across the workflow's passes._
+_Measured on GitHub Actions ubuntu-24.04 (GCC 14, Release) at commit `c790c9c` (2026-12-28 13:34 UTC). Values are medians across the workflow's passes; regression checks compare the same passes against the base commit `dcf555d` run on the same runner instance._
 
-Run log: https://github.com/alx-home/JSProNet/actions/runs/50828905450
+Run log: https://github.com/alx-home/JSProNet/actions/runs/52304953223
 
 | Benchmark | Wall | CPU | Cycles | Ops/core-s |
 | --- | ---: | ---: | ---: | ---: |
-| `HttpRequestParser::Feed, 2 KiB request` | 2.80 us | 2.80 us | 9,004 | 357,350 |
-| `HttpRequestParser::Feed, 64 B chunks` | 5.48 us | 5.48 us | 17,636 | 182,644 |
-| `WebSocketHandshake::Accept` | 1.23 us | 1.23 us | 3,962 | 812,742 |
-| `WebSocketProtocol::Feed, 1 KiB frame` | 4.53 us | 4.53 us | 14,575 | 220,811 |
-| `WebSocketProtocol::QueueText, 1 KiB` | 695.2 ns | 695.2 ns | 2,239 | 1,438,487 |
-| `HttpResponse::Serialize, 4 KiB body` | 544.2 ns | 544.2 ns | 1,733 | 1,837,659 |
-| `memcpy, 4 KiB (bandwidth reference)` | 94.50 ns | 94.50 ns | 304 | 10,586,646 |
-| `Compress 100 KiB HTML, gzip` | 452.79 us | 452.76 us | 1,457,159 | 2,209 |
-| `AsyncSocket round trip, 64 B echo` | 21.45 us | 21.45 us | 69,052 | 46,621 |
-| `AsyncSocket round trip, 16 KiB echo` | 29.41 us | 29.41 us | 94,654 | 34,005 |
-| `Send, 16 parts one call each` | 32.02 us | 32.02 us | 102,750 | 31,229 |
-| `SendVectored, 16 parts one call` | 10.70 us | 10.69 us | 34,392 | 93,508 |
-| `AsyncSocket read, data already buffered` | 12.47 us | 12.47 us | 40,089 | 80,205 |
-| `AsyncSocket read, poller wake` | 56.75 us | 56.72 us | 182,588 | 17,630 |
-| `SocketReadiness batch, 64 sockets` | 26.24 us | 26.17 us | 84,391 | 38,206 |
+| `HttpRequestParser::Feed, 2 KiB request` | 2.19 us | 2.19 us | 8,028 | 456,862 |
+| `HttpRequestParser::Feed, 64 B chunks` | 4.20 us | 4.20 us | 15,410 | 237,816 |
+| `WebSocketHandshake::Accept` | 919.1 ns | 919.1 ns | 3,365 | 1,087,979 |
+| `WebSocketProtocol::Feed, 1 KiB frame` | 3.25 us | 3.25 us | 11,923 | 307,427 |
+| `WebSocketProtocol::QueueText, 1 KiB` | 479.1 ns | 479.1 ns | 1,756 | 2,087,247 |
+| `HttpResponse::Serialize, 4 KiB body` | 369.3 ns | 369.2 ns | 1,353 | 2,708,523 |
+| `memcpy, 4 KiB (bandwidth reference)` | 76.30 ns | 76.30 ns | 280 | 13,111,766 |
+| `Compress 100 KiB HTML, gzip` | 250.77 us | 250.77 us | 919,372 | 3,988 |
+| `AsyncSocket round trip, 64 B echo` | 17.86 us | 17.85 us | 65,444 | 56,011 |
+| `AsyncSocket round trip, 16 KiB echo` | 23.00 us | 23.00 us | 84,324 | 43,482 |
+| `Send, 16 parts one call each` | 28.44 us | 28.44 us | 104,043 | 35,158 |
+| `SendVectored, 16 parts one call` | 8.94 us | 8.91 us | 32,748 | 112,261 |
+| `AsyncSocket read, data already buffered` | 10.36 us | 10.35 us | 37,916 | 96,574 |
+| `AsyncSocket read, poller wake` | 36.97 us | 36.95 us | 134,772 | 27,066 |
+| `SocketReadiness batch, 64 sockets` | 21.50 us | 21.50 us | 78,759 | 46,517 |
 
 | Promise operation | Wall | CPU | Cycles | Allocs | Bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `Create + resolve, no waiter` | 333.1 ns | 333.1 ns | 1,072 | 2 | 416 |
-| `Promise<int>::Resolve(RESOLVED_VALUE)` | 380.7 ns | 380.7 ns | 1,226 | 2 | 416 |
-| `Create + co_await + resolve (one wait)` | 1.02 us | 1.02 us | 3,297 | 8 | 1,096 |
-| `co_await a pre-resolved promise` | 701.9 ns | 701.8 ns | 2,256 | 7 | 1,048 |
-| `Then hop on a pre-resolved promise` | 461.4 ns | 461.3 ns | 1,485 | 2 | 416 |
-| `Promise copy of a pre-resolved promise` | 70.50 ns | 70.50 ns | 227 | 0 | 0 |
+| `Create + resolve, no waiter` | 264.5 ns | 264.6 ns | 970 | 2 | 416 |
+| `Promise<int>::Resolve(RESOLVED_VALUE)` | 309.3 ns | 309.3 ns | 1,126 | 2 | 416 |
+| `Create + co_await + resolve (one wait)` | 839.2 ns | 837.7 ns | 3,074 | 8 | 1,096 |
+| `co_await a pre-resolved promise` | 579.6 ns | 579.6 ns | 2,125 | 7 | 1,048 |
+| `Then hop on a pre-resolved promise` | 383.2 ns | 383.2 ns | 1,395 | 2 | 416 |
+| `Promise copy of a pre-resolved promise` | 63.60 ns | 63.60 ns | 232 | 0 | 0 |
 
-`Serialize` is 5.76x a plain `memcpy` of the same 4 KiB in this run. CPU time is process-wide; `cpu/wall` is close to 1.0 for CPU-bound rows and above 1.0 when a completion wakes another thread.
+`Serialize` is 4.84x a plain `memcpy` of the same 4 KiB in this run. CPU time is process-wide; `cpu/wall` is close to 1.0 for CPU-bound rows and above 1.0 when a completion wakes another thread.
 <!-- benchmark:end -->
 
-The harness measures both wall time and the CPU time the operating system charges the process, and calibrates the effective core frequency in-process with a dependent multiply-add chain. `cycles` is `wall ns x measured GHz`, which makes CPU-bound rows comparable across turbo states and runner types. The `[cpu]` tables use pinned measurement threads (a performance core on Windows, the highest-`cpu_capacity` CPU on Linux); the promise table records heap allocations and bytes per operation through replaced global allocation operators and validates the counter before reporting. Socket rows include loopback, poller wake-up and cross-thread completion costs, so they are noisier than the in-memory rows - the baseline tolerance is wider for them for that reason.
+The harness measures both wall time and the CPU time the operating system charges the process, and calibrates the effective core frequency in-process with a dependent multiply-add chain. `cycles` is `wall ns x measured GHz`, which makes CPU-bound rows comparable across turbo states and runner types. The `[cpu]` tables use pinned measurement threads (a performance core on Windows, the highest-`cpu_capacity` CPU on Linux); the promise table records heap allocations and bytes per operation through replaced global allocation operators and validates the counter before reporting. Socket rows include loopback, poller wake-up and cross-thread completion costs, so they are noisier than the in-memory rows - the regression tolerance is wider for them for that reason.
 
 How to reproduce locally (the benchmark target is built with the tests but deliberately not registered with CTest, so it never lengthens a normal run):
 
@@ -1767,7 +1769,7 @@ Copying a promise handle remains allocation-free (`Promise copy of a pre-resolve
 - **Socket rows** (`AsyncSocket round trip`, `AsyncSocket read`, `SocketReadiness batch`, `Send`/`SendVectored`) include kernel and scheduler costs. A read of already-buffered data resolves inline (one syscall and one coroutine resume); a read that has to wait includes the poller wake and the completion hand-off to a worker thread, which is why the polling-wake row is several times slower and shows `cpu/wall` above 1 when a second thread runs. The 64-socket batch row is divided per socket: one poll cycle serves all 64.
 - **Gathered sends** (`SendVectored`) send 16 small parts in one syscall instead of 16; the same 1 KiB on the wire shows the cost of syscall batching rather than of copying.
 - **The promise layer** reports per-operation wall/CPU time, cycles, allocation count and bytes. Creating and resolving a resolver-backed promise costs two allocations (the promise state and the shared resolver/handle block); copying a handle costs none, and a full `co_await` adds one coroutine frame. At socket latencies the promise layer is a small fraction of a round trip.
-- **Tolerance and notifications.** The workflow compares medians with `benchmarks/baseline.json`; CPU-bound metrics allow 20 % slower before being flagged, socket/syscall metrics 35 % because they move with the runner scheduler. Regressed metrics keep their previous baseline until performance recovers, so the issue remains actionable. The issue body and the step summary contain the exact before/after values and the workflow run link.
+- **Tolerance and notifications.** The workflow compares the pushed commit with the base commit built and measured in the same job (five interleaved head/base passes on one runner instance), judging each metric on the median of its paired wall-time ratios; CPU-bound metrics allow 20 % slower before being flagged, socket/syscall metrics 35 % because they move with the runner scheduler. Absolute numbers in the table above still depend on the runner instance the run landed on, which is why they are never compared across runs. The `performance-regression` issue contains the before/after values relative to the base commit, the workflow run link and a pointer to `ab-comparison.md` in the report artifact for the full table.
 
 ## Testing and coverage
 
@@ -1854,7 +1856,7 @@ The script writes `report.md`, the raw output of every tool and the server log t
 
 The hardened policy target `tests/SecurityServerSecure.cpp` (`security_server_secure`) is built on `transport::Secure` and exposes the `REVERSE_PROXY` profile, the TLS `DIRECT` profile (OpenSSL or Schannel) and the TLS/PFX/secret/rate options used by the probes. `scripts/security_probes_secure.py` sends raw HTTP/WebSocket/TLS probes (authentication, headers, CSP/HSTS, origin checks, rate limiting, ban behaviour, TLS version/cipher policy, oversized inputs and liveness), with `--tls` and `--tls-ca` for the TLS edition. `scripts/security-scan.sh` runs the external scanner pass (TLS configuration, `nmap` NSE scripts, `nuclei`, `httpx`, and optional `sslscan`/`testssl.sh`/`nikto`) against the hardened target. The [Security workflow](.github/workflows/security.yml) runs the external stress suite (h2spec/h2load/slowhttptest/websocat/nikto/nmap plus the hardened probes) on every pull request, push and schedule, and a weekly `external-scanners` job on `master`; any failure opens or updates a `security-regression` issue. Dependabot keeps the pinned Actions and dependencies current. The full deployment and verification runbook, including free-tool and independent penetration-test checklists, is [`docs/SECURITY_DEPLOYMENT.md`](docs/SECURITY_DEPLOYMENT.md).
 
-The benchmark table in [Performance](#performance) is itself automated: the [Benchmark workflow](.github/workflows/benchmark.yml) runs `transport_benchmark` in Release on every push to `master`, proposes the updated README block and `benchmarks/baseline.json` in a pull request from `automation/benchmark-refresh`, and files a `performance-regression` issue when a metric slows beyond tolerance (see [Benchmark automation](#benchmark-automation)).
+The benchmark table in [Performance](#performance) is itself automated: the [Benchmark workflow](.github/workflows/benchmark.yml) runs `transport_benchmark` in Release on every push to `master`, proposes the updated README block in a pull request from `automation/benchmark-refresh`, and files a `performance-regression` issue when a metric slows beyond tolerance relative to the base commit measured on the same runner (see [Benchmark automation](#benchmark-automation)).
 
 Coverage runs in GitHub Actions on Ubuntu, with GCC 14, `--coverage` and gcovr:
 
@@ -1862,7 +1864,7 @@ Coverage runs in GitHub Actions on Ubuntu, with GCC 14, `--coverage` and gcovr:
 - `pr-tests.yml` runs on pull requests to `master` and on demand: the same tests and Release builds, and enforces the coverage floors (95 % line and 55 % branch in the workflow's environment). For pull requests from this repository (not from forks), it also uploads to Codecov and publishes an HTML coverage report to GitHub Pages, linked in a pull request comment.
 - `stress.yml` runs daily at 03:17 UTC as a quick regression pass (five minutes per fuzz target and per soak profile), and weekly on Saturday at 04:17 UTC as the long run of about six hours: the four fuzz targets (`FuzzHttpRequestParser`, `FuzzWebSocketHandshake`, `FuzzWebSocketProtocol`, `FuzzSecurityParsers`) for 5 h 50 min each under libFuzzer with ASan and UBSan (corpus cached between runs), and soaks for up to 5 h 45 min in parallel jobs - HTTP/1.1 at 1000 connections, WebSocket at 500, HTTP/2 at 500, 64 KiB responses and connection churn at 200, each as its own job so it fits under GitHub's six-hour limit. Windows IOCP (HTTP and WebSocket) and ASan + UBSan soaks run alongside at reduced fleet sizes at both cadences. A manual dispatch chooses a `profile` - `quick` (default), `long`, or `custom` with your own `fuzz_seconds` and `soak_seconds`. Fuzz reproducers are uploaded as per-target artifacts.
 - `security.yml` runs the hardened unit, TLS (OpenSSL self-signed certificate integration: version policy, certificate hot reload, mTLS, ALPN HTTP/2 and the `SIGPIPE`-free socket BIO), coverage and integration suites, the external stress tools against `security_server` and `security_server_secure`, the hardened TLS probes, and the external scanners; failures open or update a `security-regression` issue.
-- `benchmark.yml` runs `transport_benchmark` in Release on every push to `master`, refreshes the generated [Performance](#performance) tables and `benchmarks/baseline.json`, commits them as a GitHub-signed (verified) commit on the `automation/benchmark-refresh` branch, opens or updates the pull request proposing them, and opens or updates a `performance-regression` issue on a real degradation; the refreshed commit uses `[skip ci]`.
+- `benchmark.yml` runs `transport_benchmark` in Release on every push to `master`, builds the base commit too and measures five interleaved base/head pass pairs on the same runner for hardware-relative regression detection (median paired wall-time ratio against tolerance), refreshes the generated [Performance](#performance) table, commits it as a GitHub-signed (verified) commit on the `automation/benchmark-refresh` branch, opens or updates the pull request proposing it, and opens or updates a `performance-regression` issue on a real degradation; the refreshed commit uses `[skip ci]`.
 
 The Linux jobs also run locally with [act](https://github.com/nektos/act) and Docker. For example, the pull request tests and the coverage check:
 
