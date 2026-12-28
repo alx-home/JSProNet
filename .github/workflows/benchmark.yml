@@ -121,7 +121,8 @@ jobs:
           short_sha="${SOURCE_COMMIT::7}"
           commit_message="chore(benchmark): refresh results for ${short_sha} [skip ci]"
           payload_file="$(mktemp)"
-          trap 'rm -f "${payload_file}"' EXIT
+          lookup_error="$(mktemp)"
+          trap 'rm -f "${payload_file}" "${lookup_error}"' EXIT
 
           pushed=false
           for attempt in 1 2 3; do
@@ -132,18 +133,34 @@ jobs:
             fi
 
             # Reset the automation branch to the current master head so the refresh pull request
-            # stays a single commit rebased onto master, replacing its previous contents.
-            branch_sha="$(gh api "repos/${GH_REPO}/git/ref/heads/${branch}" --jq '.object.sha' 2>/dev/null || true)"
+            # stays a single commit rebased onto master, replacing its previous contents. The
+            # branch is deleted when the refresh pull request is merged, so a missing branch
+            # (HTTP 404) is recreated; any other lookup failure is retried.
+            : > "${lookup_error}"
+            branch_sha=""
+            if branch_sha="$(gh api "repos/${GH_REPO}/git/ref/heads/${branch}" \
+              --jq '.object.sha' 2>"${lookup_error}")"; then
+              :
+            elif grep -q 'HTTP 404' "${lookup_error}"; then
+              branch_sha=""
+            else
+              echo "Unable to look up ${branch}: $(tr '\n' ' ' < "${lookup_error}")" >&2
+              sleep 3
+              continue
+            fi
+
             if [ -n "${branch_sha}" ]; then
               if [ "${branch_sha}" != "${master_sha}" ] && ! gh api --method PATCH \
                 "repos/${GH_REPO}/git/refs/heads/${branch}" \
-                -F "force=true" -f "sha=${master_sha}" >/dev/null 2>&1; then
+                -F "force=true" -f "sha=${master_sha}" >/dev/null; then
+                echo "Unable to reset ${branch} to ${master_sha}; retrying." >&2
                 sleep 3
                 continue
               fi
             elif ! gh api --method POST "repos/${GH_REPO}/git/refs" \
               -f "ref=refs/heads/${branch}" \
-              -f "sha=${master_sha}" >/dev/null 2>&1; then
+              -f "sha=${master_sha}" >/dev/null; then
+              echo "Unable to create ${branch} at ${master_sha}; retrying." >&2
               sleep 3
               continue
             fi
