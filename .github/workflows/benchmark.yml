@@ -1,15 +1,18 @@
 name: Benchmark
 
-# Measures the Release `transport_benchmark` on every push to `master`, refreshes the generated
-# benchmark tables in README.md, proposes the result as a pull request (master is protected
-# against direct pushes), and opens or updates a `performance-regression` issue when a metric
-# degrades beyond the tolerance defined in `scripts/update_benchmark_readme.py`.
+# Measures the Release `transport_benchmark` on every push to `master`, proposes a refreshed
+# benchmark table for README.md as a pull request when the base and pushed commits differ
+# significantly on the same runner (master is protected against direct pushes), and opens or
+# updates a `performance-regression` issue when a metric degrades beyond the tolerance defined in
+# `scripts/update_benchmark_readme.py`.
 #
 # GitHub-hosted runners vary too much between instances (CPU model, memory bandwidth, scheduler
-# noise) for absolute timings to be compared across runs. Regression detection is therefore
-# relative to the hardware: the base commit and the pushed commit are both built from source and
-# measured interleaved on the same runner instance, and each metric is judged on the median of its
-# paired head/base wall-time ratios. Only the absolute table in README.md is refreshed per run.
+# noise) for absolute timings to be compared across runs. Both regression detection and README
+# refreshes are therefore relative to the hardware: the base commit and the pushed commit are both
+# built from source and measured interleaved on the same runner instance, each metric is judged on
+# the median of its paired head/base wall-time ratios, and README.md is only rewritten when a
+# metric moves beyond its tolerance in either direction or an allocation count/byte total changes.
+# Runs where nothing significant changed between the two commits leave README.md untouched.
 on:
   push:
     branches:
@@ -202,8 +205,11 @@ jobs:
           SOURCE_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
+          # The update script only rewrites README.md when the base and pushed commits differ
+          # significantly on this runner (beyond tolerance, or an allocation count/bytes change).
+          # Otherwise the diff is empty and there is nothing to propose.
           if git diff --quiet -- README.md; then
-            echo "No benchmark changes to commit."
+            echo "No significant benchmark change between the base and pushed commits on this runner; README.md left unchanged."
             exit 0
           fi
 
@@ -313,18 +319,18 @@ jobs:
           fi
 
           pr_title="chore(benchmark): refresh results for ${short_sha} [skip ci]"
-          pr_body="Automated refresh of the benchmark table in \`README.md\`.
+          pr_body="Automated refresh of the benchmark table in \`README.md\`, proposed because the base and pushed commits measured a significant change on the same runner instance.
 
           - Source commit: \`${SOURCE_COMMIT}\`
           - Workflow run: ${RUN_URL}
           - Branch: \`${branch}\` (replaced in place by each run)
           - Commit: created through the GitHub API, signed and verified
 
-          \`master\` is protected against direct pushes, so this pull request is opened by \`github-actions[bot]\`. Keep \`[skip ci]\` in the title when merging so the merge does not trigger another benchmark run."
+          \`master\` is protected against direct pushes, so this pull request is opened by \`github-actions[bot]\`. Keep \`[skip ci]\` in the title when merging so the merge does not trigger another benchmark run. See \`ab-comparison.md\` in the \`jspronet-benchmark-report\` artifact for the paired head/base table."
           if [ -s benchmark-output/regressions.md ]; then
             pr_body="${pr_body}
 
-          One or more metrics slowed down beyond tolerance against the base commit built and measured in the same job: the \`performance-regression\` issue was updated. See the \`jspronet-benchmark-report\` artifact for the before/after table."
+          One or more metrics slowed down beyond tolerance against the base commit built and measured in the same job: the \`performance-regression\` issue was updated."
           fi
 
           existing="$(gh pr list --head "${branch}" --base master --state open --limit 1 --json number --jq '.[0].number // empty')"

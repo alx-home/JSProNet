@@ -2,17 +2,21 @@
 """
 Refresh the benchmark tables in README.md from `transport_benchmark` output.
 
-The workflow `.github/workflows/benchmark.yml` runs this on every push to `master` and proposes
-the result as a pull request: it parses one or more Release benchmark logs, takes the median of
-each metric across the passes, rewrites the generated block between `<!-- benchmark:start -->` and
-`<!-- benchmark:end -->`, writes the same-job head/base comparison to `ab-comparison.md` and
-writes `regressions.md` when a metric degrades beyond tolerance.
+The workflow `.github/workflows/benchmark.yml` runs this on every push to `master`: it parses one
+or more Release benchmark logs, takes the median of each metric across the passes, rewrites the
+generated block between `<!-- benchmark:start -->` and `<!-- benchmark:end -->`, writes the
+same-job head/base comparison to `ab-comparison.md` and writes `regressions.md` when a metric
+degrades beyond tolerance.
 
-Regression detection is relative to the hardware. GitHub-hosted runners differ too much in CPU
-model, memory bandwidth and scheduler noise for absolute timings to be comparable across runs, so
-`--base-runs` holds passes produced by the binary built from the base commit and executed on the
-same runner instance, interleaved with the head passes. Each metric is judged on the median of its
-paired head/base wall-time ratios rather than on a stored absolute baseline.
+Regression detection and README refreshes are relative to the hardware. GitHub-hosted runners
+differ too much in CPU model, memory bandwidth and scheduler noise for absolute timings to be
+comparable across runs, so `--base-runs` holds passes produced by the binary built from the base
+commit and executed on the same runner instance, interleaved with the head passes. Each metric is
+judged on the median of its paired head/base wall-time ratios rather than on a stored absolute
+baseline, and README.md is only rewritten when that comparison shows a significant change: a
+metric moving beyond its tolerance in either direction, or a change in allocation count or bytes.
+Runs with no base passes, or with no significant change on the same runner, leave README.md
+untouched so that host-to-host noise never churns the published table.
 
 No third-party packages are required: only Python 3's standard library.
 """
@@ -338,12 +342,48 @@ def render_regressions(
     return "\n".join(lines)
 
 
+def significant_changes(
+    runs: list[dict[str, dict[str, float]]],
+    base_runs: list[dict[str, dict[str, float]]],
+) -> list[str]:
+    """Describe every change large enough to justify refreshing README.md."""
+    ratios = paired_ratios(runs, base_runs)
+    changes: list[str] = []
+    for name, samples in ratios.items():
+        threshold = threshold_for(name)
+        change_percent = (statistics.median(samples) - 1.0) * 100.0
+        if abs(change_percent) > threshold:
+            changes.append(
+                f"`{name}` {change_percent:+.1f}% beyond its {threshold:.0f}% tolerance"
+            )
+
+    # Allocation counts and byte totals are exact, not timing noise, so any change counts.
+    # They are compared over every metric either side reported, not only the timed ones.
+    names = sorted({name for run in runs + base_runs for name in run})
+    for name in names:
+        base_values = [run[name] for run in base_runs if name in run]
+        head_values = [run[name] for run in runs if name in run]
+        if not base_values or not head_values:
+            continue
+        for field, unit in (("allocs", "allocs"), ("bytes", "bytes")):
+            if field not in base_values[0] or field not in head_values[0]:
+                continue
+            before = statistics.median(value[field] for value in base_values)
+            after = statistics.median(value[field] for value in head_values)
+            if before != after:
+                changes.append(
+                    f"`{name}` {unit} {format_number(before)} -> {format_number(after)}"
+                )
+    return changes
+
+
 def render_comparison(
   runs: list[dict[str, dict[str, float]]],
   base_runs: list[dict[str, dict[str, float]]],
   commit: str,
   base_commit: str,
   run_url: str,
+  significant: list[str] | None = None,
 ) -> str:
     """Render the full same-job A/B table, regressed metrics included."""
     ratios = paired_ratios(runs, base_runs)
@@ -369,6 +409,16 @@ def render_comparison(
             f"| `{name}` | {format_time(statistics.median(base_samples))} "
             f"| {format_time(statistics.median(head_samples))} "
             f"| {change:+.1f}% | {threshold:.0f}% | {status} |"
+        )
+    lines.append("")
+    if significant:
+        lines.append(
+            "README.md refreshed: significant change(s) between the two commits on this runner:"
+        )
+        lines.extend(f"- {item}" for item in significant)
+    else:
+        lines.append(
+            "No significant change between the two commits on this runner: README.md left unchanged."
         )
     if run_url:
         lines.extend(["", f"Run: {run_url}"])
@@ -439,39 +489,48 @@ def main() -> int:
       current, args.commit, args.run_url, args.runner, args.base_commit
     )
 
-    # Preserve the line endings of README.md while replacing the generated block.
-    with args.readme.open("r", encoding="utf-8", newline="") as readme_file:
-        readme_text = readme_file.read()
-    readme_text = replace_readme_block(readme_text, readme_block)
-    with args.readme.open("w", encoding="utf-8", newline="") as readme_file:
-        readme_file.write(readme_text)
-
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / "summary.md").write_text(readme_block + "\n", encoding="utf-8", newline="\n")
 
     regressions: list[dict[str, object]] = []
+    significant: list[str] = []
     comparison_text = ""
     if args.base_runs:
         pairs = load_pairs(args.runs, args.base_runs)
         if not pairs:
             print(
-                "No usable base/head pass pairs were found: same-job A/B regression "
-                "detection was skipped",
+                "No usable base/head pass pairs were found: README.md left unchanged and "
+                "same-job A/B regression detection was skipped",
                 file=sys.stderr,
             )
         else:
             heads = [head for head, _ in pairs]
             bases = [base for _, base in pairs]
+            significant = significant_changes(heads, bases)
             regressions = find_regressions(heads, bases)
             comparison_text = render_comparison(
-              heads, bases, args.commit, args.base_commit, args.run_url
+              heads, bases, args.commit, args.base_commit, args.run_url, significant
             )
             print(f"Paired {len(pairs)} head/base pass(es).")
     else:
         print(
-            "No --base-runs supplied: same-job A/B regression detection was skipped",
+            "No --base-runs supplied: README.md left unchanged and same-job A/B regression "
+            "detection was skipped",
             file=sys.stderr,
         )
+
+    if significant:
+        # Preserve the line endings of README.md while replacing the generated block.
+        with args.readme.open("r", encoding="utf-8", newline="") as readme_file:
+            readme_text = readme_file.read()
+        readme_text = replace_readme_block(readme_text, readme_block)
+        with args.readme.open("w", encoding="utf-8", newline="") as readme_file:
+            readme_file.write(readme_text)
+        print("README.md refreshed: " + "; ".join(significant))
+    elif comparison_text:
+        print("No significant change between base and head on this runner: README.md left unchanged.")
+    else:
+        print("No same-job comparison available: README.md left unchanged.")
 
     regression_text = render_regressions(
       regressions, args.commit, args.run_url, args.base_commit
