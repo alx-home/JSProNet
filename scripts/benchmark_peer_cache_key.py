@@ -34,11 +34,13 @@ KEY_PREFIX = "benchmark-peer-Linux-X64-ubuntu24.04-gcc14"
 # Every configure option that changes the bytes compiled into transport_peer_benchmark.
 CONFIGURE_FLAGS = (
     "CMAKE_BUILD_TYPE=Release",
-    "JSPRONET_BUILD_TESTS=ON",
+    "JSPRONET_BUILD_TESTS=OFF",
     "JSPRONET_COMPRESSION=zlib",
     "JSPRONET_BROTLI=ON",
     "JSPRONET_BUILD_PEER_BENCHMARK=ON",
-    "JSPROCpp_BUILD_TESTS=OFF",
+    "JSPRONET_CLANG_TIDY=OFF",
+    "JSPRONET_CLANGD=OFF",
+    "JSPROCPP_BUILD_TESTS=OFF",
 )
 INCLUDED_SOURCES = ("tests/PeerBenchmark.cpp", "CMakeLists.txt", "cmake/PeerBenchmarkDependencies.cmake")
 INCLUDED_TREES = (("include", (".h", ".hpp", ".hh", ".hxx", ".inl")), ("src", (".h", ".hpp", ".hh", ".hxx", ".c", ".cc", ".cpp", ".cxx")))

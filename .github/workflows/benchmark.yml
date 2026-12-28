@@ -209,7 +209,11 @@ jobs:
           }
           for run in 1 2 3 4 5; do
             if "${peer_binary}" > "benchmark-output/peer-${run}.txt" 2>&1; then
-              peer_ok=$((peer_ok + 1))
+              if grep -q '^PASS|ok' "benchmark-output/peer-${run}.txt"; then
+                peer_ok=$((peer_ok + 1))
+              else
+                echo "::warning::Peer comparison pass ${run} was cut short by the runner (PASS|unstable); it will be excluded."
+              fi
             else
               echo "::warning::Peer comparison pass ${run} failed; it will not be parsed."
               mark_unusable "benchmark-output/peer-${run}.txt"

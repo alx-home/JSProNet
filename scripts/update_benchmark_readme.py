@@ -6,17 +6,22 @@ Refresh the benchmark tables in README.md from `transport_benchmark` and
 `transport_peer_benchmark` builds JSProNet next to widely used peer libraries (Boost.Beast,
 Drogon, uWebSockets, picohttpparser, cpp-httplib, libdeflate, zlib, Brotli) and measures both on
 the same inputs, in the same process, on the same core. Its output contains readable rows plus
-stable `PEER|metric|library|wall_ns|cpu_ns|cycles|iterations` lines. This script parses those
-lines, takes the median per (metric, library) across passes, computes the hardware-normalised
-ratio `JSProNet wall / peer wall` for every metric and renders the peer comparison into the block
-between `<!-- benchmark:start -->` and `<!-- benchmark:end -->` in README.md.
+`PEER|metric|library|wall_ns|cpu_ns|cycles|iterations|rounds|ghz` lines (older logs with only the
+first seven fields, or the intermediate ten-field layout, are still accepted) and a final `PASS|ok`
+or `PASS|unstable` line. A pass whose rounds were mostly cut short by the wall-time cap is
+ignored. This script parses those lines, takes the median per (metric, library) across passes,
+computes the hardware-normalised ratio `JSProNet wall / peer wall` for every metric and renders
+the peer comparison into the block between `<!-- benchmark:start -->` and `<!-- benchmark:end -->`
+in README.md.
 
 The comparison is relative to the hardware: both sides run interleaved in one process, so CPU
 model, memory bandwidth and load affect them alike. README.md is only rewritten when a peer
-ratio moves beyond its tolerance compared with the ratios currently published in the README (20 %
-for CPU-bound rows, 35 % for syscall/socket rows), or when a JSProNet promise operation's
-allocation count or bytes changes. Runs without peer passes leave README.md byte-for-byte
-unchanged.
+metric's ratio against the fastest peer moves beyond tolerance (20 %) compared with the ratios
+currently published in the README, or when a JSProNet promise operation's allocation count or
+bytes changes. Gating on the best peer per metric rather than on every peer keeps runner
+microarchitecture noise on rows where JSProNet is far ahead of a particular peer (large ratios
+such as Boost.Beast response serialization) from churning the README. Runs without peer passes
+leave README.md byte-for-byte unchanged.
 
 No third-party packages are required: only Python 3's standard library.
 """
@@ -139,20 +144,24 @@ def median_metrics(
 
 
 def parse_peer_output(text: str) -> dict[str, dict[str, dict[str, float]]]:
-    """Parse `PEER|metric|library|wall_ns|cpu_ns|cycles|iterations` rows.
+    """Parse `PEER|metric|library|wall_ns|cpu_ns|cycles|iterations[|batches|spread|ghz]` rows.
 
-    Returns {metric: {library: {wall_ns, cpu_ns, cycles, iterations}}}. Lines without the marker
-    or with a malformed payload are ignored, so human-readable tables can be mixed in freely.
+    Returns {metric: {library: {wall_ns, cpu_ns, cycles, iterations}}}. A pass marked
+    `PASS|unstable` by the benchmark executable is ignored entirely: its rows are not reliable
+    enough to contribute to the median. Lines without the marker or with a malformed payload are
+    ignored, so human-readable tables can be mixed in freely.
     """
+    if any(line.strip().startswith("PASS|unstable") for line in text.splitlines()):
+        return {}
     peers: dict[str, dict[str, dict[str, float]]] = {}
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line.startswith(PEER_LINE_PREFIX):
             continue
         parts = line.split("|")
-        if len(parts) != 7:
+        if len(parts) not in (7, 9, 10):
             continue
-        _, metric, library, wall, cpu, cycles, iterations = parts
+        _, metric, library, wall, cpu, cycles, iterations = parts[:7]
         metric = metric.strip()
         library = library.strip()
         if not metric or not library:
@@ -247,25 +256,46 @@ def previous_peer_ratios(readme_text: str) -> dict[tuple[str, str], float]:
     return result
 
 
+def best_peer_ratios(
+    ratios: dict[tuple[str, str], float],
+) -> dict[str, tuple[float, str]]:
+    """For each metric the smallest JSProNet/peer ratio (the fastest peer) and its library."""
+    best: dict[str, tuple[float, str]] = {}
+    for (metric, library), ratio in ratios.items():
+        if ratio <= 0.0:
+            continue
+        current = best.get(metric)
+        if current is None or ratio < current[0]:
+            best[metric] = (ratio, library)
+    return best
+
+
 def peer_comparison_changes(
     ratios: dict[tuple[str, str], float],
     previous: dict[tuple[str, str], float],
 ) -> list[str]:
-    """Describe peer ratios that moved beyond tolerance since the published block."""
+    """Describe metrics whose ratio against the fastest peer moved beyond tolerance.
+
+    Every peer is still measured and reported per pass; gating uses the best (smallest) peer
+    ratio per metric because that is the competitive reference published as "JSProNet / best
+    peer", and because on rows where JSProNet is many times faster than some peer the tiny
+    denominator makes that peer's ratio very sensitive to runner microarchitecture.
+    """
+    current_best = best_peer_ratios(ratios)
+    previous_best = best_peer_ratios(previous)
     changes: list[str] = []
-    for key in sorted(ratios):
-        metric, library = key
-        current = ratios[key]
-        if current <= 0.0:
+    for metric in sorted(current_best):
+        current, library = current_best[metric]
+        old = previous_best.get(metric)
+        if old is None:
+            changes.append(f"`{metric}`: new best peer {library} at {current:.2f}x published")
             continue
-        old = previous.get(key)
-        if old is None or old <= 0.0:
-            changes.append(f"`{metric}` vs {library}: new peer-ratio {current:.2f}x published")
-            continue
-        percent = (current / old - 1.0) * 100.0
+        old_ratio, old_library = old
+        percent = (current / old_ratio - 1.0) * 100.0
         if abs(percent) > PEER_THRESHOLD_PERCENT:
+            peer_note = library if library == old_library else f"{library}, was {old_library}"
             changes.append(
-                f"`{metric}` vs {library}: {old:.2f}x -> {current:.2f}x "
+                f"`{metric}` vs best peer ({peer_note}): {old_ratio:.2f}x -> {current:.2f}x "
                 f"({percent:+.1f}% beyond {PEER_THRESHOLD_PERCENT:.0f}% tolerance)"
             )
     return changes
@@ -484,39 +514,43 @@ def render_peer_regressions(
     commit: str,
     run_url: str,
 ) -> str:
-    """Report regressions where JSProNet got slower relative to a peer by more than tolerance."""
-    rows: list[tuple[str, str, float, float, float]] = []
-    for key in sorted(ratios):
-        metric, library = key
-        current = ratios[key]
-        old = previous.get(key)
-        if current <= 0.0 or old is None or old <= 0.0:
+    """Report metrics where JSProNet got slower relative to the fastest peer beyond tolerance."""
+    current_best = best_peer_ratios(ratios)
+    previous_best = best_peer_ratios(previous)
+    rows: list[tuple[str, str, str, float, float, float]] = []
+    for metric in sorted(current_best):
+        current, library = current_best[metric]
+        old = previous_best.get(metric)
+        if old is None:
             continue
-        percent = (current / old - 1.0) * 100.0
+        old_ratio, old_library = old
+        percent = (current / old_ratio - 1.0) * 100.0
         if percent > PEER_THRESHOLD_PERCENT:
-            rows.append((metric, library, old, current, percent))
+            rows.append((metric, library, old_library, old_ratio, current, percent))
     if not rows:
         return ""
     commit_short = commit[:7] if commit else "unknown"
     lines = [
-        f"JSProNet lost ground against a peer at commit `{commit_short}` (same-process, "
-        "same-runner measurement; the ratio is JSProNet wall time / peer wall time).",
+        f"JSProNet lost ground against the fastest peer at commit `{commit_short}` (same-process, "
+        "same-runner measurement; the ratio is JSProNet wall time / fastest peer wall time, so "
+        "higher is worse).",
         "",
-        "| Metric | Peer | Published ratio | Measured ratio | Change | Tolerance |",
+        "| Metric | Fastest peer | Published ratio | Measured ratio | Change | Tolerance |",
         "| --- | --- | ---: | ---: | ---: | ---: |",
     ]
-    for metric, library, old, current, percent in rows:
+    for metric, library, old_library, old_ratio, current, percent in rows:
+        peer = library if library == old_library else f"{library} (was {old_library})"
         lines.append(
-            f"| `{metric}` | {library} | {old:.2f}x | {current:.2f}x | +{percent:.1f}% "
+            f"| `{metric}` | {peer} | {old_ratio:.2f}x | {current:.2f}x | +{percent:.1f}% "
             f"| {PEER_THRESHOLD_PERCENT:.0f}% |"
         )
     lines.extend(
         [
             "",
-            "Ratios are measured against the peer library on the same runner instance, so runner "
-            "model and load cancel out. Review `peer-comparison.md` in the benchmark report "
-            "artifact for every metric and library, and fix the regression; close this issue if "
-            "the slowdown is understood and accepted.",
+            "Ratios are measured against the peer libraries on the same runner instance, so runner "
+            "model and load largely cancel out. Review `peer-comparison.md` in the benchmark report "
+            "artifact for every metric and library (including the peers behind the fastest one), "
+            "and fix the regression; close this issue if the slowdown is understood and accepted.",
         ]
     )
     if run_url:
@@ -606,7 +640,10 @@ def main() -> int:
         peer_regressions_text = render_peer_regressions(
             peer_ratios, previous_ratios, args.commit, args.run_url
         )
-        print(f"Parsed {len(peer_runs)} peer pass(es): {len(peer_ratios)} peer ratios.")
+        print(
+            f"Parsed {len(peer_runs)} stable peer pass(es) of {len(args.peer_runs)} supplied: "
+            f"{len(peer_ratios)} peer ratios."
+        )
     else:
         print(
             "No --peer-runs supplied: README.md left unchanged and peer comparison skipped.",

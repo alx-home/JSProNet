@@ -25,7 +25,7 @@ SOFTWARE.
 // Peer comparison benchmark: measures JSProNet next to widely used C++ HTTP/WebSocket libraries on
 // the same inputs, in the same process, on the same core. Built only when
 // JSPRONET_BUILD_PEER_BENCHMARK=ON (Linux/GCC). Output is both a readable table and stable
-// `PEER|metric|library|wall_ns|cpu_ns|cycles|iterations` lines consumed by
+// `PEER|metric|library|wall_ns|cpu_ns|cycles|iterations|rounds|ghz` lines consumed by
 // scripts/update_benchmark_readme.py and cached prebuilt by the Benchmark workflow.
 
 #define WIN32_EXPORT 1
@@ -102,7 +102,8 @@ constexpr std::size_t RESPONSE_BODY_BYTES   = 4096;
 constexpr std::size_t CHUNK_BYTES           = 64;
 constexpr std::size_t KIB                   = 1024;
 constexpr std::size_t COMPRESSIBLE_TARGET_BYTES = 100 * KIB;
-constexpr int         MEASURE_BATCH_ITERATIONS  = 32;
+constexpr int         MEASURE_INITIAL_BATCH    = 32;
+constexpr int         MEASURE_MAX_BATCHES      = 32;
 constexpr std::uint64_t CHAIN_MULTIPLIER        = 6364136223846793005ULL;
 constexpr std::uint64_t CHAIN_INCREMENT         = 1442695040888963407ULL;
 constexpr double        CYCLES_PER_CHAIN_STEP   = 4.0;
@@ -223,57 +224,159 @@ double CalibrateClock() noexcept {
 }
 
 struct CpuTiming {
-   std::chrono::nanoseconds wall_{};
-   std::chrono::nanoseconds process_{};
-   double                   ghz_{};
-   std::size_t              iterations_{};
+   double wall_ns_per_iteration{};
+   double cpu_ns_per_iteration{};
+   double cycles{};
+   double ghz{};
+   std::size_t iterations{};
+   std::size_t batches{};
+   bool valid{};
 };
 
-CpuTiming MeasureCpu(std::function<void()> const& body) {
-   constexpr auto MINIMUM_CPU  = 60ms;
-   constexpr auto MAXIMUM_WALL = 4s;
+struct RowSpec {
+   std::string_view metric;
+   std::string_view library;
+   std::function<void()> body;
+};
 
-   auto const ghz            = CalibrateClock();
-   auto const process_before = ProcessCpuTime();
-   auto const wall_before    = std::chrono::steady_clock::now();
+double Median(std::vector<double> values) {
+   Check(!values.empty(), "median of empty sample set");
+   auto const middle = values.begin() + static_cast<std::ptrdiff_t>(values.size() / 2);
+   std::nth_element(values.begin(), middle, values.end());
+   auto result = *middle;
+   if (values.size() % 2 == 0) {
+      auto const lower = *std::max_element(values.begin(), middle);
+      result           = (result + lower) / 2.0;
+   }
+   return result;
+}
 
-   CpuTiming timing{};
+// Times one row in batches. Batches grow until `budget` of process CPU time was consumed, the
+// wall-time cap is hit, or enough batches have been collected. Unlike a min or max estimator,
+// the per-iteration mean of all iterations never depends on a single fast or slow batch, so the
+// median over rounds is stable while remaining unbiased.
+CpuTiming MeasureCpu(std::function<void()> const& body, std::chrono::nanoseconds budget) {
+   constexpr auto MAXIMUM_WALL = 8s;
+
+   auto const ghz = CalibrateClock();
+   CpuTiming  timing{};
+   timing.ghz = ghz;
+   std::size_t iterations{};
+   int         batches{};
+   auto const  start            = std::chrono::steady_clock::now();
+   auto const  process_at_start = ProcessCpuTime();
+   int         batch_size       = MEASURE_INITIAL_BATCH;
+   double      last_batch_ns    = 0.0;
    for (;;) {
-      for (int i = 0; i < MEASURE_BATCH_ITERATIONS; ++i) {
+      auto const batch_start = std::chrono::steady_clock::now();
+      for (int i = 0; i < batch_size; ++i) {
          body();
-         ++timing.iterations_;
       }
+      iterations   += static_cast<std::size_t>(batch_size);
+      last_batch_ns = static_cast<double>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - batch_start
+        )
+          .count()
+      );
+      ++batches;
 
-      if ((ProcessCpuTime() - process_before) >= MINIMUM_CPU
-          || (std::chrono::steady_clock::now() - wall_before) >= MAXIMUM_WALL) {
+      auto const cpu_elapsed  = ProcessCpuTime() - process_at_start;
+      auto const wall_elapsed = std::chrono::steady_clock::now() - start;
+      if (wall_elapsed >= MAXIMUM_WALL) {
+         last_batch_ns = -1.0;
          break;
       }
+      if (cpu_elapsed >= budget || batches >= MEASURE_MAX_BATCHES) {
+         break;
+      }
+      if (last_batch_ns < 20'000'000.0) {
+         batch_size = std::min(batch_size * 2, 16384);
+      }
    }
-
-   timing.wall_    = std::chrono::steady_clock::now() - wall_before;
-   timing.process_ = ProcessCpuTime() - process_before;
-   timing.ghz_     = ghz;
+   auto const wall_ns  = static_cast<double>(
+     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
+       .count()
+   );
+   auto const cpu_ns   = static_cast<double>((ProcessCpuTime() - process_at_start).count());
+   timing.iterations   = iterations;
+   timing.batches      = static_cast<std::size_t>(batches);
+   timing.wall_ns_per_iteration = wall_ns / static_cast<double>(iterations);
+   timing.cpu_ns_per_iteration  = cpu_ns / static_cast<double>(iterations);
+   timing.cycles       = timing.wall_ns_per_iteration * ghz;
+   // A negative last-batch duration marks a round cut short by the wall-time cap.
+   timing.valid = last_batch_ns >= 0.0;
    return timing;
 }
 
-void ReportRow(std::string_view metric, std::string_view library, CpuTiming const& timing) {
-   auto const iterations = static_cast<double>(timing.iterations_);
-   auto const wall       = static_cast<double>(timing.wall_.count()) / iterations;
-   auto const cpu        = static_cast<double>(timing.process_.count()) / iterations;
-   auto const cycles     = wall * timing.ghz_;
-   std::cout << std::left << std::setw(44) << metric << std::setw(16) << library << std::right
-             << std::fixed << std::setprecision(1) << std::setw(12) << wall << std::setw(12)
-             << cpu << std::setw(14) << std::setprecision(0) << cycles << '\n';
-   std::cout << "PEER|" << metric << '|' << library << '|' << std::fixed << std::setprecision(3)
-             << wall << '|' << cpu << '|' << cycles << '|' << timing.iterations_ << '\n';
+// Measurement plan: every row is measured in PEER_ROUNDS rounds; within a round the rows are
+// visited in a rotated order (round r starts at row r mod N) so no library is systematically first
+// (warm cache) or last (cold cache). Each row's value is the median of its per-round means. A
+// round that hit the wall-time cap instead of the CPU budget (the process was descheduled, e.g.
+// by a noisy neighbour on a shared runner) is dropped; a pass keeps its rounds only when at least
+// PEER_MINIMUM_KEPT_ROUNDS of PEER_ROUNDS survived, otherwise it reports PASS|unstable and the
+// workflow discards it.
+constexpr int  PEER_ROUNDS               = 5;
+constexpr auto PEER_BUDGET               = 80ms;
+constexpr int  PEER_MINIMUM_KEPT_ROUNDS  = 4;
+
+void ReportRow(RowSpec const& row, std::vector<CpuTiming> const& samples) {
+   std::vector<double> wall;
+   std::vector<double> cpu;
+   std::vector<double> cycles;
+   wall.reserve(samples.size());
+   cpu.reserve(samples.size());
+   cycles.reserve(samples.size());
+   double mean_ghz = 0.0;
+   std::size_t total_iterations = 0;
+   for (auto const& sample : samples) {
+      wall.push_back(sample.wall_ns_per_iteration);
+      cpu.push_back(sample.cpu_ns_per_iteration);
+      cycles.push_back(sample.cycles);
+      mean_ghz         += sample.ghz;
+      total_iterations += sample.iterations;
+   }
+   mean_ghz /= static_cast<double>(samples.size());
+   auto const wall_median   = Median(wall);
+   auto const cpu_median    = Median(cpu);
+   auto const cycles_median = Median(cycles);
+   std::cout << std::left << std::setw(44) << row.metric << std::setw(16) << row.library
+             << std::right << std::fixed << std::setprecision(1) << std::setw(12) << wall_median
+             << std::setw(12) << cpu_median << std::setw(14) << std::setprecision(0)
+             << cycles_median << '\n';
+   std::cout << "PEER|" << row.metric << '|' << row.library << '|' << std::fixed
+             << std::setprecision(3) << wall_median << '|' << cpu_median << '|' << cycles_median
+             << '|' << total_iterations << '|' << samples.size() << '|' << std::setprecision(3)
+             << mean_ghz << '\n';
 }
 
-void MeasureRow(
-  std::string_view         metric,
-  std::string_view         library,
-  std::function<void()> const& body
-) {
-   ReportRow(metric, library, MeasureCpu(body));
+void MeasureRows(std::vector<RowSpec>& rows) {
+   std::vector<std::vector<CpuTiming>> samples(rows.size());
+   int kept_rounds = 0;
+   for (int round = 0; round < PEER_ROUNDS; ++round) {
+      std::vector<CpuTiming> round_samples(rows.size());
+      bool round_ok = true;
+      for (std::size_t offset = 0; offset < rows.size(); ++offset) {
+         auto const index = (offset + static_cast<std::size_t>(round)) % rows.size();
+         round_samples[index] = MeasureCpu(rows[index].body, PEER_BUDGET);
+         round_ok = round_ok && round_samples[index].valid;
+      }
+      if (!round_ok) {
+         continue;
+      }
+      for (std::size_t index = 0; index < rows.size(); ++index) {
+         samples[index].push_back(round_samples[index]);
+      }
+      ++kept_rounds;
+   }
+   if (kept_rounds < PEER_MINIMUM_KEPT_ROUNDS) {
+      std::cout << "PASS|unstable|kept_rounds=" << kept_rounds << "|rounds=" << PEER_ROUNDS << '\n';
+      return;
+   }
+   for (std::size_t index = 0; index < rows.size(); ++index) {
+      ReportRow(rows[index], samples[index]);
+   }
+   std::cout << "PASS|ok|kept_rounds=" << kept_rounds << "|rounds=" << PEER_ROUNDS << '\n';
 }
 
 // --- inputs, identical to tests/BenchmarkTest.cpp ------------------------------------------------
@@ -1108,51 +1211,49 @@ int main() {
       );
       Check(!jsp_brotli.empty(), "JSProNet brotli unsupported");
 
+      std::vector<RowSpec> rows;
+      auto add = [&rows](std::string_view metric, std::string_view library, std::function<void()> body) {
+         rows.push_back(RowSpec{metric, library, std::move(body)});
+      };
+
       // HTTP request parsing.
-      constexpr std::string_view PARSE      = "HTTP request parse, 2 KiB";
-      constexpr std::string_view CHUNKED    = "HTTP request parse, 64 B chunks";
-      MeasureRow(PARSE, "JSProNet", [] { SINK = JspParseOnce(); });
-      MeasureRow(PARSE, "Boost.Beast", [] { SINK = BeastParseOnce(); });
-      MeasureRow(PARSE, "Drogon", [] { SINK = DrogonParseOnce(); });
-      MeasureRow(PARSE, "uWebSockets", [] { SINK = UwsParseOnce(); });
-      MeasureRow(PARSE, "picohttpparser", [] { SINK = PicoParseOnce(); });
-      MeasureRow(CHUNKED, "JSProNet", [] { SINK = JspParseChunkedOnce(); });
-      MeasureRow(CHUNKED, "Boost.Beast", [] { SINK = BeastParseChunkedOnce(); });
-      MeasureRow(CHUNKED, "Drogon", [] { SINK = DrogonParseChunkedOnce(); });
-      MeasureRow(CHUNKED, "uWebSockets", [] { SINK = UwsParseChunkedOnce(); });
-      MeasureRow(CHUNKED, "picohttpparser", [] { SINK = PicoParseChunkedOnce(); });
+      add("HTTP request parse, 2 KiB", "JSProNet", [] { SINK = JspParseOnce(); });
+      add("HTTP request parse, 2 KiB", "Boost.Beast", [] { SINK = BeastParseOnce(); });
+      add("HTTP request parse, 2 KiB", "Drogon", [] { SINK = DrogonParseOnce(); });
+      add("HTTP request parse, 2 KiB", "uWebSockets", [] { SINK = UwsParseOnce(); });
+      add("HTTP request parse, 2 KiB", "picohttpparser", [] { SINK = PicoParseOnce(); });
+      add("HTTP request parse, 64 B chunks", "JSProNet", [] { SINK = JspParseChunkedOnce(); });
+      add("HTTP request parse, 64 B chunks", "Boost.Beast", [] { SINK = BeastParseChunkedOnce(); });
+      add("HTTP request parse, 64 B chunks", "Drogon", [] { SINK = DrogonParseChunkedOnce(); });
+      add("HTTP request parse, 64 B chunks", "uWebSockets", [] { SINK = UwsParseChunkedOnce(); });
+      add("HTTP request parse, 64 B chunks", "picohttpparser", [] { SINK = PicoParseChunkedOnce(); });
 
       // HTTP response serialization.
-      constexpr std::string_view SERIALIZE = "HTTP response serialize, 4 KiB body";
-      MeasureRow(SERIALIZE, "JSProNet", [] { SINK = JspSerializeOnce(); });
-      MeasureRow(SERIALIZE, "Boost.Beast", [&] { SINK = BeastSerializeOnce(response_fixture); });
-      MeasureRow(SERIALIZE, "Drogon", [] { SINK = DrogonSerializeOnce(); });
-      MeasureRow(SERIALIZE, "cpp-httplib", [] { SINK = HttplibSerializeOnce(); });
+      add("HTTP response serialize, 4 KiB body", "JSProNet", [] { SINK = JspSerializeOnce(); });
+      add("HTTP response serialize, 4 KiB body", "Boost.Beast", [&] { SINK = BeastSerializeOnce(response_fixture); });
+      add("HTTP response serialize, 4 KiB body", "Drogon", [] { SINK = DrogonSerializeOnce(); });
+      add("HTTP response serialize, 4 KiB body", "cpp-httplib", [] { SINK = HttplibSerializeOnce(); });
 
       // WebSocket accept key (SHA-1 + Base64).
-      constexpr std::string_view ACCEPT = "WebSocket accept key, SHA-1 + Base64";
-      MeasureRow(ACCEPT, "JSProNet", [] { SINK = JspAcceptKeyOnce().size(); });
-      MeasureRow(ACCEPT, "Boost.Beast", [] { SINK = BeastAcceptKeyOnce().size(); });
-      MeasureRow(ACCEPT, "Drogon", [] { SINK = DrogonAcceptKeyOnce().size(); });
-      MeasureRow(ACCEPT, "uWebSockets", [] { SINK = UwsAcceptKeyOnce().size(); });
+      add("WebSocket accept key, SHA-1 + Base64", "JSProNet", [] { SINK = JspAcceptKeyOnce().size(); });
+      add("WebSocket accept key, SHA-1 + Base64", "Boost.Beast", [] { SINK = BeastAcceptKeyOnce().size(); });
+      add("WebSocket accept key, SHA-1 + Base64", "Drogon", [] { SINK = DrogonAcceptKeyOnce().size(); });
+      add("WebSocket accept key, SHA-1 + Base64", "uWebSockets", [] { SINK = UwsAcceptKeyOnce().size(); });
 
       // WebSocket receive: one masked 1 KiB client text frame decoded by each server parser.
-      constexpr std::string_view RECEIVE = "WebSocket receive, 1 KiB text frame";
-      MeasureRow(RECEIVE, "JSProNet", [] { SINK = JspWsFeedOnce(); });
-      MeasureRow(RECEIVE, "Boost.Beast", [&] { SINK = BeastWsFeedOnce(ws_receive_fixture); });
-      MeasureRow(RECEIVE, "Drogon", [] { SINK = DrogonWsFeedOnce(); });
-      MeasureRow(RECEIVE, "uWebSockets", [&] { SINK = UwsWsFeedOnce(frame_fixture); });
+      add("WebSocket receive, 1 KiB text frame", "JSProNet", [] { SINK = JspWsFeedOnce(); });
+      add("WebSocket receive, 1 KiB text frame", "Boost.Beast", [&] { SINK = BeastWsFeedOnce(ws_receive_fixture); });
+      add("WebSocket receive, 1 KiB text frame", "Drogon", [] { SINK = DrogonWsFeedOnce(); });
+      add("WebSocket receive, 1 KiB text frame", "uWebSockets", [&] { SINK = UwsWsFeedOnce(frame_fixture); });
 
       // WebSocket send: one unmasked 1 KiB text frame produced by each server endpoint.
-      constexpr std::string_view SEND = "WebSocket send, 1 KiB text payload";
-      MeasureRow(SEND, "JSProNet", [&] { SINK = JspWsQueueOnce(jsp_protocol); });
-      MeasureRow(SEND, "Boost.Beast", [&] { SINK = BeastWsSendOnce(ws_send_fixture); });
-      MeasureRow(SEND, "Drogon", [&] { SINK = DrogonWsSendOnce(drogon_ws, *mock_connection); });
-      MeasureRow(SEND, "uWebSockets", [&] { SINK = UwsWsSendOnce(uws_output); });
+      add("WebSocket send, 1 KiB text payload", "JSProNet", [&] { SINK = JspWsQueueOnce(jsp_protocol); });
+      add("WebSocket send, 1 KiB text payload", "Boost.Beast", [&] { SINK = BeastWsSendOnce(ws_send_fixture); });
+      add("WebSocket send, 1 KiB text payload", "Drogon", [&] { SINK = DrogonWsSendOnce(drogon_ws, *mock_connection); });
+      add("WebSocket send, 1 KiB text payload", "uWebSockets", [&] { SINK = UwsWsSendOnce(uws_output); });
 
       // Compression of the same 100 KiB HTML body.
-      constexpr std::string_view GZIP = "Compress 100 KiB HTML, gzip";
-      MeasureRow(GZIP, "JSProNet", [] {
+      add("Compress 100 KiB HTML, gzip", "JSProNet", [] {
          SINK = transport::Compress(
                   transport::Encoding::GZIP,
                   CompressibleHtml(),
@@ -1160,12 +1261,11 @@ int main() {
          )
                   .size();
       });
-      MeasureRow(GZIP, "zlib", [] { SINK = ZlibGzipOnce(); });
-      MeasureRow(GZIP, "Drogon", [] { SINK = DrogonGzipOnce(); });
-      MeasureRow(GZIP, "libdeflate", [&] { SINK = LibdeflateGzipOnce(libdeflate_fixture); });
+      add("Compress 100 KiB HTML, gzip", "zlib", [] { SINK = ZlibGzipOnce(); });
+      add("Compress 100 KiB HTML, gzip", "Drogon", [] { SINK = DrogonGzipOnce(); });
+      add("Compress 100 KiB HTML, gzip", "libdeflate", [&] { SINK = LibdeflateGzipOnce(libdeflate_fixture); });
 
-      constexpr std::string_view BROTLI = "Compress 100 KiB HTML, brotli";
-      MeasureRow(BROTLI, "JSProNet", [] {
+      add("Compress 100 KiB HTML, brotli", "JSProNet", [] {
          SINK = transport::Compress(
                   transport::Encoding::BROTLI,
                   CompressibleHtml(),
@@ -1173,8 +1273,10 @@ int main() {
          )
                   .size();
       });
-      MeasureRow(BROTLI, "Drogon", [] { SINK = DrogonBrotliOnce(); });
-      MeasureRow(BROTLI, "Brotli", [&] { SINK = BrotliOnce(brotli_fixture); });
+      add("Compress 100 KiB HTML, brotli", "Drogon", [] { SINK = DrogonBrotliOnce(); });
+      add("Compress 100 KiB HTML, brotli", "Brotli", [&] { SINK = BrotliOnce(brotli_fixture); });
+
+      MeasureRows(rows);
    } catch (std::exception const& error) {
       std::cerr << "peer benchmark failed: " << error.what() << '\n';
       return 1;
