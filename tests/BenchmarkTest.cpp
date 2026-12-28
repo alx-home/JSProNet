@@ -273,7 +273,9 @@ SockAddr(sockaddr_in& address) noexcept {
 }
 
 constexpr std::size_t REQUEST_PADDING_BYTES = 1800;
-constexpr std::size_t BITS_PER_BYTE         = 8;
+#ifdef _WIN32
+constexpr std::size_t BITS_PER_BYTE = 8;
+#endif
 constexpr std::size_t FRAME_HEADER_BYTES    = 4;
 constexpr std::size_t FRAME_PAYLOAD_BYTES   = 1024;
 constexpr std::size_t KIB                   = 1024;

@@ -70,7 +70,9 @@ namespace {
 
 using namespace std::chrono_literals;
 
+#   if defined(COVERAGE_FAULT_ZLIB) || defined(COVERAGE_FAULT_BROTLI)
 constexpr std::size_t               COMPRESS_BODY_BYTES = 4096;
+#   endif
 constexpr std::uint16_t             HTTP_PORT           = 80;
 constexpr std::chrono::milliseconds CONNECT_TIMEOUT{500};
 constexpr std::chrono::milliseconds WAIT_BUDGET{5'000};
@@ -854,7 +856,7 @@ TEST_CASE("TcpConnector reports resolver failures and unusable addresses", "[cov
       FaultGuard guard{fault};
       auto       dial =
         transport::TcpConnector::Connect(readiness, "fault.invalid", HTTP_PORT, CONNECT_TIMEOUT);
-      auto const deadline = std::chrono::steady_clock::now() + 5s;
+      auto const deadline = std::chrono::steady_clock::now() + WAIT_BUDGET;
       while (!dial.Done() && std::chrono::steady_clock::now() < deadline) {
          std::this_thread::sleep_for(1ms);
       }
