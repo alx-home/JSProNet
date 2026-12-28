@@ -16,9 +16,10 @@ name: Benchmark
 # comparison: it runs the executable already built on GitHub. It is rebuilt only when that key
 # changes, i.e. when code compiled into it changes.
 #
-# README.md is only rewritten (and the signed refresh pull request only opened/updated) when the
-# peer-relative ratios move beyond tolerance compared with the ratios currently published in the
-# README block, or a promise operation's allocation count/bytes changes. The commit is created
+# docs/PERFORMANCE.md is only rewritten (and the signed refresh pull request only opened/updated)
+# when the peer-relative ratios against the fastest peer move beyond tolerance compared with the
+# ratios currently published in that page's generated block, or a promise operation's allocation
+# count/bytes changes. The commit is created
 # through GitHub's `createCommitOnBranch` mutation (signed and verified by GitHub) on
 # `automation/benchmark-refresh` with `[skip ci]`; the job opens or updates the pull request.
 on:
@@ -36,7 +37,7 @@ concurrency:
 
 jobs:
   benchmark:
-    name: Benchmark and refresh README
+    name: Benchmark and refresh performance report
     # Only the canonical repository has a writable token for the refresh branch, pull request and
     # issues.
     if: ${{ github.repository == 'alx-home/JSProNet' && github.actor != 'github-actions[bot]' }}
@@ -239,14 +240,14 @@ jobs:
             exit 1
           fi
 
-      - name: Refresh README and compare benchmarks
+      - name: Refresh benchmark report and compare benchmarks
         id: refresh
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           args=(
-            --readme README.md
+            --page docs/PERFORMANCE.md
             --output-dir benchmark-output
             --runs benchmark-output/run-*.txt
             --peer-runs benchmark-output/peer-*.txt
@@ -276,11 +277,12 @@ jobs:
           SOURCE_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
-          # The update script only rewrites README.md when a peer ratio moved beyond tolerance
-          # compared with the published block, or a promise allocation count/bytes changed.
-          # Otherwise the diff is empty and there is nothing to propose.
-          if git diff --quiet -- README.md; then
-            echo "No significant peer ratio or allocation change since the published block; README.md left unchanged."
+          # The update script only rewrites docs/PERFORMANCE.md when a peer ratio against the
+          # fastest peer moved beyond tolerance compared with the published block, or a promise
+          # allocation count/bytes changed. Otherwise the diff is empty and there is nothing to
+          # propose.
+          if git diff --quiet -- docs/PERFORMANCE.md; then
+            echo "No significant peer ratio or allocation change since the published block; docs/PERFORMANCE.md left unchanged."
             exit 0
           fi
 
@@ -350,7 +352,7 @@ jobs:
                   "path": path,
                   "contents": base64.b64encode(Path(path).read_bytes()).decode("ascii"),
               }
-              for path in ("README.md",)
+              for path in ("docs/PERFORMANCE.md",)
           ]
           payload = {
               "query": (
@@ -389,7 +391,7 @@ jobs:
           fi
 
           pr_title="chore(benchmark): refresh results for ${short_sha} [skip ci]"
-          pr_body="Automated refresh of the benchmark tables in \`README.md\`, proposed because the same-process, same-runner comparison against the peer libraries measured a significant change.
+          pr_body="Automated refresh of the benchmark tables in \`docs/PERFORMANCE.md\`, proposed because the same-process, same-runner comparison against the peer libraries measured a significant change.
 
           - Source commit: \`${SOURCE_COMMIT}\`
           - Workflow run: ${RUN_URL}

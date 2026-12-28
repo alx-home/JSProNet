@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Refresh the benchmark tables in README.md from `transport_benchmark` and
+Refresh the benchmark tables in docs/PERFORMANCE.md from `transport_benchmark` and
 `transport_peer_benchmark` output.
 
 `transport_peer_benchmark` builds JSProNet next to widely used peer libraries (Boost.Beast,
@@ -12,18 +12,19 @@ or `PASS|unstable` line. A pass whose rounds were mostly cut short by the wall-t
 ignored. This script parses those lines, takes the median per (metric, library) across passes,
 computes the hardware-normalised ratio `JSProNet wall / peer wall` for every metric and renders
 the peer comparison into the block between `<!-- benchmark:start -->` and `<!-- benchmark:end -->`
-in README.md. Each `wall_ns` is already the median of the row's per-round minimum batch times
+in docs/PERFORMANCE.md (overridable with `--page`). Each `wall_ns` is already the median of the row's per-round minimum batch times
 reported by the executable; this script takes the median of those across passes.
 
 The comparison is relative to the hardware: both sides run interleaved in one process, so CPU
-model, memory bandwidth and load affect them alike. README.md is only rewritten when a peer
-metric's ratio against the fastest peer moves beyond tolerance (20 % and at least 0.05x in
-absolute terms, so a far-ahead ratio such as 0.09x -> 0.13x does not churn the table) compared
-with the ratios currently published in the README, or when a JSProNet promise operation's
-allocation count or bytes changes. Gating on the best peer per metric rather than on every peer keeps runner
+model, memory bandwidth and load affect them alike. docs/PERFORMANCE.md is only rewritten when a
+peer metric's ratio against the fastest peer (the largest `JSProNet / peer` ratio, i.e. the
+smallest peer wall time) moves beyond tolerance (20 % and at least 0.05x in absolute terms, so
+a far-ahead ratio such as 0.09x -> 0.13x does not churn the table) compared with the ratios
+currently published in the page, or when a JSProNet promise operation's allocation count or
+bytes changes. Gating on the fastest peer per metric rather than on every peer keeps runner
 microarchitecture noise on rows where JSProNet is far ahead of a particular peer (large ratios
-such as Boost.Beast response serialization) from churning the README. Runs without peer passes
-leave README.md byte-for-byte unchanged.
+such as Boost.Beast response serialization) from churning the page. Runs without peer passes
+leave the page byte-for-byte unchanged.
 
 No third-party packages are required: only Python 3's standard library.
 """
@@ -247,14 +248,14 @@ def format_number(value: float, digits: int = 0) -> str:
     return f"{value:,.{digits}f}"
 
 
-def previous_peer_ratios(readme_text: str) -> dict[tuple[str, str], float]:
-    """Ratios published in the current README block, if any."""
-    start = readme_text.find(RATIOS_START)
-    end = readme_text.find(RATIOS_END)
+def previous_peer_ratios(page_text: str) -> dict[tuple[str, str], float]:
+    """Ratios published in the current benchmark block, if any."""
+    start = page_text.find(RATIOS_START)
+    end = page_text.find(RATIOS_END)
     if start == -1 or end == -1 or end < start:
         return {}
     result: dict[tuple[str, str], float] = {}
-    for match in RATIO_PATTERN.finditer(readme_text[start:end]):
+    for match in RATIO_PATTERN.finditer(page_text[start:end]):
         try:
             result[(match.group("metric"), match.group("library"))] = float(match.group("ratio"))
         except ValueError:
@@ -265,13 +266,17 @@ def previous_peer_ratios(readme_text: str) -> dict[tuple[str, str], float]:
 def best_peer_ratios(
     ratios: dict[tuple[str, str], float],
 ) -> dict[str, tuple[float, str]]:
-    """For each metric the smallest JSProNet/peer ratio (the fastest peer) and its library."""
+    """For each metric the largest JSProNet/peer ratio, i.e. the fastest peer's, and its library.
+
+    A ratio is JSProNet wall time divided by peer wall time, so the peer with the smallest wall
+    time produces the largest ratio (the hardest comparison for JSProNet on that metric).
+    """
     best: dict[str, tuple[float, str]] = {}
     for (metric, library), ratio in ratios.items():
         if ratio <= 0.0:
             continue
         current = best.get(metric)
-        if current is None or ratio < current[0]:
+        if current is None or ratio > current[0]:
             best[metric] = (ratio, library)
     return best
 
@@ -282,10 +287,11 @@ def peer_comparison_changes(
 ) -> list[str]:
     """Describe metrics whose ratio against the fastest peer moved beyond tolerance.
 
-    Every peer is still measured and reported per pass; gating uses the best (smallest) peer
-    ratio per metric because that is the competitive reference published as "JSProNet / best
-    peer", and because on rows where JSProNet is many times faster than some peer the tiny
-    denominator makes that peer's ratio very sensitive to runner microarchitecture.
+    Every peer is still measured and reported per pass; gating uses the fastest peer per metric
+    (the largest ratio, i.e. the smallest peer wall time) because that is the competitive
+    reference published as "JSProNet / best peer". On rows where JSProNet is many times faster
+    than a particular library its tiny ratio is very sensitive to runner microarchitecture, so
+    only the hardest comparison drives gating.
     """
     current_best = best_peer_ratios(ratios)
     previous_best = best_peer_ratios(previous)
@@ -325,7 +331,7 @@ def significant_jspronet_changes(metrics: dict[str, dict[str, float]], previous_
     return changes
 
 
-def render_readme_block(
+def render_benchmark_block(
     metrics: dict[str, dict[str, float]],
     commit: str,
     run_url: str,
@@ -396,13 +402,14 @@ def render_readme_block(
         )
 
     if peer_ratios and peer_metrics:
-        lines.extend(["", "### Compared with widely used libraries", ""])
+        lines.extend(["", "## Compared with widely used libraries", ""])
         lines.append(
             "Each peer is compiled into the same benchmark executable and measured on the same "
-            "inputs, in the same process, on the same core. Values are nanoseconds per operation "
-            "(median across passes); **JSProNet / best peer** is the same-run wall-time ratio, so "
-            "below 1.00x means JSProNet is faster on that row. Rows the peer does not implement are "
-            "marked with a dash."
+            "inputs, in the same process, on the same core. Cells are wall times in nanoseconds per "
+            "operation (median across passes); **JSProNet / best peer** is `JSProNet wall / fastest "
+            "peer wall` on that row (the fastest peer is the one with the smallest wall time), so "
+            "below 1.00x means JSProNet beats every peer there. Columns a peer does not implement "
+            "show a dash."
         )
         lines.append("")
         libraries = sorted(
@@ -435,7 +442,7 @@ def render_readme_block(
                 cells.append(f"| {format_time(values['wall_ns'])} ")
                 ratio = peer_ratios.get((metric, library))
                 if ratio is not None and ratio > 0.0:
-                    best_ratio = ratio if best_ratio is None else min(best_ratio, ratio)
+                    best_ratio = ratio if best_ratio is None else max(best_ratio, ratio)
             best = "-" if best_ratio is None else f"{best_ratio:.2f}x"
             cells.append(f"| {best} |")
             lines.append("".join(cells))
@@ -458,18 +465,18 @@ def render_readme_block(
     return "\n".join(lines)
 
 
-def replace_readme_block(readme_text: str, block: str) -> str:
+def replace_benchmark_block(page_text: str, block: str) -> str:
     """Replace the generated block, preserving the file's line endings."""
-    newline = "\r\n" if "\r\n" in readme_text else "\n"
+    newline = "\r\n" if "\r\n" in page_text else "\n"
     block_text = block.replace("\n", newline)
-    start = readme_text.find(START_MARKER)
-    end = readme_text.find(END_MARKER)
+    start = page_text.find(START_MARKER)
+    end = page_text.find(END_MARKER)
     if start == -1 or end == -1 or end < start:
         raise ValueError(
-            f"README.md must contain {START_MARKER} ... {END_MARKER} around the benchmark tables"
+            f"The benchmark page must contain {START_MARKER} ... {END_MARKER} around the tables"
         )
 
-    return readme_text[:start] + block_text + readme_text[end + len(END_MARKER) :]
+    return page_text[:start] + block_text + page_text[end + len(END_MARKER) :]
 
 
 def render_peer_report(
@@ -500,13 +507,13 @@ def render_peer_report(
     lines.append("")
     if changes:
         lines.append(
-            f"README.md refreshed: peer ratio change(s) beyond {PEER_THRESHOLD_PERCENT:.0f}% "
+            f"The benchmark page refreshed: peer ratio change(s) beyond {PEER_THRESHOLD_PERCENT:.0f}% "
             "tolerance since the published block:"
         )
         lines.extend(f"- {item}" for item in changes)
     else:
         lines.append(
-            "No peer ratio moved beyond tolerance since the published block: README.md left unchanged."
+            "No peer ratio moved beyond tolerance since the published block: the benchmark page is left unchanged."
         )
     if run_url:
         lines.extend(["", f"Run: {run_url}"])
@@ -580,7 +587,7 @@ def main() -> int:
     global DEFAULT_THRESHOLD_PERCENT
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--readme", type=Path, default=Path("README.md"))
+    parser.add_argument("--page", type=Path, default=Path("docs/PERFORMANCE.md"))
     parser.add_argument("--output-dir", type=Path, default=Path("benchmark-output"))
     parser.add_argument("--runs", nargs="+", type=Path, required=True)
     parser.add_argument(
@@ -611,21 +618,21 @@ def main() -> int:
     peer_metrics = median_peer(peer_runs) if peer_runs else {}
     peer_ratios = aggregate_peer_ratios(peer_runs) if peer_runs else {}
 
-    with args.readme.open("r", encoding="utf-8", newline="") as readme_file:
-        readme_text = readme_file.read()
-    previous_ratios = previous_peer_ratios(readme_text)
+    with args.page.open("r", encoding="utf-8", newline="") as page_file:
+        page_text = page_file.read()
+    previous_ratios = previous_peer_ratios(page_text)
     existing_block = ""
-    start = readme_text.find(START_MARKER)
-    end = readme_text.find(END_MARKER)
+    start = page_text.find(START_MARKER)
+    end = page_text.find(END_MARKER)
     if start != -1 and end != -1 and end >= start:
-        existing_block = readme_text[start : end + len(END_MARKER)]
+        existing_block = page_text[start : end + len(END_MARKER)]
 
     significant: list[str] = []
     if peer_runs:
         significant.extend(peer_comparison_changes(peer_ratios, previous_ratios))
         significant.extend(significant_jspronet_changes(current, existing_block))
 
-    readme_block = render_readme_block(
+    page_block = render_benchmark_block(
         current,
         args.commit,
         args.run_url,
@@ -635,7 +642,7 @@ def main() -> int:
     )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    (args.output_dir / "summary.md").write_text(readme_block + "\n", encoding="utf-8", newline="\n")
+    (args.output_dir / "summary.md").write_text(page_block + "\n", encoding="utf-8", newline="\n")
 
     peer_report_text = ""
     peer_regressions_text = ""
@@ -652,22 +659,22 @@ def main() -> int:
         )
     else:
         print(
-            "No --peer-runs supplied: README.md left unchanged and peer comparison skipped.",
+            f"No --peer-runs supplied: {args.page} left unchanged and peer comparison skipped.",
             file=sys.stderr,
         )
 
     if significant:
-        readme_text = replace_readme_block(readme_text, readme_block)
-        with args.readme.open("w", encoding="utf-8", newline="") as readme_file:
-            readme_file.write(readme_text)
-        print("README.md refreshed: " + "; ".join(significant))
+        page_text = replace_benchmark_block(page_text, page_block)
+        with args.page.open("w", encoding="utf-8", newline="") as page_file:
+            page_file.write(page_text)
+        print(f"{args.page} refreshed: " + "; ".join(significant))
     elif peer_runs:
         print(
             "No significant peer ratio or allocation change since the published block: "
-            "README.md left unchanged."
+            f"{args.page} left unchanged."
         )
     else:
-        print("No peer comparison available: README.md left unchanged.")
+        print(f"No peer comparison available: {args.page} left unchanged.")
 
     (args.output_dir / "regressions.md").write_text(
         peer_regressions_text, encoding="utf-8", newline="\n"

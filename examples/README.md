@@ -30,7 +30,7 @@ cmake --build build --target jspronet_example_rest_api jspronet_example_websocke
 ```
 
 The examples are offline-friendly: pass `-DFETCHCONTENT_SOURCE_DIR_JSON=<path to alx-home/json>`
-(and the other `FETCHCONTENT_SOURCE_DIR_*` overrides listed in the [main README](../README.md#useful-cache-variables))
+(and the other `FETCHCONTENT_SOURCE_DIR_*` overrides listed in the [Build wiki page](https://github.com/alx-home/JSProNet/wiki/Build#cache-variables))
 when you already have the dependencies checked out. When `JSPRONET_CLANG_TIDY` / `JSPRONET_CLANGD`
 are enabled (both default to `ON`), the example translation units go through clang-tidy and clangd
 exactly like the library sources.

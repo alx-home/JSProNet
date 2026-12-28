@@ -122,6 +122,7 @@ pieces a production server needs. See *Migrating from 1.x* below.
 
 ### Changed
 
+- **Documentation moved to the wiki**: the reference documentation now lives in the [JSProNet wiki](https://github.com/alx-home/JSProNet/wiki) (Getting started, Server, HTTP/WebSocket/transport, Clients, Security, Testing and coverage, Build, License). `README.md` is a short showcase of the library with runnable highlights and links to the wiki. The benchmark tables and methodology moved to [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md); the Benchmark workflow now refreshes that page through `scripts/update_benchmark_readme.py --page docs/PERFORMANCE.md` (and gates on the fastest peer per metric: the largest `JSProNet / peer` ratio, at least 20 % and 0.05x away from the published value).
 - `HttpResponse::status_` is a `Status` instead of the status line text. `status_text_` overrides the
   reason phrase, `status_code_` carries a vendor code.
 - `HttpRequest::method_` is a `Method`; the raw token stays in `method_raw_`.
