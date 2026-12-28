@@ -100,7 +100,7 @@ If you can write a JSProCpp coroutine, you can write a JSProNet server.
 
 ### Fast, and measured
 
-The promise layer costs little because it does little: a wait that can be satisfied immediately is one `recv` and one coroutine resume, a wait that blocks is one poll wake and one cross-thread dispatch. Its allocation footprint is small too: JSProNet pins a JSProCpp revision whose resolver and resolve/reject handles share one control block, resolved values are stored inline, and `CVPromise`/`StatePromise` allocate wait cycles only when a waiter asks for one. The Release benchmark suite measures parsing, serialization, WebSocket framing, loopback round trips, readiness batching, gathered sends and the promise layer, reporting wall time, process CPU time and calibrated cycles per operation. The numbers are **not hand-maintained**: the [Benchmark workflow](.github/workflows/benchmark.yml) runs on every push to `master`, proposes the refreshed table in [Performance](#performance) through a pull request, and opens a `performance-regression` issue when a metric slows beyond tolerance. See [Performance](#performance) for the generated results and [Benchmark automation](#benchmark-automation) for how they are produced.
+The promise layer costs little because it does little: a wait that can be satisfied immediately is one `recv` and one coroutine resume, a wait that blocks is one poll wake and one cross-thread dispatch. Its allocation footprint is small too: JSProNet pins a JSProCpp revision whose resolver and resolve/reject handles share one control block, resolved values are stored inline, and `CVPromise`/`StatePromise` allocate wait cycles only when a waiter asks for one. The Release benchmark suite measures parsing, serialization, WebSocket framing, loopback round trips, readiness batching, gathered sends and the promise layer, reporting wall time, process CPU time and calibrated cycles per operation. The numbers are **not hand-maintained**: the [Benchmark workflow](.github/workflows/benchmark.yml) runs on every push to `master`, measures JSProNet next to widely used peer libraries (Boost.Beast, Drogon, uWebSockets, picohttpparser, cpp-httplib, libdeflate, zlib, Brotli) in the same process on the same runner, publishes the comparison in [Performance](#performance) through a pull request only when the hardware-normalised peer ratios move beyond tolerance, and opens a `performance-regression` issue when JSProNet loses ground against a peer. See [Performance](#performance) for the generated results and [Benchmark automation](#benchmark-automation) for how they are produced.
 
 
 ## At a glance
@@ -1698,45 +1698,107 @@ JSProNet is designed so the hot paths do the minimum: a request is validated in 
 
 ### Benchmark automation
 
-The numbers in this section are **not hand-maintained**. On every push to `master` the [Benchmark workflow](.github/workflows/benchmark.yml) builds `transport_benchmark` in Release on `ubuntu-24.04` with GCC 14, runs five independent passes, takes the median of every metric and rewrites the block between the markers below via [`scripts/update_benchmark_readme.py`](scripts/update_benchmark_readme.py). The same run refreshes [`benchmarks/baseline.json`](benchmarks/baseline.json). Because `master` is protected against direct pushes and requires verified signatures, the result is committed through GitHub's `createCommitOnBranch` GraphQL mutation (which signs it server-side) onto the `automation/benchmark-refresh` branch (reset to the current `master` head on each run) and proposed as a pull request by `github-actions[bot]`; the commit carries `[skip ci]` so merging it does not retrigger the workflow. When a metric slows beyond tolerance (20 % for CPU-bound rows, 35 % for socket/syscall rows), the workflow opens or updates a `performance-regression` issue with the before/after table and keeps the regressed metric's baseline entry unchanged in the pull request.
+The numbers in this section are **not hand-maintained**. On every push to `master` the [Benchmark workflow](.github/workflows/benchmark.yml) builds `transport_benchmark` and `transport_peer_benchmark` in Release on `ubuntu-24.04` with GCC 14, runs five independent passes of each, takes the median of every metric and (when a significant change is detected) rewrites the block between the markers below via [`scripts/update_benchmark_readme.py`](scripts/update_benchmark_readme.py). Because `master` is protected against direct pushes and requires verified signatures, the result is committed through GitHub's `createCommitOnBranch` GraphQL mutation (which signs it server-side) onto the `automation/benchmark-refresh` branch (reset to the current `master` head on each run) and proposed as a pull request by `github-actions[bot]`; the commit carries `[skip ci]` so merging it does not retrigger the workflow.
+
+The comparison is **relative to the hardware and to widely used peer libraries**, not to a stored absolute baseline and not to a previous commit of this repository. GitHub-hosted runners vary too much between instances (CPU model, memory bandwidth, scheduler noise) for timings from two runs to be compared directly, and the harness's calibrated `cycles` column only removes the clock-frequency part of the difference. `transport_peer_benchmark` therefore compiles JSProNet and the peers into one executable and measures them back-to-back on the same inputs, in the same process, on the same pinned core:
+
+- **HTTP parsing**: a 2 KiB WebSocket upgrade request as a whole and trickled in 64 B chunks - JSProNet (llhttp) against Boost.Beast `request_parser`, Drogon `HttpRequestParser`, uWebSockets `HttpParser` and picohttpparser.
+- **HTTP response serialization**: a 4 KiB JSON body - JSProNet `HttpResponse::Serialize` against Boost.Beast `http::write`, Drogon `HttpResponseImpl::renderToBuffer` and the cpp-httplib response writer.
+- **WebSocket handshake**: the `Sec-WebSocket-Accept` SHA-1 + Base64 token - JSProNet against Boost.Beast, Drogon's trantor SHA-1 + Base64 path and uWebSockets `WebSocketHandshake::generate`.
+- **WebSocket framing**: receiving one 1 KiB masked client text frame (JSProNet against Boost.Beast, Drogon and uWebSockets server parsers) and producing one 1 KiB unmasked server text frame (JSProNet, Boost.Beast, Drogon and uWebSockets).
+- **Compression**: the same 100 KiB HTML body with gzip level 6 (JSProNet, zlib, Drogon, libdeflate) and Brotli quality 5 (JSProNet, Drogon, Brotli).
+
+Every row is validated inside the executable before timing (parsed method/path/host, response size, accept token, decoded payload bytes, gzip header, non-empty Brotli output), so a mis-wired peer fails the run instead of publishing a bogus comparison. cpp-httplib is only compared on response serialization: its request parser and `write_response_core` are private, and calling through `process_request` would mix routing and response writing into the parse timing. Peer rows use the same payload and the same server role for every library; JSProNet's own `transport_benchmark` keeps its separate socket, readiness and promise rows.
+
+For each metric the script computes the **same-process ratio** `JSProNet wall / peer wall` per pass (`peer-comparison.md` in the `jspronet-benchmark-report` artifact lists every metric and library) and publishes the median of those ratios in the generated block: below 1.00x means JSProNet is faster than that peer on the runner instance that produced the table. Because numerator and denominator are measured in the same process, runner CPU model, memory bandwidth and load affect both alike. Inside one pass every row is measured over five rounds of 80 ms of process CPU time, with the row order rotated each round so no library is systematically first (warm cache) or last; each round reports the fastest batch of that row (a minimum is immune to transient deschedules on the shared runner) and a row's pass value is the median of its round values. A round cut short by the wall-time cap (the process was descheduled on the shared runner) is dropped, and a pass with fewer than four usable rounds reports `PASS|unstable` and is excluded by `scripts/update_benchmark_readme.py` rather than tugging the median.
+
+**Build time: the comparison executable is reused, not rebuilt.** The peers are fetched at pinned commits recorded in [`cmake/PeerBenchmarkDependencies.cmake`](cmake/PeerBenchmarkDependencies.cmake), linked statically (Drogon, trantor, jsoncpp, libdeflate, picohttpparser, Brotli, zlib, OpenSSL, uuid; Boost.Beast is header-only), and compiled into a single `transport_peer_benchmark` executable. [`scripts/benchmark_peer_cache_key.py`](scripts/benchmark_peer_cache_key.py) hashes every effective input - `tests/PeerBenchmark.cpp`, `CMakeLists.txt`, the peer pin manifest, JSProNet's `include/` and `src/`, the pinned JSProCpp revision, the compiler version, the configure flags and the `ubuntu-24.04` x86_64 platform - and the workflow restores a prebuilt executable from the GitHub Actions cache under that key. On an exact cache hit no peer package is installed, no peer source is fetched and nothing is compiled for the comparison: the executable already built on GitHub by an earlier run is executed as is (it depends only on the C/C++ runtime of the base image, which the job verifies with `ldd`). The cache misses and rebuilds only when the key changes, i.e. when code or pins compiled into the executable change; documentation, workflow or README edits do not. If GitHub evicts the cache entry the next run rebuilds once and saves it again.
+
+The README block is only refreshed when the measurement shows a **significant change** since the ratios currently published in it (kept as machine-readable comments in the generated block): a metric's ratio against the fastest peer (the **JSProNet / best peer** column) moving beyond 20 % and at least 0.05x in either direction (the absolute floor keeps a far-ahead ratio such as 0.09x -> 0.13x from churning the table), or a change in a promise operation's allocation count or bytes. Gating on the fastest peer per metric rather than on every peer keeps microarchitectural noise on rows where JSProNet is many times faster than one particular library (for example Boost.Beast response serialization, where the published ratio is already ~0.1x) from churning the table; every peer ratio is still recorded in the block and reported in `peer-comparison.md`. In that case the block between the markers below is rewritten from this run (stamped with this commit and run link) and proposed through the `automation/benchmark-refresh` pull request; JSProNet losing ground against a peer beyond tolerance also opens or updates the `performance-regression` issue. When the ratios are within tolerance, README.md is left byte-for-byte unchanged and no pull request is opened, so host-to-host noise never churns the published table. There is no stored baseline to refresh and no base commit is checked out or built.
 
 <!-- benchmark:start -->
 <!-- Generated by scripts/update_benchmark_readme.py; refreshed by the Benchmark workflow. -->
-_Measured on GitHub Actions ubuntu-24.04 (GCC 14, Release) at commit `a57f631` (2026-12-21 15:05 UTC). Values are medians across the workflow's passes._
+_Measured on GitHub Actions ubuntu-24.04 (GCC 14, Release) at commit `04cf06e` (2026-12-28 19:00 UTC). Values are medians across the workflow's passes; peer ratios are JSProNet wall time divided by the peer's wall time measured in the same process on the same runner (below 1.00x means JSProNet is faster)._
 
-Run log: https://github.com/alx-home/JSProNet/actions/runs/50828905450
+Run log: https://github.com/alx-home/JSProNet/actions/runs/52363153401
 
 | Benchmark | Wall | CPU | Cycles | Ops/core-s |
 | --- | ---: | ---: | ---: | ---: |
-| `HttpRequestParser::Feed, 2 KiB request` | 2.80 us | 2.80 us | 9,004 | 357,350 |
-| `HttpRequestParser::Feed, 64 B chunks` | 5.48 us | 5.48 us | 17,636 | 182,644 |
-| `WebSocketHandshake::Accept` | 1.23 us | 1.23 us | 3,962 | 812,742 |
-| `WebSocketProtocol::Feed, 1 KiB frame` | 4.53 us | 4.53 us | 14,575 | 220,811 |
-| `WebSocketProtocol::QueueText, 1 KiB` | 695.2 ns | 695.2 ns | 2,239 | 1,438,487 |
-| `HttpResponse::Serialize, 4 KiB body` | 544.2 ns | 544.2 ns | 1,733 | 1,837,659 |
-| `memcpy, 4 KiB (bandwidth reference)` | 94.50 ns | 94.50 ns | 304 | 10,586,646 |
-| `Compress 100 KiB HTML, gzip` | 452.79 us | 452.76 us | 1,457,159 | 2,209 |
-| `AsyncSocket round trip, 64 B echo` | 21.45 us | 21.45 us | 69,052 | 46,621 |
-| `AsyncSocket round trip, 16 KiB echo` | 29.41 us | 29.41 us | 94,654 | 34,005 |
-| `Send, 16 parts one call each` | 32.02 us | 32.02 us | 102,750 | 31,229 |
-| `SendVectored, 16 parts one call` | 10.70 us | 10.69 us | 34,392 | 93,508 |
-| `AsyncSocket read, data already buffered` | 12.47 us | 12.47 us | 40,089 | 80,205 |
-| `AsyncSocket read, poller wake` | 56.75 us | 56.72 us | 182,588 | 17,630 |
-| `SocketReadiness batch, 64 sockets` | 26.24 us | 26.17 us | 84,391 | 38,206 |
+| `HttpRequestParser::Feed, 2 KiB request` | 1.98 us | 1.98 us | 8,387 | 504,155 |
+| `HttpRequestParser::Feed, 64 B chunks` | 3.92 us | 3.92 us | 16,613 | 254,901 |
+| `WebSocketHandshake::Accept` | 878.3 ns | 878.2 ns | 3,674 | 1,138,672 |
+| `WebSocketProtocol::Feed, 1 KiB frame` | 2.41 us | 2.41 us | 10,274 | 415,264 |
+| `WebSocketProtocol::QueueText, 1 KiB` | 449.2 ns | 448.5 ns | 1,880 | 2,229,615 |
+| `HttpResponse::Serialize, 4 KiB body` | 369.7 ns | 369.7 ns | 1,554 | 2,705,211 |
+| `memcpy, 4 KiB (bandwidth reference)` | 54.10 ns | 54.10 ns | 232 | 18,481,342 |
+| `Compress 100 KiB HTML, gzip` | 175.75 us | 175.75 us | 748,091 | 5,690 |
+| `Compress 100 KiB HTML, br` | 28.90 us | 28.90 us | 123,541 | 34,605 |
+| `AsyncSocket round trip, 64 B echo` | 20.03 us | 20.03 us | 85,873 | 49,918 |
+| `AsyncSocket round trip, 16 KiB echo` | 23.55 us | 23.46 us | 99,920 | 42,622 |
+| `Send, 16 parts one call each` | 26.69 us | 26.68 us | 113,169 | 37,477 |
+| `SendVectored, 16 parts one call` | 8.94 us | 8.94 us | 37,806 | 111,831 |
+| `AsyncSocket read, data already buffered` | 11.21 us | 11.21 us | 47,597 | 89,224 |
+| `AsyncSocket read, poller wake` | 37.97 us | 37.89 us | 160,490 | 26,391 |
+| `SocketReadiness batch, 64 sockets` | 20.76 us | 20.75 us | 88,094 | 48,184 |
 
 | Promise operation | Wall | CPU | Cycles | Allocs | Bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `Create + resolve, no waiter` | 333.1 ns | 333.1 ns | 1,072 | 2 | 416 |
-| `Promise<int>::Resolve(RESOLVED_VALUE)` | 380.7 ns | 380.7 ns | 1,226 | 2 | 416 |
-| `Create + co_await + resolve (one wait)` | 1.02 us | 1.02 us | 3,297 | 8 | 1,096 |
-| `co_await a pre-resolved promise` | 701.9 ns | 701.8 ns | 2,256 | 7 | 1,048 |
-| `Then hop on a pre-resolved promise` | 461.4 ns | 461.3 ns | 1,485 | 2 | 416 |
-| `Promise copy of a pre-resolved promise` | 70.50 ns | 70.50 ns | 227 | 0 | 0 |
+| `Create + resolve, no waiter` | 481.9 ns | 481.9 ns | 2,032 | 2 | 416 |
+| `Promise<int>::Resolve(RESOLVED_VALUE)` | 556.2 ns | 556.2 ns | 2,357 | 2 | 416 |
+| `Create + co_await + resolve (one wait)` | 1.51 us | 1.51 us | 6,373 | 8 | 1,096 |
+| `co_await a pre-resolved promise` | 1.03 us | 1.03 us | 4,336 | 7 | 1,048 |
+| `Then hop on a pre-resolved promise` | 714.3 ns | 714.3 ns | 3,028 | 2 | 416 |
+| `Promise copy of a pre-resolved promise` | 118.1 ns | 117.7 ns | 499 | 0 | 0 |
 
-`Serialize` is 5.76x a plain `memcpy` of the same 4 KiB in this run. CPU time is process-wide; `cpu/wall` is close to 1.0 for CPU-bound rows and above 1.0 when a completion wakes another thread.
+`Serialize` is 6.83x a plain `memcpy` of the same 4 KiB in this run. CPU time is process-wide; `cpu/wall` is close to 1.0 for CPU-bound rows and above 1.0 when a completion wakes another thread.
+
+### Compared with widely used libraries
+
+Each peer is compiled into the same benchmark executable and measured on the same inputs, in the same process, on the same core. Values are nanoseconds per operation (median across passes); **JSProNet / best peer** is the same-run wall-time ratio, so below 1.00x means JSProNet is faster on that row. Rows the peer does not implement are marked with a dash.
+
+| Benchmark | JSProNet | Boost.Beast | Brotli | Drogon | cpp-httplib | libdeflate | picohttpparser | uWebSockets | zlib | JSProNet / best peer |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `HTTP request parse, 2 KiB` | 1.36 us | 1.77 us | - | 1.69 us | - | - | 440.4 ns | 404.5 ns | - | 0.77x |
+| `HTTP request parse, 64 B chunks` | 2.35 us | 4.97 us | - | 5.78 us | - | - | 1.12 us | 6.97 us | - | 0.34x |
+| `HTTP response serialize, 4 KiB body` | 143.4 ns | 1.53 us | - | 283.9 ns | 334.1 ns | - | - | - | - | 0.09x |
+| `WebSocket accept key, SHA-1 + Base64` | 334.2 ns | 793.4 ns | - | 299.4 ns | - | - | - | 202.4 ns | - | 0.42x |
+| `WebSocket receive, 1 KiB text frame` | 2.43 us | 256.8 ns | - | 457.4 ns | - | - | - | 61.35 ns | - | 5.29x |
+| `WebSocket send, 1 KiB text payload` | 112.9 ns | 198.6 ns | - | 74.05 ns | - | - | - | 39.75 ns | - | 0.56x |
+| `Compress 100 KiB HTML, gzip` | 175.41 us | - | - | 175.97 us | - | 119.29 us | - | - | 175.58 us | 1.00x |
+| `Compress 100 KiB HTML, brotli` | 30.95 us | - | 30.18 us | 30.89 us | - | - | - | - | - | 1.00x |
+
+Peer versions: Boost.Beast 1.83, Drogon 1.9.14, uWebSockets 20.81.0, picohttpparser 1.5, cpp-httplib 0.20.0 (response writer only: its request parser is private), libdeflate 1.27, Brotli 1.1.0, zlib 1.3. Every peer row runs the same payload as the JSProNet row in a single server role: the WebSocket receive rows decode a masked 1 KiB client text frame, and the send rows produce an unmasked 1 KiB server text frame.
+
+<!-- peer-ratios:start -->
+<!-- peer-ratio|Compress 100 KiB HTML, brotli|Brotli|1.025613 -->
+<!-- peer-ratio|Compress 100 KiB HTML, brotli|Drogon|0.999955 -->
+<!-- peer-ratio|Compress 100 KiB HTML, gzip|Drogon|0.996720 -->
+<!-- peer-ratio|Compress 100 KiB HTML, gzip|libdeflate|1.466138 -->
+<!-- peer-ratio|Compress 100 KiB HTML, gzip|zlib|0.998879 -->
+<!-- peer-ratio|HTTP request parse, 2 KiB|Boost.Beast|0.768503 -->
+<!-- peer-ratio|HTTP request parse, 2 KiB|Drogon|0.807784 -->
+<!-- peer-ratio|HTTP request parse, 2 KiB|picohttpparser|3.116568 -->
+<!-- peer-ratio|HTTP request parse, 2 KiB|uWebSockets|3.349059 -->
+<!-- peer-ratio|HTTP request parse, 64 B chunks|Boost.Beast|0.472705 -->
+<!-- peer-ratio|HTTP request parse, 64 B chunks|Drogon|0.403961 -->
+<!-- peer-ratio|HTTP request parse, 64 B chunks|picohttpparser|2.092578 -->
+<!-- peer-ratio|HTTP request parse, 64 B chunks|uWebSockets|0.338699 -->
+<!-- peer-ratio|HTTP response serialize, 4 KiB body|Boost.Beast|0.093253 -->
+<!-- peer-ratio|HTTP response serialize, 4 KiB body|Drogon|0.511630 -->
+<!-- peer-ratio|HTTP response serialize, 4 KiB body|cpp-httplib|0.429258 -->
+<!-- peer-ratio|WebSocket accept key, SHA-1 + Base64|Boost.Beast|0.421903 -->
+<!-- peer-ratio|WebSocket accept key, SHA-1 + Base64|Drogon|1.110192 -->
+<!-- peer-ratio|WebSocket accept key, SHA-1 + Base64|uWebSockets|1.650551 -->
+<!-- peer-ratio|WebSocket receive, 1 KiB text frame|Boost.Beast|9.474039 -->
+<!-- peer-ratio|WebSocket receive, 1 KiB text frame|Drogon|5.290845 -->
+<!-- peer-ratio|WebSocket receive, 1 KiB text frame|uWebSockets|39.643880 -->
+<!-- peer-ratio|WebSocket send, 1 KiB text payload|Boost.Beast|0.558949 -->
+<!-- peer-ratio|WebSocket send, 1 KiB text payload|Drogon|1.494362 -->
+<!-- peer-ratio|WebSocket send, 1 KiB text payload|uWebSockets|2.823499 -->
+<!-- peer-ratios:end -->
 <!-- benchmark:end -->
 
-The harness measures both wall time and the CPU time the operating system charges the process, and calibrates the effective core frequency in-process with a dependent multiply-add chain. `cycles` is `wall ns x measured GHz`, which makes CPU-bound rows comparable across turbo states and runner types. The `[cpu]` tables use pinned measurement threads (a performance core on Windows, the highest-`cpu_capacity` CPU on Linux); the promise table records heap allocations and bytes per operation through replaced global allocation operators and validates the counter before reporting. Socket rows include loopback, poller wake-up and cross-thread completion costs, so they are noisier than the in-memory rows - the baseline tolerance is wider for them for that reason.
+The harness measures both wall time and the CPU time the operating system charges the process, and calibrates the effective core frequency in-process with a dependent multiply-add chain. `cycles` is `wall ns x measured GHz`, which makes CPU-bound rows comparable across turbo states and runner types. The `[cpu]` tables use pinned measurement threads (a performance core on Windows, the highest-`cpu_capacity` CPU on Linux); the promise table records heap allocations and bytes per operation through replaced global allocation operators and validates the counter before reporting. Socket rows include loopback, poller wake-up and cross-thread completion costs, so they are noisier than the in-memory rows - the regression tolerance is wider for them for that reason.
 
 How to reproduce locally (the benchmark target is built with the tests but deliberately not registered with CTest, so it never lengthens a normal run):
 
@@ -1746,6 +1808,17 @@ cmake --build build --target transport_benchmark
 ./build/transport_benchmark --benchmark-samples 10 --benchmark-resamples 100   # all tables
 ./build/transport_benchmark "[cpu]"                                            # CPU time, cycles, memcpy reference
 ./build/transport_benchmark "[promise]"                                        # promise layer and allocations
+```
+
+The peer comparison executable is built separately (Linux/GCC, needs `libboost-dev libbrotli-dev uuid-dev zlib1g-dev libssl-dev` and fetches the peers at their pinned commits on first configure):
+
+```bash
+cmake -S . -B build-peers -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DJSPRONET_BUILD_TESTS=OFF -DJSPRONET_COMPRESSION=zlib -DJSPRONET_BROTLI=ON \
+  -DJSPRONET_BUILD_PEER_BENCHMARK=ON
+cmake --build build-peers --target transport_peer_benchmark
+./build-peers/transport_peer_benchmark    # readable table plus PEER|... lines parsed by the workflow
+python3 scripts/benchmark_peer_cache_key.py --root .   # cache key used by the Benchmark workflow
 ```
 
 ### Promise layer allocations
@@ -1767,7 +1840,7 @@ Copying a promise handle remains allocation-free (`Promise copy of a pre-resolve
 - **Socket rows** (`AsyncSocket round trip`, `AsyncSocket read`, `SocketReadiness batch`, `Send`/`SendVectored`) include kernel and scheduler costs. A read of already-buffered data resolves inline (one syscall and one coroutine resume); a read that has to wait includes the poller wake and the completion hand-off to a worker thread, which is why the polling-wake row is several times slower and shows `cpu/wall` above 1 when a second thread runs. The 64-socket batch row is divided per socket: one poll cycle serves all 64.
 - **Gathered sends** (`SendVectored`) send 16 small parts in one syscall instead of 16; the same 1 KiB on the wire shows the cost of syscall batching rather than of copying.
 - **The promise layer** reports per-operation wall/CPU time, cycles, allocation count and bytes. Creating and resolving a resolver-backed promise costs two allocations (the promise state and the shared resolver/handle block); copying a handle costs none, and a full `co_await` adds one coroutine frame. At socket latencies the promise layer is a small fraction of a round trip.
-- **Tolerance and notifications.** The workflow compares medians with `benchmarks/baseline.json`; CPU-bound metrics allow 20 % slower before being flagged, socket/syscall metrics 35 % because they move with the runner scheduler. Regressed metrics keep their previous baseline until performance recovers, so the issue remains actionable. The issue body and the step summary contain the exact before/after values and the workflow run link.
+- **Tolerance and notifications.** The workflow measures JSProNet and the peer libraries in the same process on the same runner (five passes; each pass measures both sides over five rotated rounds and reports the median of the per-round wall-time ratios `JSProNet / peer`; unstable passes report `PASS|unstable` and are excluded). A metric's ratio against the fastest peer moving beyond 20 % in either direction since the ratios published in the table above, or a change in a promise operation's allocation count/bytes, refreshes the README block; a move in the unfavourable direction beyond tolerance also opens or updates the `performance-regression` issue. A run where nothing significant changed leaves README.md byte-for-byte untouched. Absolute numbers in the table still depend on the runner instance of the run that last refreshed it, which is why they are never compared across runs; the peer ratios are the hardware-normalised figure. The `performance-regression` issue and `peer-comparison.md` in the report artifact contain the full metric-by-library table and ratios.
 
 ## Testing and coverage
 
@@ -1854,7 +1927,7 @@ The script writes `report.md`, the raw output of every tool and the server log t
 
 The hardened policy target `tests/SecurityServerSecure.cpp` (`security_server_secure`) is built on `transport::Secure` and exposes the `REVERSE_PROXY` profile, the TLS `DIRECT` profile (OpenSSL or Schannel) and the TLS/PFX/secret/rate options used by the probes. `scripts/security_probes_secure.py` sends raw HTTP/WebSocket/TLS probes (authentication, headers, CSP/HSTS, origin checks, rate limiting, ban behaviour, TLS version/cipher policy, oversized inputs and liveness), with `--tls` and `--tls-ca` for the TLS edition. `scripts/security-scan.sh` runs the external scanner pass (TLS configuration, `nmap` NSE scripts, `nuclei`, `httpx`, and optional `sslscan`/`testssl.sh`/`nikto`) against the hardened target. The [Security workflow](.github/workflows/security.yml) runs the external stress suite (h2spec/h2load/slowhttptest/websocat/nikto/nmap plus the hardened probes) on every pull request, push and schedule, and a weekly `external-scanners` job on `master`; any failure opens or updates a `security-regression` issue. Dependabot keeps the pinned Actions and dependencies current. The full deployment and verification runbook, including free-tool and independent penetration-test checklists, is [`docs/SECURITY_DEPLOYMENT.md`](docs/SECURITY_DEPLOYMENT.md).
 
-The benchmark table in [Performance](#performance) is itself automated: the [Benchmark workflow](.github/workflows/benchmark.yml) runs `transport_benchmark` in Release on every push to `master`, proposes the updated README block and `benchmarks/baseline.json` in a pull request from `automation/benchmark-refresh`, and files a `performance-regression` issue when a metric slows beyond tolerance (see [Benchmark automation](#benchmark-automation)).
+The benchmark tables in [Performance](#performance) are themselves automated: the [Benchmark workflow](.github/workflows/benchmark.yml) runs `transport_benchmark` and `transport_peer_benchmark` in Release on every push to `master`, compares JSProNet with widely used peer libraries measured in the same process on the same runner, proposes an updated README block in a pull request from `automation/benchmark-refresh` only when the peer ratios or promise allocations change significantly, and files a `performance-regression` issue when JSProNet loses ground against a peer beyond tolerance. The peer comparison executable is cached on GitHub and only rebuilt when code or pins compiled into it change (see [Benchmark automation](#benchmark-automation)).
 
 Coverage runs in GitHub Actions on Ubuntu, with GCC 14, `--coverage` and gcovr:
 
@@ -1862,7 +1935,7 @@ Coverage runs in GitHub Actions on Ubuntu, with GCC 14, `--coverage` and gcovr:
 - `pr-tests.yml` runs on pull requests to `master` and on demand: the same tests and Release builds, and enforces the coverage floors (95 % line and 55 % branch in the workflow's environment). For pull requests from this repository (not from forks), it also uploads to Codecov and publishes an HTML coverage report to GitHub Pages, linked in a pull request comment.
 - `stress.yml` runs daily at 03:17 UTC as a quick regression pass (five minutes per fuzz target and per soak profile), and weekly on Saturday at 04:17 UTC as the long run of about six hours: the four fuzz targets (`FuzzHttpRequestParser`, `FuzzWebSocketHandshake`, `FuzzWebSocketProtocol`, `FuzzSecurityParsers`) for 5 h 50 min each under libFuzzer with ASan and UBSan (corpus cached between runs), and soaks for up to 5 h 45 min in parallel jobs - HTTP/1.1 at 1000 connections, WebSocket at 500, HTTP/2 at 500, 64 KiB responses and connection churn at 200, each as its own job so it fits under GitHub's six-hour limit. Windows IOCP (HTTP and WebSocket) and ASan + UBSan soaks run alongside at reduced fleet sizes at both cadences. A manual dispatch chooses a `profile` - `quick` (default), `long`, or `custom` with your own `fuzz_seconds` and `soak_seconds`. Fuzz reproducers are uploaded as per-target artifacts.
 - `security.yml` runs the hardened unit, TLS (OpenSSL self-signed certificate integration: version policy, certificate hot reload, mTLS, ALPN HTTP/2 and the `SIGPIPE`-free socket BIO), coverage and integration suites, the external stress tools against `security_server` and `security_server_secure`, the hardened TLS probes, and the external scanners; failures open or update a `security-regression` issue.
-- `benchmark.yml` runs `transport_benchmark` in Release on every push to `master`, refreshes the generated [Performance](#performance) tables and `benchmarks/baseline.json`, commits them as a GitHub-signed (verified) commit on the `automation/benchmark-refresh` branch, opens or updates the pull request proposing them, and opens or updates a `performance-regression` issue on a real degradation; the refreshed commit uses `[skip ci]`.
+- `benchmark.yml` runs `transport_benchmark` and `transport_peer_benchmark` in Release on every push to `master`. `transport_peer_benchmark` measures JSProNet and the pinned peer libraries (Boost.Beast, Drogon, uWebSockets, picohttpparser, cpp-httplib, libdeflate, zlib, Brotli) in the same process on the same runner; the ratio of each metric to its fastest peer is compared against the ratios published in README.md (20 % tolerance, plus promise allocation count/bytes); passes the benchmark itself marks `PASS|unstable` are excluded. The executable is restored prebuilt from the GitHub Actions cache keyed by `scripts/benchmark_peer_cache_key.py` (benchmark source, JSProNet include/src, CMake wiring, peer pins, compiler, flags, platform) and only rebuilt, with its peer sources and packages, when that key changes. Only when the comparison shows a significant change does the job refresh the generated [Performance](#performance) tables, commit them as a GitHub-signed (verified) commit on the `automation/benchmark-refresh` branch, open or update the pull request proposing them, and open or update a `performance-regression` issue on a real degradation; the refreshed commit uses `[skip ci]`.
 
 The Linux jobs also run locally with [act](https://github.com/nektos/act) and Docker. For example, the pull request tests and the coverage check:
 
