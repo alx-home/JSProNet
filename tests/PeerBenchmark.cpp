@@ -82,6 +82,7 @@ SOFTWARE.
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -252,9 +253,11 @@ double Median(std::vector<double> values) {
 }
 
 // Times one row in batches. Batches grow until `budget` of process CPU time was consumed, the
-// wall-time cap is hit, or enough batches have been collected. Unlike a min or max estimator,
-// the per-iteration mean of all iterations never depends on a single fast or slow batch, so the
-// median over rounds is stable while remaining unbiased.
+// wall-time cap is hit, or enough batches have been collected. The per-iteration wall time of a
+// round is the minimum over its batches rather than the mean of all iterations: on a shared
+// runner the mean absorbs every transient deschedule, while the fastest batch shows the cost of
+// the operation on this CPU. Mediating those per-round minimums across rotated rounds keeps the
+// estimate stable and unbiased between libraries measured in the same process.
 CpuTiming MeasureCpu(std::function<void()> const& body, std::chrono::nanoseconds budget) {
    constexpr auto MAXIMUM_WALL = 8s;
 
@@ -267,6 +270,7 @@ CpuTiming MeasureCpu(std::function<void()> const& body, std::chrono::nanoseconds
    auto const  process_at_start = ProcessCpuTime();
    int         batch_size       = MEASURE_INITIAL_BATCH;
    double      last_batch_ns    = 0.0;
+   double      fastest_batch_ns = std::numeric_limits<double>::max();
    for (;;) {
       auto const batch_start = std::chrono::steady_clock::now();
       for (int i = 0; i < batch_size; ++i) {
@@ -280,6 +284,7 @@ CpuTiming MeasureCpu(std::function<void()> const& body, std::chrono::nanoseconds
           .count()
       );
       ++batches;
+      fastest_batch_ns = std::min(fastest_batch_ns, last_batch_ns / static_cast<double>(batch_size));
 
       auto const cpu_elapsed  = ProcessCpuTime() - process_at_start;
       auto const wall_elapsed = std::chrono::steady_clock::now() - start;
@@ -294,15 +299,13 @@ CpuTiming MeasureCpu(std::function<void()> const& body, std::chrono::nanoseconds
          batch_size = std::min(batch_size * 2, 16384);
       }
    }
-   auto const wall_ns  = static_cast<double>(
-     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
-       .count()
-   );
    auto const cpu_ns   = static_cast<double>((ProcessCpuTime() - process_at_start).count());
    timing.iterations   = iterations;
    timing.batches      = static_cast<std::size_t>(batches);
-   timing.wall_ns_per_iteration = wall_ns / static_cast<double>(iterations);
-   timing.cpu_ns_per_iteration  = cpu_ns / static_cast<double>(iterations);
+   timing.wall_ns_per_iteration = fastest_batch_ns;
+   // CPU time is not charged while the thread is descheduled, so the mean over all iterations is
+   // already robust and is kept alongside the minimum wall time.
+   timing.cpu_ns_per_iteration = cpu_ns / static_cast<double>(iterations);
    timing.cycles       = timing.wall_ns_per_iteration * ghz;
    // A negative last-batch duration marks a round cut short by the wall-time cap.
    timing.valid = last_batch_ns >= 0.0;
@@ -311,7 +314,8 @@ CpuTiming MeasureCpu(std::function<void()> const& body, std::chrono::nanoseconds
 
 // Measurement plan: every row is measured in PEER_ROUNDS rounds; within a round the rows are
 // visited in a rotated order (round r starts at row r mod N) so no library is systematically first
-// (warm cache) or last (cold cache). Each row's value is the median of its per-round means. A
+// (warm cache) or last (cold cache). Each row's value is the median of its per-round minimum
+// batch times. A
 // round that hit the wall-time cap instead of the CPU budget (the process was descheduled, e.g.
 // by a noisy neighbour on a shared runner) is dropped; a pass keeps its rounds only when at least
 // PEER_MINIMUM_KEPT_ROUNDS of PEER_ROUNDS survived, otherwise it reports PASS|unstable and the

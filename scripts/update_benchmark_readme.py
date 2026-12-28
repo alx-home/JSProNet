@@ -12,7 +12,8 @@ or `PASS|unstable` line. A pass whose rounds were mostly cut short by the wall-t
 ignored. This script parses those lines, takes the median per (metric, library) across passes,
 computes the hardware-normalised ratio `JSProNet wall / peer wall` for every metric and renders
 the peer comparison into the block between `<!-- benchmark:start -->` and `<!-- benchmark:end -->`
-in README.md.
+in README.md. Each `wall_ns` is already the median of the row's per-round minimum batch times
+reported by the executable; this script takes the median of those across passes.
 
 The comparison is relative to the hardware: both sides run interleaved in one process, so CPU
 model, memory bandwidth and load affect them alike. README.md is only rewritten when a peer
