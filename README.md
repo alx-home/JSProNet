@@ -96,7 +96,7 @@ That is the whole server: HTTP and WebSocket on one port, a worker pool, keep-al
 | **Native TLS** | OpenSSL engines on Linux and Windows, Schannel engines on Windows; ALPN, certificate hot reload, configurable TLS versions, and mutual TLS / cipher policy on OpenSSL. |
 | **Lean by design** | [llhttp](https://github.com/nodejs/llhttp), [wslay](https://github.com/tatsuhiro-t/wslay) and [JSProCpp](https://github.com/alx-home/JSProCpp) do the heavy lifting. TLS, Brotli, compression and HTTP/2 are optional pieces, linked only when enabled. |
 | **Production plumbing included** | Routing (`/users/:id`, wildcards), streaming request bodies, cookies and sessions, gzip/Brotli, static files with SPA fallback, rotating access logs, PROXY protocol, metrics, `503` shedding and graceful drain. |
-| **Obsessive testing** | CI enforces 95 % line / 55 % branch coverage floors, runs libFuzzer targets and multi-hour soak tests (1000 HTTP/1.1 connections, WebSockets, HTTP/2, churn), and drives external scanners - `h2spec` passes 145 of 146 cases, the last one by deliberate design. |
+| **Obsessive testing** | CI enforces 95 % line / 85 % branch coverage floors, runs libFuzzer targets and multi-hour soak tests (1000 HTTP/1.1 connections, WebSockets, HTTP/2, churn), and drives external scanners - `h2spec` passes 145 of 146 cases, the last one by deliberate design. |
 
 ## Security in one call
 

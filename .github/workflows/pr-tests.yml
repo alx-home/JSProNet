@@ -27,7 +27,7 @@ env:
   # gcc-14; the gap is deliberately held so a small refactor does not fail the build, while a
   # genuine regression - a new untested source file - does.
   COVERAGE_LINE_MIN: "95"
-  COVERAGE_BRANCH_MIN: "55"
+  COVERAGE_BRANCH_MIN: "85"
 
 jobs:
   jspronet-tests:
