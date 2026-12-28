@@ -390,6 +390,7 @@ public:
 
       cycle.descriptors_.push_back({.fd = wake_socket, .events = POLLIN, .revents = 0});
       auto nearest = std::chrono::steady_clock::time_point::max();
+
       for (auto const& [id, waiter] : pending_) {
          cycle.descriptors_.push_back(
            {.fd = waiter.socket_,
@@ -398,6 +399,7 @@ public:
             .revents = 0}
          );
          cycle.ids_.push_back(id);
+
          if (waiter.deadline_ != std::chrono::steady_clock::time_point{}) {
             nearest = std::min(nearest, waiter.deadline_);
          }
@@ -755,6 +757,7 @@ public:
    void Start() noexcept(false) {
       thread_ = std::thread([self = shared_from_this()] {
          NamePollerThread();
+
          self->registry_.MarkReactor();
          self->Run();
          self->registry_.MarkExited();
