@@ -1,10 +1,26 @@
 name: Benchmark
 
-# Measures the Release `transport_benchmark` on every push to `master`, refreshes the generated
-# benchmark tables in README.md and `benchmarks/baseline.json`, proposes the result as a pull
-# request (master is protected against direct pushes), and opens or updates a
-# `performance-regression` issue when a metric degrades beyond the tolerance defined in
-# `scripts/update_benchmark_readme.py`.
+# Measures Release `transport_benchmark` on every push to `master` and compares JSProNet with
+# widely used peer libraries (Boost.Beast, Drogon, uWebSockets, picohttpparser, cpp-httplib,
+# libdeflate, zlib, Brotli) through `transport_peer_benchmark`.
+#
+# The comparison is relative to the hardware: JSProNet and every peer are compiled into one
+# executable and measured in the same process on the same core, so runner CPU model, memory
+# bandwidth and load affect both sides alike. The peer ratio (`JSProNet wall / peer wall`) is the
+# regression signal; absolute timings are never compared across runner instances.
+#
+# Build time: `transport_peer_benchmark` links its peers statically. A cache key computed from the
+# effective inputs (benchmark source, JSProNet include/src, CMake wiring and peer pins, toolchain)
+# selects a prebuilt executable saved by an earlier run. On an exact cache hit the job does not
+# install peer build packages, does not fetch any peer source and does not compile anything for the
+# comparison: it runs the executable already built on GitHub. It is rebuilt only when that key
+# changes, i.e. when code compiled into it changes.
+#
+# README.md is only rewritten (and the signed refresh pull request only opened/updated) when the
+# peer-relative ratios move beyond tolerance compared with the ratios currently published in the
+# README block, or a promise operation's allocation count/bytes changes. The commit is created
+# through GitHub's `createCommitOnBranch` mutation (signed and verified by GitHub) on
+# `automation/benchmark-refresh` with `[skip ci]`; the job opens or updates the pull request.
 on:
   push:
     branches:
@@ -25,7 +41,7 @@ jobs:
     # issues.
     if: ${{ github.repository == 'alx-home/JSProNet' && github.actor != 'github-actions[bot]' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: write
       issues: write
@@ -39,16 +55,53 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
 
-      - name: Install build tools
+      - name: Compute peer benchmark cache key
+        id: peer_cache
+        run: |
+          set -euo pipefail
+          mkdir -p benchmark-output
+          python3 scripts/benchmark_peer_cache_key.py --root . \
+            --metadata "$RUNNER_TEMP/peer-cache-metadata.json" \
+            | tee "$RUNNER_TEMP/peer-cache-key.txt"
+          key="$(sed -n 's/^key=//p' "$RUNNER_TEMP/peer-cache-key.txt")"
+          if [ -z "$key" ]; then
+            echo "::error::Unable to compute the peer benchmark cache key."
+            exit 1
+          fi
+          echo "key=${key}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Peer comparison executable"
+            echo ""
+            echo "- Cache key: \`${key}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Restore prebuilt peer benchmark executable
+        id: peer_binary
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/jspronet-peer-binary
+          key: ${{ steps.peer_cache.outputs.key }}
+          fail-on-cache-miss: false
+
+      - name: Install JSProNet benchmark tools
         run: |
           set -euo pipefail
           sudo apt-get update -o Acquire::Retries=3 || echo "::warning::apt-get update failed (a configured repository is unavailable)"
           sudo apt-get install -y cmake ninja-build gcc-14 g++-14 libssl-dev zlib1g-dev python3
 
-      - name: Configure Release
+      - name: Install peer comparison build dependencies
+        if: ${{ steps.peer_binary.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          # Only needed to build the comparison executable. On an exact cache hit this step is
+          # skipped: no peer package is pulled, no peer source is fetched, nothing is compiled for
+          # the comparison, and the executable built on GitHub by the earlier run is used as is.
+          sudo apt-get install -y libboost-dev libbrotli-dev uuid-dev
+
+      - name: Build JSProNet benchmark
         run: |
           set -euo pipefail
           cmake -S . -B build-benchmark -G Ninja \
@@ -57,45 +110,158 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DJSPRONET_BUILD_TESTS=ON \
             -DJSPRONET_COMPRESSION=zlib \
+            -DJSPRONET_BROTLI=ON \
+            -DJSPRONET_CLANG_TIDY=OFF \
+            -DJSPRONET_CLANGD=OFF \
             -DJSPROCPP_BUILD_TESTS=OFF
-
-      - name: Build benchmark
-        run: |
-          set -euo pipefail
           cmake --build build-benchmark --target transport_benchmark --parallel "$(nproc)"
 
-      - name: Run benchmark
+      - name: Build peer comparison executable
+        if: ${{ steps.peer_binary.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          # Only runs on a cache miss, i.e. when the key over tests/PeerBenchmark.cpp, JSProNet
+          # include/src, CMake wiring and peer pins changed. The peers are fetched at pinned
+          # commits and linked statically into the single executable.
+          cmake -S . -B build-peers -G Ninja \
+            -DCMAKE_C_COMPILER=gcc-14 \
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DJSPRONET_BUILD_TESTS=OFF \
+            -DJSPRONET_COMPRESSION=zlib \
+            -DJSPRONET_BROTLI=ON \
+            -DJSPRONET_BUILD_PEER_BENCHMARK=ON \
+            -DJSPRONET_CLANG_TIDY=OFF \
+            -DJSPRONET_CLANGD=OFF \
+            -DJSPROCPP_BUILD_TESTS=OFF
+          cmake --build build-peers --target transport_peer_benchmark --parallel "$(nproc)"
+          mkdir -p "$RUNNER_TEMP/jspronet-peer-binary"
+          cp build-peers/transport_peer_benchmark "$RUNNER_TEMP/jspronet-peer-binary/transport_peer_benchmark"
+          chmod +x "$RUNNER_TEMP/jspronet-peer-binary/transport_peer_benchmark"
+
+      - name: Verify peer benchmark executable dependencies
+        run: |
+          set -euo pipefail
+          binary="$RUNNER_TEMP/jspronet-peer-binary/transport_peer_benchmark"
+          chmod +x "${binary}"
+          echo "Restored/built peer executable: ${binary} (cache hit: ${{ steps.peer_binary.outputs.cache-hit == 'true' }})"
+          # The cached executable must be self-contained: only the C/C++ runtime of the base image
+          # is expected. A peer shared library dependency means a static link was lost and the
+          # cached binary would fail on a stock runner.
+          ldd "${binary}"
+          unexpected="$(ldd "${binary}" | awk '/=>/ {print $1}' | grep -Ev '^(libstdc\+\+\.so\.6|libm\.so\.6|libgcc_s\.so\.1|libc\.so\.6|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1)$' || true)"
+          if [ -n "${unexpected}" ]; then
+            echo "::error::Peer benchmark executable depends on unexpected shared libraries: ${unexpected}"
+            exit 1
+          fi
+
+      - name: Record peer benchmark build metadata
+        if: ${{ steps.peer_binary.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          # Kept next to the executable (and copied to the report artifact) for auditing which key
+          # and toolchain produced the cached binary. Written after the dependency check so a broken
+          # build is never cached or described as valid.
+          binary="$RUNNER_TEMP/jspronet-peer-binary/transport_peer_benchmark"
+          metadata="$RUNNER_TEMP/peer-cache-metadata.json"
+          python3 - "$metadata" "$binary" <<'PY'
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+
+          metadata_path = Path(sys.argv[1])
+          binary = Path(sys.argv[2])
+          data = {}
+          if metadata_path.exists():
+              try:
+                  data = json.loads(metadata_path.read_text(encoding="utf-8"))
+              except ValueError:
+                  data = {}
+          data["executable"] = "transport_peer_benchmark"
+          data["sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+          data["size_bytes"] = binary.stat().st_size
+          (binary.parent / "metadata.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+          PY
+          cp "$RUNNER_TEMP/jspronet-peer-binary/metadata.json" benchmark-output/peer-cache-metadata.json
+
+      - name: Save prebuilt peer benchmark executable
+        if: ${{ steps.peer_binary.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/jspronet-peer-binary
+          key: ${{ steps.peer_cache.outputs.key }}
+
+      - name: Run benchmarks
+        id: benchmark
         run: |
           set -euo pipefail
           mkdir -p benchmark-output
-          # Five independent passes: the update script takes the median of every metric so a
-          # single noisy sample on a shared runner cannot hide or fake a regression.
+          peer_binary="$RUNNER_TEMP/jspronet-peer-binary/transport_peer_benchmark"
+          head_binary="./build-benchmark/transport_benchmark"
+          # Five independent passes: the update script takes the median of each metric, and for
+          # the peer table the median of the per-pass JSProNet/peer ratio measured in the same
+          # process. A pass that cannot produce metrics is recorded as empty and excluded.
+          peer_ok=0
+          head_ok=0
+          mark_unusable() {
+            : > "$1"
+          }
           for run in 1 2 3 4 5; do
-            ./build-benchmark/transport_benchmark \
-              --benchmark-samples 10 --benchmark-resamples 100 \
-              > "benchmark-output/run-${run}.txt" 2>&1
+            if "${peer_binary}" > "benchmark-output/peer-${run}.txt" 2>&1; then
+              peer_ok=$((peer_ok + 1))
+            else
+              echo "::warning::Peer comparison pass ${run} failed; it will not be parsed."
+              mark_unusable "benchmark-output/peer-${run}.txt"
+            fi
+            if [ -x "${head_binary}" ]; then
+              if "${head_binary}" --benchmark-samples 10 --benchmark-resamples 100 \
+                > "benchmark-output/run-${run}.txt" 2>&1; then
+                head_ok=$((head_ok + 1))
+              else
+                echo "::warning::JSProNet benchmark pass ${run} failed; it will be excluded."
+                mark_unusable "benchmark-output/run-${run}.txt"
+              fi
+            fi
           done
+          echo "peer_passes=${peer_ok}" >> "${GITHUB_OUTPUT}"
+          echo "head_passes=${head_ok}" >> "${GITHUB_OUTPUT}"
+          if [ "${peer_ok}" -eq 0 ]; then
+            echo "::error::No peer comparison pass produced metrics."
+            exit 1
+          fi
+          if [ "${head_ok}" -eq 0 ]; then
+            echo "::error::No JSProNet benchmark pass produced metrics."
+            exit 1
+          fi
 
-      - name: Refresh README and baseline
+      - name: Refresh README and compare benchmarks
         id: refresh
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          python3 scripts/update_benchmark_readme.py \
-            --readme README.md \
-            --baseline benchmarks/baseline.json \
-            --output-dir benchmark-output \
-            --runs benchmark-output/run-*.txt \
-            --commit "${GITHUB_SHA}" \
-            --run-url "${RUN_URL}" \
-            --runner "GitHub Actions ubuntu-24.04 (GCC 14, Release)" \
-            --update-baseline
+          args=(
+            --readme README.md
+            --output-dir benchmark-output
+            --runs benchmark-output/run-*.txt
+            --peer-runs benchmark-output/peer-*.txt
+            --commit "${GITHUB_SHA}"
+            --run-url "${RUN_URL}"
+            --runner "GitHub Actions ubuntu-24.04 (GCC 14, Release)"
+          )
+          python3 scripts/update_benchmark_readme.py "${args[@]}"
           if [ -s benchmark-output/regressions.md ]; then
             echo "regressions=true" >> "$GITHUB_OUTPUT"
           else
             echo "regressions=false" >> "$GITHUB_OUTPUT"
           fi
+          {
+            echo ""
+            echo "### Benchmark summary"
+            echo ""
+            cat benchmark-output/summary.md
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Open or update benchmark refresh pull request
         id: refresh_pr
@@ -106,17 +272,19 @@ jobs:
           SOURCE_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if git diff --quiet -- README.md benchmarks/baseline.json; then
-            echo "No benchmark changes to commit."
+          # The update script only rewrites README.md when a peer ratio moved beyond tolerance
+          # compared with the published block, or a promise allocation count/bytes changed.
+          # Otherwise the diff is empty and there is nothing to propose.
+          if git diff --quiet -- README.md; then
+            echo "No significant peer ratio or allocation change since the published block; README.md left unchanged."
             exit 0
           fi
 
           # `master` requires verified signatures, and a local `git commit` pushed by the runner
           # is unsigned, which blocks merging the refresh pull request. Use GitHub's
-          # `createCommitOnBranch` GraphQL mutation instead: GitHub signs the commit on the server
-          # side and marks it verified. The automation branch is reset to the current `master`
-          # head first so each run still replaces the branch contents with a single commit.
-          # `-F force=true` is a boolean; `-f` would send the string "true" and fail validation.
+          # `createCommitOnBranch` mutation instead: GitHub signs the commit on the server side
+          # and marks it verified. The automation branch is reset to the current `master` head
+          # first so each run still replaces the branch contents with a single commit.
           branch="automation/benchmark-refresh"
           short_sha="${SOURCE_COMMIT::7}"
           commit_message="chore(benchmark): refresh results for ${short_sha} [skip ci]"
@@ -134,8 +302,8 @@ jobs:
 
             # Reset the automation branch to the current master head so the refresh pull request
             # stays a single commit rebased onto master, replacing its previous contents. The
-            # branch is deleted when the refresh pull request is merged, so a missing branch
-            # (HTTP 404) is recreated; any other lookup failure is retried.
+            # branch may be absent (HTTP 404) after its pull request was merged; any other lookup
+            # failure is retried.
             : > "${lookup_error}"
             branch_sha=""
             if branch_sha="$(gh api "repos/${GH_REPO}/git/ref/heads/${branch}" \
@@ -178,7 +346,7 @@ jobs:
                   "path": path,
                   "contents": base64.b64encode(Path(path).read_bytes()).decode("ascii"),
               }
-              for path in ("README.md", "benchmarks/baseline.json")
+              for path in ("README.md",)
           ]
           payload = {
               "query": (
@@ -217,18 +385,18 @@ jobs:
           fi
 
           pr_title="chore(benchmark): refresh results for ${short_sha} [skip ci]"
-          pr_body="Automated refresh of the benchmark tables in \`README.md\` and \`benchmarks/baseline.json\`.
+          pr_body="Automated refresh of the benchmark tables in \`README.md\`, proposed because the same-process, same-runner comparison against the peer libraries measured a significant change.
 
           - Source commit: \`${SOURCE_COMMIT}\`
           - Workflow run: ${RUN_URL}
           - Branch: \`${branch}\` (replaced in place by each run)
           - Commit: created through the GitHub API, signed and verified
 
-          \`master\` is protected against direct pushes, so this pull request is opened by \`github-actions[bot]\`. Keep \`[skip ci]\` in the title when merging so the merge does not trigger another benchmark run."
+          \`master\` is protected against direct pushes, so this pull request is opened by \`github-actions[bot]\`. Keep \`[skip ci]\` in the title when merging so the merge does not trigger another benchmark run. See \`peer-comparison.md\` in the \`jspronet-benchmark-report\` artifact for the per-pass peer table and ratios."
           if [ -s benchmark-output/regressions.md ]; then
             pr_body="${pr_body}
 
-          One or more metrics exceeded their tolerance: the affected baseline entries were kept unchanged and the \`performance-regression\` issue was updated. See the \`jspronet-benchmark-report\` artifact for the before/after table."
+          One or more peer ratios moved beyond tolerance in the unfavourable direction: the \`performance-regression\` issue was updated."
           fi
 
           existing="$(gh pr list --head "${branch}" --base master --state open --limit 1 --json number --jq '.[0].number // empty')"

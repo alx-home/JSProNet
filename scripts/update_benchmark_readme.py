@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
 """
-Refresh the benchmark tables in README.md from `transport_benchmark` output.
+Refresh the benchmark tables in README.md from `transport_benchmark` and
+`transport_peer_benchmark` output.
 
-The workflow `.github/workflows/benchmark.yml` runs this on every push to `master` and proposes
-the result as a pull request: it parses one or more Release benchmark logs, takes the median of
-each metric across the passes, rewrites the generated block between `<!-- benchmark:start -->` and
-`<!-- benchmark:end -->`, updates `benchmarks/baseline.json` and writes `regressions.md` when a
-metric degrades beyond tolerance.
+`transport_peer_benchmark` builds JSProNet next to widely used peer libraries (Boost.Beast,
+Drogon, uWebSockets, picohttpparser, cpp-httplib, libdeflate, zlib, Brotli) and measures both on
+the same inputs, in the same process, on the same core. Its output contains readable rows plus
+stable `PEER|metric|library|wall_ns|cpu_ns|cycles|iterations` lines. This script parses those
+lines, takes the median per (metric, library) across passes, computes the hardware-normalised
+ratio `JSProNet wall / peer wall` for every metric and renders the peer comparison into the block
+between `<!-- benchmark:start -->` and `<!-- benchmark:end -->` in README.md.
+
+The comparison is relative to the hardware: both sides run interleaved in one process, so CPU
+model, memory bandwidth and load affect them alike. README.md is only rewritten when a peer
+ratio moves beyond its tolerance compared with the ratios currently published in the README (20 %
+for CPU-bound rows, 35 % for syscall/socket rows), or when a JSProNet promise operation's
+allocation count or bytes changes. Runs without peer passes leave README.md byte-for-byte
+unchanged.
 
 No third-party packages are required: only Python 3's standard library.
 """
@@ -14,7 +24,6 @@ No third-party packages are required: only Python 3's standard library.
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import statistics
 import sys
@@ -23,6 +32,11 @@ from pathlib import Path
 
 START_MARKER = "<!-- benchmark:start -->"
 END_MARKER = "<!-- benchmark:end -->"
+RATIOS_START = "<!-- peer-ratios:start -->"
+RATIOS_END = "<!-- peer-ratios:end -->"
+RATIO_PATTERN = re.compile(
+    r"<!-- peer-ratio\|(?P<metric>[^|]+)\|(?P<library>[^|]+)\|(?P<ratio>[-0-9.eE+]+) -->"
+)
 DEFAULT_THRESHOLD_PERCENT = 20.0
 SOCKET_THRESHOLD_PERCENT = 35.0
 SOCKET_METRIC_PREFIXES = (
@@ -33,6 +47,10 @@ SOCKET_METRIC_PREFIXES = (
     "SocketReadiness batch",
 )
 COLUMN_SPLIT = re.compile(r"\s{2,}")
+PEER_LINE_PREFIX = "PEER|"
+# Peer rows are CPU/memory bound; the socket/syscall allowance only applies to JSProNet's own
+# AsyncSocket/Send rows in the regression report.
+PEER_THRESHOLD_PERCENT = 20.0
 
 
 def parse_output(text: str) -> dict[str, dict[str, float]]:
@@ -120,6 +138,86 @@ def median_metrics(
     return merged
 
 
+def parse_peer_output(text: str) -> dict[str, dict[str, dict[str, float]]]:
+    """Parse `PEER|metric|library|wall_ns|cpu_ns|cycles|iterations` rows.
+
+    Returns {metric: {library: {wall_ns, cpu_ns, cycles, iterations}}}. Lines without the marker
+    or with a malformed payload are ignored, so human-readable tables can be mixed in freely.
+    """
+    peers: dict[str, dict[str, dict[str, float]]] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith(PEER_LINE_PREFIX):
+            continue
+        parts = line.split("|")
+        if len(parts) != 7:
+            continue
+        _, metric, library, wall, cpu, cycles, iterations = parts
+        metric = metric.strip()
+        library = library.strip()
+        if not metric or not library:
+            continue
+        try:
+            values = {
+                "wall_ns": float(wall),
+                "cpu_ns": float(cpu),
+                "cycles": float(cycles),
+                "iterations": float(iterations),
+            }
+        except ValueError:
+            continue
+        peers.setdefault(metric, {})[library] = values
+    return peers
+
+
+def median_peer(
+    peer_runs: list[dict[str, dict[str, dict[str, float]]]],
+) -> dict[str, dict[str, dict[str, float]]]:
+    """Take the median of every (metric, library) field across the passes that reported it."""
+    merged: dict[str, dict[str, dict[str, float]]] = {}
+    metrics: list[str] = []
+    for run in peer_runs:
+        for metric in run:
+            if metric not in metrics:
+                metrics.append(metric)
+    for metric in metrics:
+        libraries = list({library for run in peer_runs for library in run.get(metric, {})})
+        merged[metric] = {}
+        for library in libraries:
+            samples = [run[metric][library] for run in peer_runs if library in run.get(metric, {})]
+            merged[metric][library] = {
+                field: statistics.median(sample[field] for sample in samples if field in sample)
+                for field in ("wall_ns", "cpu_ns", "cycles", "iterations")
+            }
+    return merged
+
+
+def peer_ratio_samples(
+    peer_runs: list[dict[str, dict[str, dict[str, float]]]],
+) -> dict[tuple[str, str], list[float]]:
+    """Per-pass JSProNet/peer wall-time ratio for every peer present in the same pass."""
+    ratios: dict[tuple[str, str], list[float]] = {}
+    for run in peer_runs:
+        for metric, libraries in run.items():
+            jspronet = libraries.get("JSProNet")
+            if not jspronet or jspronet.get("wall_ns", 0.0) <= 0.0:
+                continue
+            for library, values in libraries.items():
+                if library == "JSProNet" or values.get("wall_ns", 0.0) <= 0.0:
+                    continue
+                ratios.setdefault((metric, library), []).append(
+                    jspronet["wall_ns"] / values["wall_ns"]
+                )
+    return ratios
+
+
+def aggregate_peer_ratios(
+    peer_runs: list[dict[str, dict[str, dict[str, float]]]],
+) -> dict[tuple[str, str], float]:
+    """Median across passes of the same-process JSProNet/peer wall-time ratio."""
+    return {key: statistics.median(samples) for key, samples in peer_ratio_samples(peer_runs).items()}
+
+
 def format_time(nanoseconds: float) -> str:
     """Format a duration with a readable unit."""
     if nanoseconds >= 1000.0:
@@ -134,20 +232,88 @@ def format_number(value: float, digits: int = 0) -> str:
     return f"{value:,.{digits}f}"
 
 
+def previous_peer_ratios(readme_text: str) -> dict[tuple[str, str], float]:
+    """Ratios published in the current README block, if any."""
+    start = readme_text.find(RATIOS_START)
+    end = readme_text.find(RATIOS_END)
+    if start == -1 or end == -1 or end < start:
+        return {}
+    result: dict[tuple[str, str], float] = {}
+    for match in RATIO_PATTERN.finditer(readme_text[start:end]):
+        try:
+            result[(match.group("metric"), match.group("library"))] = float(match.group("ratio"))
+        except ValueError:
+            continue
+    return result
+
+
+def peer_comparison_changes(
+    ratios: dict[tuple[str, str], float],
+    previous: dict[tuple[str, str], float],
+) -> list[str]:
+    """Describe peer ratios that moved beyond tolerance since the published block."""
+    changes: list[str] = []
+    for key in sorted(ratios):
+        metric, library = key
+        current = ratios[key]
+        if current <= 0.0:
+            continue
+        old = previous.get(key)
+        if old is None or old <= 0.0:
+            changes.append(f"`{metric}` vs {library}: new peer-ratio {current:.2f}x published")
+            continue
+        percent = (current / old - 1.0) * 100.0
+        if abs(percent) > PEER_THRESHOLD_PERCENT:
+            changes.append(
+                f"`{metric}` vs {library}: {old:.2f}x -> {current:.2f}x "
+                f"({percent:+.1f}% beyond {PEER_THRESHOLD_PERCENT:.0f}% tolerance)"
+            )
+    return changes
+
+
+def significant_jspronet_changes(metrics: dict[str, dict[str, float]], previous_block: str) -> list[str]:
+    """Allocation count/bytes changes on promise rows relative to the published block."""
+    previous = parse_output(previous_block)
+    changes: list[str] = []
+    for name, values in metrics.items():
+        if "allocs" not in values or "bytes" not in values:
+            continue
+        old = previous.get(name)
+        if not old or "allocs" not in old or "bytes" not in old:
+            continue
+        for field, unit in (("allocs", "allocs"), ("bytes", "bytes")):
+            if old[field] != values[field]:
+                changes.append(
+                    f"`{name}` {unit} {format_number(old[field])} -> {format_number(values[field])}"
+                )
+    return changes
+
+
 def render_readme_block(
-  metrics: dict[str, dict[str, float]],
-  commit: str,
-  run_url: str,
-  runner: str,
+    metrics: dict[str, dict[str, float]],
+    commit: str,
+    run_url: str,
+    runner: str,
+    peer_ratios: dict[tuple[str, str], float] | None = None,
+    peer_metrics: dict[str, dict[str, dict[str, float]]] | None = None,
 ) -> str:
     """Render the generated Markdown block."""
     commit_short = commit[:7] if commit else "unknown"
     when = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    note = (
+        f"_Measured on {runner} at commit `{commit_short}` ({when}). "
+        "Values are medians across the workflow's passes"
+    )
+    if peer_ratios:
+        note += (
+            "; peer ratios are JSProNet wall time divided by the peer's wall time measured in the "
+            "same process on the same runner (below 1.00x means JSProNet is faster)"
+        )
+    note += "._"
     lines = [
         START_MARKER,
         "<!-- Generated by scripts/update_benchmark_readme.py; refreshed by the Benchmark workflow. -->",
-        f"_Measured on {runner} at commit `{commit_short}` ({when}). "
-        "Values are medians across the workflow's passes._",
+        note,
         "",
     ]
     if run_url:
@@ -193,6 +359,65 @@ def render_readme_block(
             ]
         )
 
+    if peer_ratios and peer_metrics:
+        lines.extend(["", "### Compared with widely used libraries", ""])
+        lines.append(
+            "Each peer is compiled into the same benchmark executable and measured on the same "
+            "inputs, in the same process, on the same core. Values are nanoseconds per operation "
+            "(median across passes); **JSProNet / best peer** is the same-run wall-time ratio, so "
+            "below 1.00x means JSProNet is faster on that row. Rows the peer does not implement are "
+            "marked with a dash."
+        )
+        lines.append("")
+        libraries = sorted(
+            {
+                library
+                for metric_rows in peer_metrics.values()
+                for library in metric_rows
+                if library != "JSProNet"
+            }
+        )
+        header = (
+            "| Benchmark | JSProNet |"
+            + "".join(f" {library} |" for library in libraries)
+            + " JSProNet / best peer |"
+        )
+        divider = "| --- | ---: |" + "".join(" ---: |" for _ in libraries) + " ---: |"
+        lines.append(header)
+        lines.append(divider)
+        for metric, library_rows in peer_metrics.items():
+            jspronet = library_rows.get("JSProNet")
+            if not jspronet:
+                continue
+            cells = [f"| `{metric}` | {format_time(jspronet['wall_ns'])} "]
+            best_ratio = None
+            for library in libraries:
+                values = library_rows.get(library)
+                if not values:
+                    cells.append("| - ")
+                    continue
+                cells.append(f"| {format_time(values['wall_ns'])} ")
+                ratio = peer_ratios.get((metric, library))
+                if ratio is not None and ratio > 0.0:
+                    best_ratio = ratio if best_ratio is None else min(best_ratio, ratio)
+            best = "-" if best_ratio is None else f"{best_ratio:.2f}x"
+            cells.append(f"| {best} |")
+            lines.append("".join(cells))
+        lines.append("")
+        lines.append(
+            "Peer versions: Boost.Beast 1.83, Drogon 1.9.14, uWebSockets 20.81.0, picohttpparser 1.5, "
+            "cpp-httplib 0.20.0 (response writer only: its request parser is private), libdeflate 1.27, "
+            "Brotli 1.1.0, zlib 1.3. Every peer row runs the same payload as the JSProNet row in a "
+            "single server role: the WebSocket receive rows decode a masked 1 KiB client text frame, "
+            "and the send rows produce an unmasked 1 KiB server text frame."
+        )
+        lines.append("")
+        lines.append(RATIOS_START)
+        for key in sorted(peer_ratios):
+            metric, library = key
+            lines.append(f"<!-- peer-ratio|{metric}|{library}|{peer_ratios[key]:.6f} -->")
+        lines.append(RATIOS_END)
+
     lines.append(END_MARKER)
     return "\n".join(lines)
 
@@ -211,76 +436,87 @@ def replace_readme_block(readme_text: str, block: str) -> str:
     return readme_text[:start] + block_text + readme_text[end + len(END_MARKER) :]
 
 
-def threshold_for(name: str) -> float:
-    """Return the allowed slowdown percentage for a metric."""
-    if name.startswith(SOCKET_METRIC_PREFIXES):
-        return SOCKET_THRESHOLD_PERCENT
-    return DEFAULT_THRESHOLD_PERCENT
-
-
-def find_regressions(
-    current: dict[str, dict[str, float]],
-    baseline: dict[str, dict[str, float]],
-) -> list[dict[str, object]]:
-    """Return metrics whose wall time slowed down beyond their tolerance."""
-    regressions: list[dict[str, object]] = []
-    for name, values in current.items():
-        previous = baseline.get(name)
-        if not previous or previous.get("wall_ns", 0.0) <= 0.0:
-            continue
-
-        threshold = threshold_for(name)
-        change_percent = (values["wall_ns"] - previous["wall_ns"]) / previous["wall_ns"] * 100.0
-        if change_percent > threshold:
-            regressions.append(
-                {
-                    "name": name,
-                    "baseline_wall_ns": previous["wall_ns"],
-                    "current_wall_ns": values["wall_ns"],
-                    "change_percent": change_percent,
-                    "threshold_percent": threshold,
-                }
-            )
-
-    regressions.sort(key=lambda item: float(item["change_percent"]), reverse=True)
-    return regressions
-
-
-def render_regressions(
-  regressions: list[dict[str, object]],
-  commit: str,
-  run_url: str,
+def render_peer_report(
+    peer_ratios: dict[tuple[str, str], float],
+    peer_metrics: dict[str, dict[str, dict[str, float]]],
+    commit: str,
+    run_url: str,
+    changes: list[str],
 ) -> str:
-    """Render the regression report, or an empty string when nothing regressed."""
-    if not regressions:
-        return ""
-
+    """Full peer comparison report written to peer-comparison.md."""
     commit_short = commit[:7] if commit else "unknown"
     lines = [
-        f"Automated benchmark regression detected at commit `{commit_short}`.",
+        f"Peer comparison measured at commit `{commit_short}`: JSProNet and every peer were "
+        "compiled into the same executable and measured in the same process on the same runner, "
+        "so the ratios are relative to the runner hardware and load.",
         "",
-        "| Metric | Baseline | Current | Change | Tolerance |",
-        "| --- | ---: | ---: | ---: | ---: |",
+        "| Metric | Library | Wall ns | CPU ns | Cycles | JSProNet / library |",
+        "| --- | --- | ---: | ---: | ---: | ---: |",
     ]
-    for item in regressions:
+    for metric, libraries in peer_metrics.items():
+        for library, values in libraries.items():
+            ratio = peer_ratios.get((metric, library)) if library != "JSProNet" else None
+            ratio_text = "-" if ratio is None else f"{ratio:.3f}x"
+            lines.append(
+                f"| `{metric}` | {library} | {values['wall_ns']:.1f} | {values['cpu_ns']:.1f} "
+                f"| {values['cycles']:.0f} | {ratio_text} |"
+            )
+    lines.append("")
+    if changes:
         lines.append(
-            f"| `{item['name']}` | {format_time(float(item['baseline_wall_ns']))} "
-            f"| {format_time(float(item['current_wall_ns']))} "
-            f"| +{float(item['change_percent']):.1f}% "
-            f"| {float(item['threshold_percent']):.0f}% |"
+            f"README.md refreshed: peer ratio change(s) beyond {PEER_THRESHOLD_PERCENT:.0f}% "
+            "tolerance since the published block:"
         )
+        lines.extend(f"- {item}" for item in changes)
+    else:
+        lines.append(
+            "No peer ratio moved beyond tolerance since the published block: README.md left unchanged."
+        )
+    if run_url:
+        lines.extend(["", f"Run: {run_url}"])
+    lines.append("")
+    return "\n".join(lines)
 
+
+def render_peer_regressions(
+    ratios: dict[tuple[str, str], float],
+    previous: dict[tuple[str, str], float],
+    commit: str,
+    run_url: str,
+) -> str:
+    """Report regressions where JSProNet got slower relative to a peer by more than tolerance."""
+    rows: list[tuple[str, str, float, float, float]] = []
+    for key in sorted(ratios):
+        metric, library = key
+        current = ratios[key]
+        old = previous.get(key)
+        if current <= 0.0 or old is None or old <= 0.0:
+            continue
+        percent = (current / old - 1.0) * 100.0
+        if percent > PEER_THRESHOLD_PERCENT:
+            rows.append((metric, library, old, current, percent))
+    if not rows:
+        return ""
+    commit_short = commit[:7] if commit else "unknown"
+    lines = [
+        f"JSProNet lost ground against a peer at commit `{commit_short}` (same-process, "
+        "same-runner measurement; the ratio is JSProNet wall time / peer wall time).",
+        "",
+        "| Metric | Peer | Published ratio | Measured ratio | Change | Tolerance |",
+        "| --- | --- | ---: | ---: | ---: | ---: |",
+    ]
+    for metric, library, old, current, percent in rows:
+        lines.append(
+            f"| `{metric}` | {library} | {old:.2f}x | {current:.2f}x | +{percent:.1f}% "
+            f"| {PEER_THRESHOLD_PERCENT:.0f}% |"
+        )
     lines.extend(
         [
             "",
-            "CPU-bound rows use a "
-            f"{DEFAULT_THRESHOLD_PERCENT:.0f}% tolerance and socket/syscall rows "
-            f"{SOCKET_THRESHOLD_PERCENT:.0f}%; see `scripts/update_benchmark_readme.py`. "
-            "Review the benchmark log, check whether the change is real (compare CPU time and "
-            "cycles, not only wall time), and fix the regression. The regressed metric keeps its "
-            "previous baseline until it recovers; if the slowdown is understood and accepted, "
-            "update or remove that metric's entry in `benchmarks/baseline.json` and close the "
-            "issue.",
+            "Ratios are measured against the peer library on the same runner instance, so runner "
+            "model and load cancel out. Review `peer-comparison.md` in the benchmark report "
+            "artifact for every metric and library, and fix the regression; close this issue if "
+            "the slowdown is understood and accepted.",
         ]
     )
     if run_url:
@@ -289,19 +525,15 @@ def render_regressions(
     return "\n".join(lines)
 
 
-def update_baseline(
-  baseline: dict[str, dict[str, float]],
-  current: dict[str, dict[str, float]],
-  regressed_names: set[str],
-) -> dict[str, dict[str, float]]:
-    """Refresh baseline values except for metrics that regressed."""
-    updated: dict[str, dict[str, float]] = {}
-    for name, values in current.items():
-        if name in regressed_names and name in baseline:
-            updated[name] = baseline[name]
-        else:
-            updated[name] = values
-    return updated
+def load_runs(paths: list[Path]) -> list[dict[str, dict[str, float]]]:
+    """Parse the logs that contain metrics, keeping their order."""
+    runs = [parse_output(path.read_text(encoding="utf-8", errors="replace")) for path in paths]
+    return [metrics for metrics in runs if metrics]
+
+
+def load_peer_runs(paths: list[Path]) -> list[dict[str, dict[str, dict[str, float]]]]:
+    runs = [parse_peer_output(path.read_text(encoding="utf-8", errors="replace")) for path in paths]
+    return [peers for peers in runs if peers]
 
 
 def main() -> int:
@@ -309,76 +541,101 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--readme", type=Path, default=Path("README.md"))
-    parser.add_argument("--baseline", type=Path, default=Path("benchmarks/baseline.json"))
     parser.add_argument("--output-dir", type=Path, default=Path("benchmark-output"))
     parser.add_argument("--runs", nargs="+", type=Path, required=True)
+    parser.add_argument(
+        "--peer-runs",
+        nargs="+",
+        type=Path,
+        help="peer comparison passes measured on the same runner; ratios are computed per pass",
+    )
     parser.add_argument("--commit", default="")
     parser.add_argument("--run-url", default="")
     parser.add_argument("--runner", default="GitHub Actions ubuntu-24.04 (GCC 14, Release)")
-    parser.add_argument("--update-baseline", action="store_true")
     parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD_PERCENT)
     args = parser.parse_args()
 
     DEFAULT_THRESHOLD_PERCENT = args.threshold
 
-    run_metrics = [parse_output(path.read_text(encoding="utf-8", errors="replace")) for path in args.runs]
-    run_metrics = [metrics for metrics in run_metrics if metrics]
+    run_metrics = load_runs(args.runs)
     if not run_metrics:
         print("No benchmark metrics were found in the supplied logs", file=sys.stderr)
         return 1
 
     current = median_metrics(run_metrics)
-    baseline: dict[str, dict[str, float]] = {}
-    if args.baseline.exists():
-        try:
-            raw = json.loads(args.baseline.read_text(encoding="utf-8"))
-            baseline = {name: dict(values) for name, values in raw.get("metrics", {}).items()}
-        except (json.JSONDecodeError, AttributeError) as error:
-            print(f"Ignoring unreadable baseline {args.baseline}: {error}", file=sys.stderr)
+    peer_runs = load_peer_runs(args.peer_runs) if args.peer_runs else []
+    if args.peer_runs and not peer_runs:
+        print("No peer comparison rows were found in the supplied --peer-runs logs", file=sys.stderr)
+        return 2
 
-    regressions = find_regressions(current, baseline)
-    regressed_names = {str(item["name"]) for item in regressions}
+    peer_metrics = median_peer(peer_runs) if peer_runs else {}
+    peer_ratios = aggregate_peer_ratios(peer_runs) if peer_runs else {}
 
-    # Preserve the line endings of README.md while replacing the generated block.
     with args.readme.open("r", encoding="utf-8", newline="") as readme_file:
         readme_text = readme_file.read()
-    readme_text = replace_readme_block(
-      readme_text,
-      render_readme_block(current, args.commit, args.run_url, args.runner),
+    previous_ratios = previous_peer_ratios(readme_text)
+    existing_block = ""
+    start = readme_text.find(START_MARKER)
+    end = readme_text.find(END_MARKER)
+    if start != -1 and end != -1 and end >= start:
+        existing_block = readme_text[start : end + len(END_MARKER)]
+
+    significant: list[str] = []
+    if peer_runs:
+        significant.extend(peer_comparison_changes(peer_ratios, previous_ratios))
+        significant.extend(significant_jspronet_changes(current, existing_block))
+
+    readme_block = render_readme_block(
+        current,
+        args.commit,
+        args.run_url,
+        args.runner,
+        peer_ratios if peer_runs else None,
+        peer_metrics if peer_runs else None,
     )
-    with args.readme.open("w", encoding="utf-8", newline="") as readme_file:
-        readme_file.write(readme_text)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    regression_text = render_regressions(regressions, args.commit, args.run_url)
-    (args.output_dir / "regressions.md").write_text(regression_text, encoding="utf-8", newline="\n")
-    (args.output_dir / "summary.md").write_text(
-      render_readme_block(current, args.commit, args.run_url, args.runner) + "\n",
-      encoding="utf-8",
-      newline="\n",
-    )
+    (args.output_dir / "summary.md").write_text(readme_block + "\n", encoding="utf-8", newline="\n")
 
-    if args.update_baseline:
-        next_metrics = update_baseline(baseline, current, regressed_names)
-        baseline_payload = {
-            "version": 1,
-            "runner": args.runner,
-            "tolerance_percent": DEFAULT_THRESHOLD_PERCENT,
-            "socket_tolerance_percent": SOCKET_THRESHOLD_PERCENT,
-            "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "commit": args.commit,
-            "metrics": next_metrics,
-        }
-        args.baseline.parent.mkdir(parents=True, exist_ok=True)
-        args.baseline.write_text(
-          json.dumps(baseline_payload, indent=2, sort_keys=True) + "\n",
-          encoding="utf-8",
-          newline="\n",
+    peer_report_text = ""
+    peer_regressions_text = ""
+    if peer_runs:
+        peer_report_text = render_peer_report(
+            peer_ratios, peer_metrics, args.commit, args.run_url, significant
+        )
+        peer_regressions_text = render_peer_regressions(
+            peer_ratios, previous_ratios, args.commit, args.run_url
+        )
+        print(f"Parsed {len(peer_runs)} peer pass(es): {len(peer_ratios)} peer ratios.")
+    else:
+        print(
+            "No --peer-runs supplied: README.md left unchanged and peer comparison skipped.",
+            file=sys.stderr,
         )
 
+    if significant:
+        readme_text = replace_readme_block(readme_text, readme_block)
+        with args.readme.open("w", encoding="utf-8", newline="") as readme_file:
+            readme_file.write(readme_text)
+        print("README.md refreshed: " + "; ".join(significant))
+    elif peer_runs:
+        print(
+            "No significant peer ratio or allocation change since the published block: "
+            "README.md left unchanged."
+        )
+    else:
+        print("No peer comparison available: README.md left unchanged.")
+
+    (args.output_dir / "regressions.md").write_text(
+        peer_regressions_text, encoding="utf-8", newline="\n"
+    )
+    (args.output_dir / "peer-comparison.md").write_text(
+        peer_report_text, encoding="utf-8", newline="\n"
+    )
+
     print(
-      f"Parsed {len(current)} metrics from {len(run_metrics)} run(s); "
-      f"{len(regressions)} regression(s)."
+        f"Parsed {len(current)} metrics from {len(run_metrics)} run(s); "
+        f"{1 if peer_regressions_text else 0} peer regression report."
     )
     return 0
 

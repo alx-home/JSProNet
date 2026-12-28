@@ -173,7 +173,7 @@ if(NOT TARGET alx-home::jsprocpp)
     # before starting the thread (otherwise ThreadSanitizer reports a race in every pool).
     FetchContent_Declare(jsprocpp
         GIT_REPOSITORY https://github.com/alx-home/JSProCpp.git
-        GIT_TAG 73a3c95a497b3abafc5e80ab9b98952baf65a2da)
+        GIT_TAG 0c4fb71735fc0dce70bfea74142e41a58933069f)
     FetchContent_MakeAvailable(jsprocpp)
 endif()
 
@@ -610,6 +610,15 @@ option(JSPRONET_BUILD_EXAMPLES "Build the self-contained examples under examples
 # worth re-implementing, so nghttp2 does HPACK, stream state and flow control; this library
 # supplies the I/O and the handler seam.
 option(JSPRONET_HTTP2 "Enable HTTP/2 (TLS ALPN h2 and cleartext h2c) through nghttp2" OFF)
+
+# Peer comparison benchmark: builds `transport_peer_benchmark`, which measures JSProNet next to
+# Boost.Beast, Drogon, uWebSockets, picohttpparser, cpp-httplib and compression libraries on the
+# same inputs. Linux/GCC only, requires JSPRONET_COMPRESSION=zlib and JSPRONET_BROTLI=ON, and is
+# opt-in so normal builds never fetch the peers.
+option(JSPRONET_BUILD_PEER_BENCHMARK "Build the peer comparison benchmark (Linux/GCC; needs JSPRONET_COMPRESSION=zlib and JSPRONET_BROTLI=ON)" OFF)
+if(JSPRONET_BUILD_PEER_BENCHMARK)
+    include(cmake/PeerBenchmarkDependencies.cmake)
+endif()
 if(JSPRONET_BUILD_TESTS)
     if(NOT TARGET Catch2::Catch2WithMain)
         FetchContent_Declare(Catch2
