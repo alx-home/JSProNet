@@ -269,9 +269,9 @@ constexpr long        SERIAL_SECOND              = 11;
 constexpr long        SERIAL_CLIENT_CA           = 20;
 constexpr long        SERIAL_CLIENT              = 21;
 constexpr long        SERIAL_POLICY              = 40;
-#if defined(JSPRONET_HAS_HTTP2) && JSPRONET_HAS_HTTP2
+#   if defined(JSPRONET_HAS_HTTP2) && JSPRONET_HAS_HTTP2
 constexpr long        SERIAL_ALPN                = 30;
-#endif
+#   endif
 
 /** @brief View a pointer as a pointer to another byte type without `reinterpret_cast`. */
 template <typename T, typename U>

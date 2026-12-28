@@ -42,10 +42,14 @@ CONFIGURE_FLAGS = (
     "JSPRONET_CLANGD=OFF",
     "JSPROCPP_BUILD_TESTS=OFF",
 )
-INCLUDED_SOURCES = ("tests/PeerBenchmark.cpp", "CMakeLists.txt", "cmake/PeerBenchmarkDependencies.cmake")
-INCLUDED_TREES = (("include", (".h", ".hpp", ".hh", ".hxx", ".inl")), ("src", (".h", ".hpp", ".hh", ".hxx", ".c", ".cc", ".cpp", ".cxx")))
-JSPROCPP_TAG = re.compile(r"FetchContent_Declare\(jsprocpp\s+GIT_REPOSITORY\s+\S+\s+GIT_TAG\s+([0-9a-f]{40})", re.S)
-PEER_COMMIT = re.compile(r'set\(JSPRONET_PEER_[A-Z0-9_]+_COMMIT\s+([0-9a-f]{40})\)')
+INCLUDED_SOURCES = ("tests/PeerBenchmark.cpp", "CMakeLists.txt",
+                    "cmake/PeerBenchmarkDependencies.cmake")
+INCLUDED_TREES = (("include", (".h", ".hpp", ".hh", ".hxx", ".inl")),
+                  ("src", (".h", ".hpp", ".hh", ".hxx", ".c", ".cc", ".cpp", ".cxx")))
+JSPROCPP_TAG = re.compile(
+    r"FetchContent_Declare\(jsprocpp\s+GIT_REPOSITORY\s+\S+\s+GIT_TAG\s+([0-9a-f]{40})", re.S)
+PEER_COMMIT = re.compile(
+    r'set\(JSPRONET_PEER_[A-Z0-9_]+_COMMIT\s+([0-9a-f]{40})\)')
 
 
 def compiler_version(compiler: str) -> str:
@@ -99,12 +103,16 @@ def compute_hash(root: Path, compiler: str = "gcc-14", platform_string: str | No
         digest.update(payload)
         included.append(name)
 
-    cmake_text = (root / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
+    cmake_text = (
+        root / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
     jsprocpp = JSPROCPP_TAG.search(cmake_text)
-    digest.update(b"\0jsprocpp:" + (jsprocpp.group(1) if jsprocpp else "unknown").encode("ascii"))
+    digest.update(b"\0jsprocpp:" + (jsprocpp.group(1)
+                  if jsprocpp else "unknown").encode("ascii"))
 
-    manifest = (root / "cmake" / "PeerBenchmarkDependencies.cmake").read_text(encoding="utf-8", errors="replace")
-    digest.update(b"\0peers:" + ",".join(sorted(PEER_COMMIT.findall(manifest))).encode("ascii"))
+    manifest = (root / "cmake" / "PeerBenchmarkDependencies.cmake").read_text(
+        encoding="utf-8", errors="replace")
+    digest.update(
+        b"\0peers:" + ",".join(sorted(PEER_COMMIT.findall(manifest))).encode("ascii"))
 
     plat = platform_string or f"{platform.system()} {platform.machine()}"
     digest.update(b"\0platform:" + plat.encode("utf-8"))
@@ -115,10 +123,12 @@ def compute_hash(root: Path, compiler: str = "gcc-14", platform_string: str | No
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
+    parser.add_argument("--root", type=Path,
+                        default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--compiler", default="gcc-14")
     parser.add_argument("--platform", default="Linux x86_64")
-    parser.add_argument("--metadata", type=Path, help="write key metadata as JSON")
+    parser.add_argument("--metadata", type=Path,
+                        help="write key metadata as JSON")
     args = parser.parse_args()
 
     digest, included = compute_hash(args.root, args.compiler, args.platform)
@@ -135,7 +145,8 @@ def main() -> int:
             "configure_flags": list(CONFIGURE_FLAGS),
             "inputs": included,
         }
-        args.metadata.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8", newline="\n")
+        args.metadata.write_text(json.dumps(
+            metadata, indent=2) + "\n", encoding="utf-8", newline="\n")
     return 0
 
 
