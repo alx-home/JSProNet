@@ -167,9 +167,9 @@ jobs:
         id: coverage-values
         run: |
           set -euo pipefail
-          LINE=$(grep "lines:" coverage/summary.txt | awk '{print $2}')
-          FUNCTION=$(grep "functions:" coverage/summary.txt | awk '{print $2}')
-          BRANCH=$(grep "branches:" coverage/summary.txt | awk '{print $2}')
+          LINE=$(grep "lines:" coverage/summary.txt | awk '{print $2}' | tr -d '%')
+          FUNCTION=$(grep "functions:" coverage/summary.txt | awk '{print $2}' | tr -d '%')
+          BRANCH=$(grep "branches:" coverage/summary.txt | awk '{print $2}' | tr -d '%')
 
           # summary.txt comes from the PR build artifact; only accept numeric values before they
           # are published as outputs (and echoed into a bot comment).
