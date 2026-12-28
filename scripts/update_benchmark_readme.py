@@ -17,9 +17,10 @@ reported by the executable; this script takes the median of those across passes.
 
 The comparison is relative to the hardware: both sides run interleaved in one process, so CPU
 model, memory bandwidth and load affect them alike. README.md is only rewritten when a peer
-metric's ratio against the fastest peer moves beyond tolerance (20 %) compared with the ratios
-currently published in the README, or when a JSProNet promise operation's allocation count or
-bytes changes. Gating on the best peer per metric rather than on every peer keeps runner
+metric's ratio against the fastest peer moves beyond tolerance (20 % and at least 0.05x in
+absolute terms, so a far-ahead ratio such as 0.09x -> 0.13x does not churn the table) compared
+with the ratios currently published in the README, or when a JSProNet promise operation's
+allocation count or bytes changes. Gating on the best peer per metric rather than on every peer keeps runner
 microarchitecture noise on rows where JSProNet is far ahead of a particular peer (large ratios
 such as Boost.Beast response serialization) from churning the README. Runs without peer passes
 leave README.md byte-for-byte unchanged.
@@ -57,6 +58,10 @@ PEER_LINE_PREFIX = "PEER|"
 # Peer rows are CPU/memory bound; the socket/syscall allowance only applies to JSProNet's own
 # AsyncSocket/Send rows in the regression report.
 PEER_THRESHOLD_PERCENT = 20.0
+# A ratio far below 1 (JSProNet already many times faster than the fastest peer) can move by a
+# large percentage while the absolute change is tiny and irrelevant to the comparison; require a
+# minimum absolute ratio move as well.
+PEER_MIN_ABSOLUTE_CHANGE = 0.05
 
 
 def parse_output(text: str) -> dict[str, dict[str, float]]:
@@ -293,7 +298,7 @@ def peer_comparison_changes(
             continue
         old_ratio, old_library = old
         percent = (current / old_ratio - 1.0) * 100.0
-        if abs(percent) > PEER_THRESHOLD_PERCENT:
+        if abs(percent) > PEER_THRESHOLD_PERCENT and abs(current - old_ratio) >= PEER_MIN_ABSOLUTE_CHANGE:
             peer_note = library if library == old_library else f"{library}, was {old_library}"
             changes.append(
                 f"`{metric}` vs best peer ({peer_note}): {old_ratio:.2f}x -> {current:.2f}x "
@@ -526,7 +531,7 @@ def render_peer_regressions(
             continue
         old_ratio, old_library = old
         percent = (current / old_ratio - 1.0) * 100.0
-        if percent > PEER_THRESHOLD_PERCENT:
+        if percent > PEER_THRESHOLD_PERCENT and (current - old_ratio) >= PEER_MIN_ABSOLUTE_CHANGE:
             rows.append((metric, library, old_library, old_ratio, current, percent))
     if not rows:
         return ""
