@@ -1,7 +1,7 @@
 base_os_version: ubuntu-24-04
 homepage: "https://github.com/alx-home/JSProNet"
 language: c++
-primary_contact: "perso@alex-home.fr"
+primary_contact: "alexgarcin69@gmail.com"
 main_repo: "https://github.com/alx-home/JSProNet.git"
 sanitizers:
   - address

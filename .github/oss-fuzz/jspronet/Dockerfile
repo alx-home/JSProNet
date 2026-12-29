@@ -1,6 +1,6 @@
 FROM gcr.io/oss-fuzz-base/base-builder:ubuntu-24-04
 
-LABEL maintainer="Alexandre GARCIN <perso@alex-home.fr>"
+LABEL maintainer="Alexandre GARCIN <alexgarcin69@gmail.com>"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ninja-build \
