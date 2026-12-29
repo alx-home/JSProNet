@@ -760,6 +760,15 @@ private:
    /** @brief Whether the request origin is acceptable for `peer` under the active profile. */
    [[nodiscard]] bool
    OriginAllowedForPeer(HttpRequest const& request, std::string_view peer) const noexcept;
+   /** @brief Whether `origin` is in the loopback-only list and `peer` is loopback. */
+   [[nodiscard]] bool
+   LoopbackListedOrigin(std::string_view origin, std::string_view peer) const noexcept;
+   /** @brief Whether the LAN profile accepts this request `origin` from `peer`. */
+   [[nodiscard]] bool AllowedLanOrigin(
+     HttpRequest const& request,
+     std::string_view   origin,
+     std::string_view   peer
+   ) const;
    /** @brief Check the origin of an upgrade; on refusal fills `result` and returns true. */
    bool RejectUpgradeOrigin(
      HttpRequest const& request,
@@ -769,6 +778,17 @@ private:
    ) const;
    /** @brief Whether an unauthenticated originless upgrade is the allowed local native client. */
    [[nodiscard]] bool OriginlessLocalClient(HttpRequest const& request, bool has_origin) const;
+   /** @brief Whether an unauthenticated LAN browser upgrade is admitted. */
+   [[nodiscard]] bool AllowsPublicLanUpgrade(HttpRequest const& request, bool has_origin) const;
+   /** @brief Decide an authorization result after origin checks have passed. */
+   [[nodiscard]] Authorization ResolveAuthorization(
+     Authorization      result,
+     HttpRequest const& request,
+     std::string_view   peer,
+     bool               any_credential_ok,
+     bool               has_origin,
+     bool               upgrade
+   ) const;
    /** @brief Mark an authorization result as allowed and count it. */
    [[nodiscard]] Authorization AllowRequest(Authorization result) const noexcept;
    /** @brief Mark an authorization result as refused for origin, counting the refusal. */

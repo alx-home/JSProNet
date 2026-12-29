@@ -71,6 +71,26 @@ using detail::IsLoopbackPeerText;
 using detail::NormalizeClientAddress;
 using detail::OriginMatchesHost;
 
+namespace {
+
+bool
+ListedOrigin(std::string_view origin, std::vector<std::string> const& listed) {
+   return std::ranges::any_of(listed, [&origin](std::string const& allowed) {
+      return AsciiIEquals(origin, allowed);
+   });
+}
+
+bool
+IsLocalLoopbackOrigin(
+  std::string_view origin,
+  bool             local_exposure,
+  bool             explicit_origins
+) noexcept {
+   return local_exposure && !explicit_origins && IsLoopbackOrigin(origin);
+}
+
+}  // namespace
+
 bool
 SecurityPolicy::OriginAllowed(HttpRequest const& request) const noexcept {
    return OriginAllowedForPeer(request, {});
@@ -89,48 +109,27 @@ SecurityPolicy::OriginAllowedForPeer(
    }
 
    try {
-      if (std::ranges::any_of(allowed_origins_, [&origin](std::string const& allowed) {
-             return AsciiIEquals(*origin, allowed);
-          })) {
+      bool const listed = ListedOrigin(*origin, allowed_origins_);
+      if (listed) {
          return true;
       }
 
-      if (
-        IsLoopbackPeerText(peer)
-        && std::ranges::any_of(options_.loopback_origins_, [&origin](std::string const& allowed) {
-              return AsciiIEquals(*origin, allowed);
-           })
-      ) {
+      bool const loopback_listed = LoopbackListedOrigin(*origin, peer);
+      if (loopback_listed) {
          return true;
       }
 
-      // A browser page served by this listener connects back to the authority it was loaded from.
-      // The Host header has already passed the authority allow-list in the transport; checking it
-      // here as well keeps direct policy users at the same security boundary. Unrelated origins
-      // from `allowed_hosts_` are deliberately not accepted: only this exact request authority is.
-      if (
-        (options_.exposure_ == Exposure::LAN) && options_.allow_lan_origins_
-        && OriginMatchesHost(request, options_.allowed_hosts_)
-      ) {
+      bool const lan_allowed = AllowedLanOrigin(request, *origin, peer);
+      if (lan_allowed) {
          return true;
       }
 
       // A loopback-only server is reachable only from this machine; accepting any loopback origin
       // keeps local development servers on other ports working while refusing every web page
       // hosted elsewhere. An explicit origin list replaces the shortcut.
-      if (
-        (options_.exposure_ == Exposure::LOCAL) && !explicit_origins_ && IsLoopbackOrigin(*origin)
-      ) {
-         return true;
-      }
-
-      // Likewise, a loopback page in the LAN profile may use another local port. Remote peers
-      // cannot claim a loopback address, and `allow_lan_origins_` lets an operator disable both
-      // LAN shortcuts at once.
-      if (
-        (options_.exposure_ == Exposure::LAN) && options_.allow_lan_origins_
-        && IsLoopbackPeerText(peer) && IsLoopbackOrigin(*origin)
-      ) {
+      bool const local_loopback =
+        IsLocalLoopbackOrigin(*origin, options_.exposure_ == Exposure::LOCAL, explicit_origins_);
+      if (local_loopback) {
          return true;
       }
 
@@ -138,6 +137,37 @@ SecurityPolicy::OriginAllowedForPeer(
    } catch (...) {
       return false;
    }
+}
+
+bool
+SecurityPolicy::LoopbackListedOrigin(
+  std::string_view origin,
+  std::string_view peer
+) const noexcept {
+   return IsLoopbackPeerText(peer) && ListedOrigin(origin, options_.loopback_origins_);
+}
+
+bool
+SecurityPolicy::AllowedLanOrigin(
+  HttpRequest const& request,
+  std::string_view   origin,
+  std::string_view   peer
+) const {
+   if ((options_.exposure_ != Exposure::LAN) || !options_.allow_lan_origins_) {
+      return false;
+   }
+
+   // A browser page served by this listener connects back to the authority it was loaded from.
+   // The Host header has already passed the authority allow-list in the transport; checking it
+   // here as well keeps direct policy users at the same security boundary. Unrelated origins
+   // from `allowed_hosts_` are deliberately not accepted: only this exact request authority is.
+   if (OriginMatchesHost(request, options_.allowed_hosts_)) {
+      return true;
+   }
+
+   // A loopback page in the LAN profile may use another local port. Remote peers cannot claim a
+   // loopback address.
+   return IsLoopbackPeerText(peer) && IsLoopbackOrigin(origin);
 }
 
 bool
@@ -236,6 +266,25 @@ SecurityPolicy::Authorize(
       return result;
    }
 
+   return ResolveAuthorization(
+     std::move(result), request, peer, any_credential_ok, has_origin, upgrade
+   );
+}
+
+bool
+SecurityPolicy::AllowsPublicLanUpgrade(HttpRequest const& request, bool has_origin) const {
+   return (options_.exposure_ == Exposure::LAN) && has_origin && !AnyCredentialPresented(request);
+}
+
+SecurityPolicy::Authorization
+SecurityPolicy::ResolveAuthorization(
+  Authorization      result,
+  HttpRequest const& request,
+  std::string_view   peer,
+  bool               any_credential_ok,
+  bool               has_origin,
+  bool               upgrade
+) const {
    if (RequiresSecret()) {
       if (!any_credential_ok) {
          return RefuseUnauthorized(std::move(result), request, peer);
@@ -244,17 +293,16 @@ SecurityPolicy::Authorize(
       return AllowRequest(std::move(result));
    }
 
-   // In LAN, browser upgrades are admitted by the accepted-origin check and are deliberately
-   // public, just like the HTTP pages they come from. Originless loopback clients retain the
-   // originless-client rule below, and an invalid credential is still refused rather than ignored.
-   bool const lan_public_upgrade =
-     (options_.exposure_ == Exposure::LAN) && has_origin && !AnyCredentialPresented(request);
-
-   if (
-     upgrade && !any_credential_ok && !lan_public_upgrade
-     && !OriginlessLocalClient(request, has_origin)
-   ) {
-      return RefuseUnauthorized(std::move(result), request, peer);
+   if (upgrade && !any_credential_ok) {
+      // In LAN, browser upgrades are admitted by the accepted-origin check and are deliberately
+      // public, just like the HTTP pages they come from. Originless loopback clients retain the
+      // originless-client rule below, and an invalid credential is still refused rather than
+      // ignored.
+      if (
+        !AllowsPublicLanUpgrade(request, has_origin) && !OriginlessLocalClient(request, has_origin)
+      ) {
+         return RefuseUnauthorized(std::move(result), request, peer);
+      }
    }
 
    return AllowRequest(std::move(result));
