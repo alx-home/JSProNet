@@ -22,6 +22,18 @@
     <a style="text-decoration: none; display: inline-block;" href="https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d">
         <img alt="Coverage" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=coverage">
     </a>
+    <a style="text-decoration: none; display: inline-block;" href="https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d">
+        <img alt="Duplicated Lines (%)" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=duplicated_lines_density">
+    </a>
+    <a style="text-decoration: none; display: inline-block;" href="https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d">
+        <img alt="Security Hotspots" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=security_hotspots">
+    </a>
+    <a style="text-decoration: none; display: inline-block;" href="https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d">
+        <img alt="Security Issues" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=software_quality_security_issues">
+    </a>
+    <a style="text-decoration: none; display: inline-block;" href="https://sonarqube.alex-home.fr/dashboard?id=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d">
+        <img alt="Reliability Rating" src="https://sonarqube.alex-home.fr/api/project_badges/measure?project=alx-home_JSProNet_1c9b4e5f-bf69-4723-8fca-940794c19e7d&metric=software_quality_reliability_rating">
+    </a>
 </p>
 
 <p align="center">
