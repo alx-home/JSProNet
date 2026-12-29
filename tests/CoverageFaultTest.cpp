@@ -42,6 +42,8 @@ SOFTWARE.
 #include <jspronet/websocket/WebSocketHandshake.h>
 #include <jspronet/websocket/WebSocketProtocol.h>
 
+#include "../src/server/SecurityDetail.h"
+
 #include <promise/Pool.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -49,6 +51,7 @@ SOFTWARE.
 
 #if defined(__linux__)
 
+#   include <array>
 #   include <bit>
 #   include <cerrno>
 #   include <chrono>
@@ -56,6 +59,9 @@ SOFTWARE.
 #   include <cstdint>
 #   include <filesystem>
 #   include <fstream>
+#   include <arpa/inet.h>
+#   include <ifaddrs.h>
+#   include <net/if.h>
 #   include <netdb.h>
 #   include <pthread.h>
 #   include <stdexcept>
@@ -71,12 +77,13 @@ namespace {
 using namespace std::chrono_literals;
 
 #   if defined(COVERAGE_FAULT_ZLIB) || defined(COVERAGE_FAULT_BROTLI)
-constexpr std::size_t               COMPRESS_BODY_BYTES = 4096;
+constexpr std::size_t COMPRESS_BODY_BYTES = 4096;
 #   endif
-constexpr std::uint16_t             HTTP_PORT           = 80;
+constexpr std::uint16_t             HTTP_PORT = 80;
 constexpr std::chrono::milliseconds CONNECT_TIMEOUT{500};
 constexpr std::chrono::milliseconds WAIT_BUDGET{5'000};
 constexpr int                       WSL_FAULT_QUEUE_ERROR = -500;
+constexpr std::size_t               FAKE_INTERFACE_COUNT  = 7;
 
 /** @brief View a socket address as the generic `sockaddr` the socket API takes. */
 template <typename ADDRESS>
@@ -109,6 +116,12 @@ enum class Fault {
    EPOLL_WAIT_IO,
    EPOLL_WAIT_INTR,
    WS_QUEUE_EX,
+   GETHOSTNAME,
+   GETIFADDRS,
+   GETIFADDRS_FAKE,
+   INET_NTOP_IFADDRS,
+   INET_NTOP_V4,
+   INET_NTOP_V6,
 #   if defined(COVERAGE_FAULT_ZLIB)
    DEFLATE_INIT,
    INFLATE_INIT,
@@ -174,6 +187,22 @@ FakeResolverResults&
 Fakes() noexcept {
    static std::shared_ptr<FakeResolverResults> const RESULTS =
      std::make_shared<FakeResolverResults>();
+   return *RESULTS;
+}
+
+/** @brief Synthetic interface list returned by the wrapped `getifaddrs`. */
+struct FakeInterfaces {
+   std::array<ifaddrs, FAKE_INTERFACE_COUNT> entries_{};
+   sockaddr_storage                          storage_{};
+   sockaddr_in                               ipv4_loopback_{};
+   sockaddr_in                               ipv4_link_local_{};
+   sockaddr_in                               ipv4_lan_{};
+   sockaddr_in                               ipv4_second_{};
+};
+
+FakeInterfaces&
+InterfaceFakes() noexcept {
+   static std::shared_ptr<FakeInterfaces> const RESULTS = std::make_shared<FakeInterfaces>();
    return *RESULTS;
 }
 
@@ -285,6 +314,10 @@ int  __real_epoll_ctl(int, int, int, void*);
 int  __real_epoll_wait(int, void*, int, int);
 int  __real_wslay_event_queue_msg_ex(void*, void const*, unsigned char);
 int  __real_pthread_setname_np(pthread_t, char const*);
+int         __real_gethostname(char*, size_t);
+int         __real_getifaddrs(ifaddrs**);
+void        __real_freeifaddrs(ifaddrs*);
+char const* __real_inet_ntop(int, void const*, char*, socklen_t);
 #   if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
 void* __real_SSL_CTX_new(void const*);
 long  __real_SSL_CTX_ctrl(void*, int, long, void*);
@@ -447,6 +480,59 @@ __wrap_wslay_event_queue_msg_ex(void* context, void const* message, unsigned cha
 int
 __wrap_pthread_setname_np(pthread_t thread, char const* name) {
    return Consume(Fault::PTHREAD_NAME) ? EIO : __real_pthread_setname_np(thread, name);
+}
+
+int
+__wrap_gethostname(char* name, size_t length) {
+   if (Consume(Fault::GETHOSTNAME)) {
+      return -1;
+   }
+   return __real_gethostname(name, length);
+}
+
+int
+__wrap_getifaddrs(ifaddrs** interfaces) {
+   if (Consume(Fault::GETIFADDRS)) {
+      if (interfaces != nullptr) {
+         *interfaces = nullptr;
+      }
+      errno = EIO;
+      return -1;
+   }
+   auto const active = ActiveFault().load();
+   if (active == Fault::GETIFADDRS_FAKE || active == Fault::INET_NTOP_IFADDRS) {
+      if (interfaces != nullptr) {
+         *interfaces = &InterfaceFakes().entries_.front();
+      }
+      return 0;
+   }
+   return __real_getifaddrs(interfaces);
+}
+
+void
+__wrap_freeifaddrs(ifaddrs* interfaces) {
+   auto const& fakes = InterfaceFakes();
+   if (interfaces == &fakes.entries_.front()) {
+      return;
+   }
+   __real_freeifaddrs(interfaces);
+}
+
+char const*
+__wrap_inet_ntop(int family, void const* source, char* destination, socklen_t size) {
+   if (
+     (family == AF_INET) && (source == &InterfaceFakes().ipv4_lan_.sin_addr)
+     && Consume(Fault::INET_NTOP_IFADDRS)
+   ) {
+      return nullptr;
+   }
+   if (family == AF_INET && Consume(Fault::INET_NTOP_V4)) {
+      return nullptr;
+   }
+   if (family == AF_INET6 && Consume(Fault::INET_NTOP_V6)) {
+      return nullptr;
+   }
+   return __real_inet_ntop(family, source, destination, size);
 }
 
 #   if defined(JSPRONET_HAS_TLS) && JSPRONET_HAS_TLS
@@ -878,6 +964,108 @@ TEST_CASE("TcpConnector reports resolver failures and unusable addresses", "[cov
 TEST_CASE("Security token generation reports OS randomness failure", "[coverage][fault]") {
    FaultGuard guard{Fault::RAND};
    REQUIRE_THROWS_WITH(transport::RandomTokenHex(16), "RAND_bytes failed to produce random bytes");
+}
+
+TEST_CASE(
+  "Local host discovery tolerates OS failures and filters interfaces",
+  "[coverage][fault]"
+) {
+   // gethostname failure leaves the discovered host list empty.
+   {
+      FaultGuard guard{Fault::GETHOSTNAME};
+      REQUIRE(transport::LocalHostNames().empty());
+   }
+
+   // getifaddrs failure leaves the discovered address list empty.
+   {
+      FaultGuard guard{Fault::GETIFADDRS};
+      REQUIRE(transport::LocalHostAddresses().empty());
+   }
+
+   // Synthetic interface list. Entries with a null address, a non-AF_INET family, loopback flags
+   // or no IFF_UP flag are skipped, as are link-local addresses and addresses whose formatting
+   // fails. Usable LAN addresses are retained in sorted order.
+   {
+      auto& fakes = InterfaceFakes();
+      fakes       = FakeInterfaces{};
+
+      fakes.storage_.ss_family = AF_UNIX;
+      auto set_address         = [](sockaddr_in& address, char const* text) {
+         address.sin_family = AF_INET;
+         REQUIRE(::inet_pton(AF_INET, text, &address.sin_addr) == 1);
+      };
+      set_address(fakes.ipv4_loopback_, "127.0.0.1");
+      set_address(fakes.ipv4_link_local_, "169.254.10.20");
+      set_address(fakes.ipv4_lan_, "192.168.1.42");
+      set_address(fakes.ipv4_second_, "10.0.0.5");
+
+      std::size_t next_index = 0;
+      ifaddrs*    previous   = nullptr;
+      auto        append     = [&](sockaddr* address, unsigned flags) {
+         auto& entry = fakes.entries_.at(next_index);
+         ++next_index;
+         entry.ifa_addr  = address;
+         entry.ifa_flags = flags;
+         entry.ifa_next  = nullptr;
+         if (previous != nullptr) {
+            previous->ifa_next = &entry;
+         }
+         previous = &entry;
+      };
+
+      append(nullptr, 0);
+      append(SockAddr(fakes.storage_), 0);
+      append(SockAddr(fakes.ipv4_loopback_), IFF_UP | IFF_LOOPBACK);
+      append(SockAddr(fakes.ipv4_lan_), IFF_LOOPBACK);
+      append(SockAddr(fakes.ipv4_link_local_), IFF_UP);
+      append(SockAddr(fakes.ipv4_lan_), IFF_UP);
+      append(SockAddr(fakes.ipv4_second_), IFF_UP);
+
+      FaultGuard guard{Fault::GETIFADDRS_FAKE};
+      REQUIRE(
+        transport::LocalHostAddresses() == std::vector<std::string>{"10.0.0.5", "192.168.1.42"}
+      );
+   }
+
+   // inet_ntop failure while formatting an interface address leaves that address out.
+   {
+      auto& fakes                   = InterfaceFakes();
+      fakes                         = FakeInterfaces{};
+      fakes.ipv4_lan_.sin_family    = AF_INET;
+      fakes.ipv4_second_.sin_family = AF_INET;
+      REQUIRE(::inet_pton(AF_INET, "192.168.1.42", &fakes.ipv4_lan_.sin_addr) == 1);
+      REQUIRE(::inet_pton(AF_INET, "10.0.0.5", &fakes.ipv4_second_.sin_addr) == 1);
+
+      auto* first       = &fakes.entries_.front();
+      first->ifa_addr   = SockAddr(fakes.ipv4_lan_);
+      first->ifa_flags  = IFF_UP;
+      auto* second      = &fakes.entries_.at(1);
+      second->ifa_addr  = SockAddr(fakes.ipv4_second_);
+      second->ifa_flags = IFF_UP;
+      first->ifa_next   = second;
+      second->ifa_next  = nullptr;
+
+      FaultGuard guard{Fault::INET_NTOP_IFADDRS};
+      REQUIRE(transport::LocalHostAddresses() == std::vector<std::string>{"10.0.0.5"});
+   }
+
+   // inet_ntop failures in address normalization.
+   {
+      FaultGuard guard{Fault::INET_NTOP_V4};
+      REQUIRE(transport::detail::NormalizeAddress("192.0.2.10").empty());
+   }
+   {
+      FaultGuard guard{Fault::INET_NTOP_V6};
+      REQUIRE(transport::detail::NormalizeAddress("2001:db8::1").empty());
+   }
+   {
+      FaultGuard guard{Fault::INET_NTOP_V4};
+      REQUIRE(transport::detail::NormalizeClientAddress("::ffff:192.0.2.10") == "::/64");
+   }
+   {
+      FaultGuard guard{Fault::INET_NTOP_V6};
+      REQUIRE(transport::detail::NormalizeClientAddress("2001:db8::1") == "2001:db8::1");
+   }
 }
 #else
 

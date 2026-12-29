@@ -171,7 +171,9 @@ curl.exe -s -i $base/health
 ```
 
 In `local` exposure, `200` responses also mint a `jspronet_session` cookie (`HttpOnly`,
-`SameSite=Strict`) when the client has no valid session yet; `201 Created` does not.
+`SameSite=Strict`) when the client has no valid session yet; `201 Created` does not. `lan` exposure
+does not require a shared secret for same-origin browser WebSockets and prints the discovered
+adapter URLs on stderr; see [Local-network exposure](../docs/SECURITY_DEPLOYMENT.md#1-choose-an-exposure-profile).
 
 The per-client token bucket can be made obvious from the command line:
 
@@ -353,10 +355,11 @@ even though the parser reads it. Details the example relies on:
 
 ## What is (and is not) configured here
 
-- `transport::Secure` is always used, in `local` or `reverse-proxy` exposure. It hardens limits
-  (8 KiB headers, 64 KiB bodies, 1 MiB WebSocket messages), timeouts, connection caps and installs
-  the request guard, response filter and access log. Cleartext HTTP/2 (`h2c`) is disabled; HTTP/2
-  over TLS belongs to the proxy or to the `direct` profile.
+- `transport::Secure` is always used, in `local`, `lan` or `reverse-proxy` exposure. It hardens
+  limits (8 KiB headers, 64 KiB bodies, 1 MiB WebSocket messages), timeouts, connection caps and
+  installs the request guard, response filter and access log (`lan` keeps `Limits::Default()` and
+  regular timeouts for trusted local networks). Cleartext HTTP/2 (`h2c`) is disabled; HTTP/2 over
+  TLS belongs to the proxy or to the `direct` profile.
 - The example does not configure a TLS engine and therefore does not accept `--exposure direct`.
   See [`docs/SECURITY_DEPLOYMENT.md`](../docs/SECURITY_DEPLOYMENT.md) for the full deployment
   runbook, secret rotation, sessions and certificate reload.

@@ -58,7 +58,8 @@ namespace transport {
  * internet-facing listener, who may call it, how often, and what the responses must tell browsers.
  * This module supplies that policy in one place:
  *
- * - `SecurityOptions` describes a deployment profile (`LOCAL`, `REVERSE_PROXY` or `DIRECT`).
+ * - `SecurityOptions` describes a deployment profile (`LOCAL`, `LAN`, `REVERSE_PROXY` or
+ *   `DIRECT`).
  * - `Secure(config, options)` turns a default `ServerConfig` into a hardened one and installs the
  *   request guard, response filter and access log that enforce the profile.
  * - `SecurityPolicy` holds the runtime state (sessions, rate-limit buckets, options) and can be
@@ -70,12 +71,25 @@ namespace transport {
  *   WebSocket upgrades restricted to the configured origins (plus any loopback origin, because
  *   the server is loopback-only), session cookies issued to bootstrap browser clients. Non-browser
  *   clients may authenticate with the ephemeral per-instance token (`LocalToken()`).
+ * - `LAN`: listener exposed to a trusted local network for browser applications on other devices.
+ *   It binds `0.0.0.0` and, when `allowed_hosts_` is empty, automatically accepts this machine's
+ *   loopback names, host names and active interface addresses. Same-origin browser WebSocket
+ *   upgrades are accepted without a credential; additional origins (for example a custom
+ *   application scheme) can be supplied in `allowed_origins_`, or scoped to this machine with
+ *   `loopback_origins_`. Originless upgrades are admitted only from loopback non-browser clients
+ *   while `allow_originless_upgrades_` is true. No shared secret is required, but a credential
+ *   presented on an upgrade is checked and refused when it is invalid.
  * - `REVERSE_PROXY`: listener bound to loopback behind a TLS-terminating reverse proxy. Every
  *   request and upgrade must carry the shared secret (proxy-injected header, bearer token, query
  *   token) or a valid session cookie. `X-Forwarded-For` is honoured only from loopback peers.
  * - `DIRECT`: listener exposed without a proxy. TLS is mandatory (a `Secured()` engine must be
  *   installed), HSTS is advertised, session cookies are marked `Secure`, and the same shared-secret
  *   rules as `REVERSE_PROXY` apply. `X-Forwarded-For` is never trusted.
+ *
+ * `LAN` is intended for trusted private networks only: traffic is cleartext and same-origin
+ * browsers are admitted without a secret. The `Host` allow-list and same-origin upgrade check
+ * still stop DNS rebinding and cross-site WebSocket hijacking. Use `REVERSE_PROXY` or `DIRECT`
+ * when traffic must be encrypted or callers authenticated.
  */
 
 /** @brief Hex encoding of raw bytes, lowercase. */
@@ -104,20 +118,48 @@ namespace transport {
  */
 [[nodiscard]] std::string RedactTarget(std::string_view target);
 
+/**
+ * @brief IPv4 addresses currently assigned to active, non-loopback network adapters.
+ *
+ * The result is lowercased, deduplicated and sorted; link-local, multicast and unspecified
+ * addresses are omitted. Useful for displaying connection URLs for a `LAN` listener.
+ */
+[[nodiscard]] std::vector<std::string> LocalHostAddresses();
+
+/**
+ * @brief Host names by which this machine is known on its local network.
+ *
+ * Includes the computer/NetBIOS and DNS names on Windows, or the system host name elsewhere.
+ * Normalized to lowercase, deduplicated and sorted.
+ */
+[[nodiscard]] std::vector<std::string> LocalHostNames();
+
+/**
+ * @brief Authorities this machine can be reached under on its loopback and local network.
+ *
+ * Combines `{"localhost", "127.0.0.1", "[::1]"}` with `LocalHostAddresses()` and
+ * `LocalHostNames()`. Suitable for `ServerConfig::allowed_hosts_` or
+ * `SecurityOptions::allowed_hosts_`.
+ */
+[[nodiscard]] std::vector<std::string> LocalAllowedHosts();
+
 /** @brief Deployment profile selecting the hardened defaults. */
 enum class Exposure : std::uint8_t {
    /** @brief Loopback-only desktop/local service. */
    LOCAL,
+   /** @brief Local-network listener for browser apps on other devices. */
+   LAN,
    /** @brief Loopback backend behind a TLS-terminating reverse proxy. */
    REVERSE_PROXY,
    /** @brief Public listener terminating TLS itself. */
    DIRECT,
 };
 
-/** @brief Profile name (`local`, `proxy`, `direct`). */
+/** @brief Profile name (`local`, `lan`, `proxy`, `direct`). */
 [[nodiscard]] std::string_view ExposureName(Exposure exposure) noexcept;
 
-/** @brief Parse a profile name (`local`, `proxy`/`reverse-proxy`, `direct`); `nullopt` otherwise.
+/** @brief Parse a profile name (`local`, `lan`, `proxy`/`reverse-proxy`, `direct`); `nullopt`
+ *  otherwise.
  */
 [[nodiscard]] std::optional<Exposure> ParseExposure(std::string_view name) noexcept;
 
@@ -328,16 +370,28 @@ struct SecurityOptions {
    /** @brief Profile; defaults to `LOCAL`. */
    Exposure exposure_{Exposure::LOCAL};
    /** @brief Listen address. Empty derives `127.0.0.1` for `LOCAL`/`REVERSE_PROXY`, `0.0.0.0` for
-    *  `DIRECT`. `LOCAL` and `REVERSE_PROXY` only accept loopback addresses. */
+    *  `LAN`/`DIRECT`. `LOCAL` and `REVERSE_PROXY` only accept loopback addresses. */
    std::string bind_address_{};
    /** @brief Authorities (hostnames, no port) the server answers to. Defaults to
-    *  `{"localhost", "127.0.0.1"}` for `LOCAL`; required for the other profiles. */
+    *  `{"localhost", "127.0.0.1"}` for `LOCAL`, and to `LocalAllowedHosts()` for `LAN` when empty;
+    *  required for the other profiles. */
    std::vector<std::string> allowed_hosts_{};
-   /** @brief Browser origins accepted on WebSocket upgrades. Empty derives them from
-    *  `allowed_hosts_` and the port. */
+   /** @brief Browser origins accepted on WebSocket upgrades from any peer.
+    *
+    * For `LOCAL`, `REVERSE_PROXY` and `DIRECT`, empty derives the origins from `allowed_hosts_`
+    * and the port, and a non-empty list replaces both the derived origins and the implicit
+    * loopback-origin shortcut. In `LAN`, the list is empty by default: same-origin browser
+    * requests are matched against the request authority instead (see `allow_lan_origins_`), and
+    * entries here add origins such as a custom application scheme without removing that check. */
    std::vector<std::string> allowed_origins_{};
+   /** @brief Origins accepted only from loopback peers.
+    *
+    * Exact, case-insensitive matches like `allowed_origins_`, restricted to requests whose peer
+    * address is loopback. Use this for a local application's own scheme or port when it must not
+    * be usable by other machines on the network. */
+   std::vector<std::string> loopback_origins_{};
    /** @brief Peers whose `X-Forwarded-For` is honoured. Empty defaults to loopback peers in
-    *  `REVERSE_PROXY`; never trusted in `DIRECT` or `LOCAL`. */
+    *  `REVERSE_PROXY`; never trusted in `DIRECT`, `LAN` or `LOCAL`. */
    std::vector<std::string> trusted_proxies_{};
    /** @brief Number of trusted proxies that append to `X-Forwarded-For`. The client address is
     *  selected that many hops from the right, so client-supplied entries on the left are ignored.
@@ -348,8 +402,10 @@ struct SecurityOptions {
    /** @brief TLS engine to install. Required (and must report `Secured()`) for `DIRECT`. */
    std::shared_ptr<ITlsEngine> tls_{};
    /** @brief Whether an upgrade request without an `Origin` header is admitted (non-browser
-    *  clients such as the simulator panel or native tools). Such clients still need a credential
-    *  in the shared-secret profiles. */
+    *  clients such as native applications and command-line tools). Such clients still need a
+    *  credential in the shared-secret profiles. `LAN` admits them without a credential only when
+    *  the peer is loopback; set this to `false` to require an accepted `Origin` on every upgrade.
+    */
    bool allow_originless_upgrades_{true};
    /** @brief Whether successful responses issue a session cookie when the client has none. */
    bool issue_session_cookies_{true};
@@ -394,6 +450,13 @@ struct SecurityOptions {
    bool no_store_{true};
    /** @brief Bound port, used to derive the allowed browser origins. */
    std::uint16_t port_{0};
+   /** @brief Whether same-origin cleartext browser upgrades are accepted in the `LAN` profile.
+    *
+    * Enabled by default: a page served over `http://` by this listener may open its WebSocket with
+    * an `Origin` whose host and effective port match the request's `Host`, provided that host is
+    * in `allowed_hosts_`. Loopback pages may also use any loopback origin. Set to `false` to accept
+    * only `allowed_origins_` from remote peers in the `LAN` profile. */
+   bool allow_lan_origins_{true};
 };
 
 /**
@@ -416,8 +479,9 @@ public:
     *                      restarts.
     *
     * @throws std::invalid_argument when the profile requirements are not met: missing/too short
-    *         secret for `REVERSE_PROXY`/`DIRECT`, missing hosts, missing TLS engine for `DIRECT`,
-    *         non-loopback bind for `LOCAL`/`REVERSE_PROXY`, or an unknown header/cookie name.
+    *         secret for `REVERSE_PROXY`/`DIRECT`, missing hosts for `REVERSE_PROXY`/`DIRECT`,
+    * missing TLS engine for `DIRECT`, non-loopback bind for `LOCAL`/`REVERSE_PROXY`, or an unknown
+    *         header/cookie name.
     */
    explicit SecurityPolicy(
      SecurityOptions                options,
@@ -456,16 +520,17 @@ public:
     * @throws std::exception when the reload fails (the previous material stays active).
     */
    bool ReloadTls() noexcept(false) { return options_.tls_ != nullptr && options_.tls_->Reload(); }
-   /** @brief Whether every request must present the secret or a session (`REVERSE_PROXY`/`DIRECT`).
-    */
+   /** @brief Whether every request must present the secret or a session
+    *  (`REVERSE_PROXY`/`DIRECT`). */
    [[nodiscard]] bool RequiresSecret() const noexcept {
-      return options_.exposure_ != Exposure::LOCAL;
+      return (options_.exposure_ == Exposure::REVERSE_PROXY)
+             || (options_.exposure_ == Exposure::DIRECT);
    }
 
    /**
     * @brief Ephemeral per-instance token (64 hex characters), generated at construction.
     *
-    * In `LOCAL` profile it is the accepted secret; it is never written to logs or responses.
+    * In the `LOCAL` profile it is the accepted secret; it is never written to logs or responses.
     */
    [[nodiscard]] std::string_view LocalToken() const noexcept { return local_token_; }
 
@@ -692,9 +757,16 @@ private:
      std::string_view   peer,
      Authorization&     result
    ) const;
+   /** @brief Whether the request origin is acceptable for `peer` under the active profile. */
+   [[nodiscard]] bool
+   OriginAllowedForPeer(HttpRequest const& request, std::string_view peer) const noexcept;
    /** @brief Check the origin of an upgrade; on refusal fills `result` and returns true. */
-   bool
-   RejectUpgradeOrigin(HttpRequest const& request, bool has_origin, Authorization& result) const;
+   bool RejectUpgradeOrigin(
+     HttpRequest const& request,
+     bool               has_origin,
+     std::string_view   peer,
+     Authorization&     result
+   ) const;
    /** @brief Whether an unauthenticated originless upgrade is the allowed local native client. */
    [[nodiscard]] bool OriginlessLocalClient(HttpRequest const& request, bool has_origin) const;
    /** @brief Mark an authorization result as allowed and count it. */
@@ -759,7 +831,9 @@ private:
  * Fills in the listener address, limits, deadlines, connection policy, allowed authorities and
  * origins, disables cleartext HTTP/2 (`ServerConfig::http2_` is set to `false` for every profile),
  * installs the TLS engine from `options.tls_` when given, and wires `request_guard_`,
- * `response_filter_` and `access_log_` to a new `SecurityPolicy`. In `DIRECT`, HTTP/2 is still
+ * `response_filter_` and `access_log_` to a new `SecurityPolicy`. `LAN` keeps the regular transport
+ * limits, deadlines and connection policy instead of the internet-facing hardened presets, which
+ * are too tight for browser applications and local file transfers. In `DIRECT`, HTTP/2 is still
  * served over TLS when the installed engine advertises `"h2"` through ALPN: the handshake selects
  * it, not `http2_`.
  *

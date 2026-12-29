@@ -1273,6 +1273,316 @@ TEST_CASE("Security helpers cover remaining short-circuit branches", "[security]
    REQUIRE_FALSE(HeaderValue(direct_anonymous, "Set-Cookie").has_value());
 }
 
+TEST_CASE("LAN authority helpers handle malformed and normalized values", "[security][coverage]") {
+   using namespace transport::detail;
+
+   REQUIRE(IsLoopbackPeer("127.0.0.1"));
+   REQUIRE(IsLoopbackPeer("127.255.255.254"));
+   REQUIRE_FALSE(IsLoopbackPeer(""));
+   REQUIRE_FALSE(IsLoopbackPeer("192.0.2.1"));
+   REQUIRE_FALSE(IsLoopbackPeer("not-an-address"));
+   REQUIRE_FALSE(IsLoopbackPeer(std::string(65, '1')));
+
+   auto addresses = std::vector<std::string>{};
+   AppendLanAddress(addresses, "192.168.1.42");
+   AppendLanAddress(addresses, "10.0.0.5");
+   AppendLanAddress(addresses, "172.16.0.1");
+   AppendLanAddress(addresses, "not-an-address");
+   AppendLanAddress(addresses, "2001:db8::1");
+   AppendLanAddress(addresses, "169.254.10.20");
+   AppendLanAddress(addresses, "127.0.0.1");
+   AppendLanAddress(addresses, "0.0.0.0");
+   AppendLanAddress(addresses, "224.0.0.1");
+   REQUIRE(addresses == std::vector<std::string>{"192.168.1.42", "10.0.0.5", "172.16.0.1"});
+   auto names = std::vector<std::string>{};
+   AppendLanHostName(names, "Example.COM");
+   AppendLanHostName(names, "bad/host");
+   AppendLanHostName(names, "");
+   REQUIRE(names == std::vector<std::string>{"example.com"});
+
+   auto originless      = SecurityOptions{};
+   originless.exposure_ = Exposure::LOCAL;
+   REQUIRE(AllowsOriginlessUpgrade(originless, "127.0.0.1"));
+   originless.allow_originless_upgrades_ = false;
+   REQUIRE_FALSE(AllowsOriginlessUpgrade(originless, "127.0.0.1"));
+   originless.exposure_                  = Exposure::LAN;
+   originless.allow_originless_upgrades_ = true;
+   REQUIRE(AllowsOriginlessUpgrade(originless, "127.0.0.1"));
+   REQUIRE(AllowsOriginlessUpgrade(originless, "::1"));
+   REQUIRE_FALSE(AllowsOriginlessUpgrade(originless, "198.51.100.1"));
+   originless.allow_originless_upgrades_ = false;
+   REQUIRE_FALSE(AllowsOriginlessUpgrade(originless, "127.0.0.1"));
+
+   REQUIRE(IsLoopbackPeerText(" \t127.0.0.1 "));
+   REQUIRE(IsLoopbackPeerText("::1"));
+   REQUIRE(IsLoopbackPeerText("0:0:0:0:0:0:0:1"));
+   REQUIRE(IsLoopbackPeerText("::1%7"));
+   REQUIRE(IsLoopbackPeerText("::ffff:127.0.0.1"));
+   REQUIRE(IsLoopbackPeerText("0:0:0:0:0:ffff:7f00:1"));
+   REQUIRE_FALSE(IsLoopbackPeerText(""));
+   REQUIRE_FALSE(IsLoopbackPeerText("   "));
+   REQUIRE_FALSE(IsLoopbackPeerText("%7"));
+   REQUIRE_FALSE(IsLoopbackPeerText(std::string(65, '1')));
+   REQUIRE_FALSE(IsLoopbackPeerText("::ffff:192.0.2.1"));
+   REQUIRE_FALSE(IsLoopbackPeerText("::ffff:0a00:0001"));
+   REQUIRE_FALSE(IsLoopbackPeerText("2001:db8::1"));
+   REQUIRE_FALSE(IsLoopbackPeerText("2001:db8:0:0:0:0:0:1"));
+   REQUIRE_FALSE(IsLoopbackPeerText("not-an-address"));
+
+   REQUIRE(NormalizeHostName("  Example.COM... ") == "example.com");
+   REQUIRE(NormalizeHostName("...").empty());
+   REQUIRE(NormalizeHostName("").empty());
+   std::vector<std::string> const invalid_hosts{
+     "bad host",
+     "bad/host",
+     "bad\\host",
+     "bad@host",
+     "bad?host",
+     "bad#host",
+     "bad[host]",
+     "bad:host",
+     std::string(1, '\x7f'),
+   };
+   for (auto const& invalid : invalid_hosts) {
+      INFO(invalid);
+      REQUIRE(NormalizeHostName(invalid).empty());
+   }
+
+   REQUIRE(NormalizeAddress(" 192.0.2.10 ") == "192.0.2.10");
+   REQUIRE(NormalizeAddress("192.168.1.1") == "192.168.1.1");
+   REQUIRE(NormalizeAddress("0:0:0:0:0:0:0:1") == "::1");
+   REQUIRE(NormalizeAddress("2001:DB8:0:0::1") == "2001:db8::1");
+   REQUIRE(NormalizeAddress("").empty());
+   REQUIRE(NormalizeAddress("not-an-address").empty());
+   REQUIRE(NormalizeAddress(std::string(65, '1')).empty());
+
+   auto values = std::vector<std::string>{"b", "a", "b", "c", "a"};
+   SortUnique(values);
+   REQUIRE(values == std::vector<std::string>{"a", "b", "c"});
+   std::vector<std::string> empty_values{};
+   SortUnique(empty_values);
+   REQUIRE(empty_values.empty());
+
+   REQUIRE_FALSE(ParseAuthority("").has_value());
+   REQUIRE_FALSE(ParseAuthority("  ").has_value());
+   REQUIRE(
+     ParseAuthority("Example.COM.:8080")
+     == std::make_pair(std::string{"example.com"}, std::optional<std::string>{"8080"})
+   );
+   REQUIRE(
+     ParseAuthority("192.0.2.7")
+     == std::make_pair(std::string{"192.0.2.7"}, std::optional<std::string>{})
+   );
+   REQUIRE(
+     ParseAuthority("[2001:db8::1]")
+     == std::make_pair(std::string{"[2001:db8::1]"}, std::optional<std::string>{})
+   );
+   REQUIRE(
+     ParseAuthority("[::1]:00080")
+     == std::make_pair(std::string{"[::1]"}, std::optional<std::string>{"80"})
+   );
+   for (auto const* invalid :
+        {"example.com:",
+         "example.com:0",
+         "example.com:00000",
+         "example.com:65536",
+         "example.com:abc",
+         "example.com:-1",
+         "example.com:999999999999",
+         ":8080",
+         "[::1",
+         "[]",
+         "[::1]x",
+         "[::1]:",
+         "[::1]:0",
+         "[::1]:99999",
+         "[192.0.2.1]",
+         "[::1]x:80",
+         "[::1][::1]",
+         "[::1][",
+         "[[::1]]",
+         "[[::1]",
+         "bad host",
+         "bad/host",
+         "::1",
+         "bad]host",
+         "bad[host",
+         "[::1]]",
+         "[192.168.1.1]:8080"}) {
+      INFO(invalid);
+      REQUIRE_FALSE(ParseAuthority(invalid).has_value());
+   }
+   REQUIRE(ParseAuthority("[::1") == std::nullopt);
+   REQUIRE(ParseAuthority("[.]") == std::nullopt);
+   REQUIRE(ParseAuthority("[::1]]") == std::nullopt);
+   REQUIRE(ParseAuthority("[fe80::1%eth0]") == std::nullopt);
+
+   REQUIRE_FALSE(ParseOriginAuthority("").has_value());
+   REQUIRE_FALSE(ParseOriginAuthority("example.com").has_value());
+   REQUIRE_FALSE(ParseOriginAuthority("ftp://example.com").has_value());
+   REQUIRE_FALSE(ParseOriginAuthority("http://example.com/path").has_value());
+   REQUIRE_FALSE(ParseOriginAuthority("http://example.com?query").has_value());
+   REQUIRE_FALSE(ParseOriginAuthority("http://example.com#fragment").has_value());
+   REQUIRE(ParseOriginAuthority("http://Example.COM:80").has_value());
+   REQUIRE(
+     ParseOriginAuthority("HTTPS://192.0.2.7:443")
+     == std::make_pair(std::string{"192.0.2.7"}, std::optional<std::string>{"443"})
+   );
+
+   auto const allowed =
+     std::vector<std::string>{"192.0.2.10", "Example.COM", "[2001:db8::1]", "bad/host"};
+   auto const matches = [&allowed](std::string origin, std::string host) {
+      return OriginMatchesHost(
+        MakeRequest(Method::GET, "/", {{"Origin", std::move(origin)}, {"Host", std::move(host)}}),
+        allowed
+      );
+   };
+   REQUIRE_FALSE(OriginMatchesHost(MakeRequest(Method::GET, "/"), allowed));
+   REQUIRE_FALSE(
+     OriginMatchesHost(MakeRequest(Method::GET, "/", {{"Origin", "http://example.com"}}), allowed)
+   );
+   REQUIRE_FALSE(
+     OriginMatchesHost(MakeRequest(Method::GET, "/", {{"Host", "example.com"}}), allowed)
+   );
+   REQUIRE_FALSE(OriginMatchesHost(
+     MakeRequest(Method::GET, "/", {{"Origin", ""}, {"Host", "example.com"}}), allowed
+   ));
+   REQUIRE_FALSE(OriginMatchesHost(
+     MakeRequest(Method::GET, "/", {{"Origin", "http://example.com"}, {"Host", ""}}), allowed
+   ));
+   REQUIRE_FALSE(OriginMatchesHost(
+     MakeRequest(Method::GET, "/", {{"Origin", "http://example.com"}, {"Host", "bad host"}}),
+     allowed
+   ));
+   REQUIRE(matches("http://example.com", "EXAMPLE.Com"));
+   REQUIRE(matches("http://example.com", "example.com:80"));
+   REQUIRE(matches("http://example.com:80", "example.com"));
+   REQUIRE(matches("http://192.0.2.10:8000", "192.0.2.10:8000"));
+   REQUIRE(matches("http://[2001:0db8::1]:8000", "[2001:db8::1]:8000"));
+   REQUIRE_FALSE(matches("https://example.com", "example.com"));
+   REQUIRE_FALSE(matches("http://example.com:81", "example.com"));
+   REQUIRE_FALSE(matches("http://example.com", "example.com:8000"));
+   REQUIRE_FALSE(matches("http://example.com", "other.example.com"));
+   REQUIRE_FALSE(matches("http://other.example", "example.com"));
+   REQUIRE_FALSE(matches("http://192.0.2.11", "192.0.2.11"));
+   REQUIRE_FALSE(matches("null", "example.com"));
+   REQUIRE_FALSE(matches("http://example.com/path", "example.com"));
+   REQUIRE_FALSE(matches("http://example.com", "bad host"));
+
+   SecurityOptions lan{};
+   lan.exposure_      = Exposure::LAN;
+   lan.allowed_hosts_ = {"example.com"};
+   lan.port_          = COVERAGE_PORT;
+   lan.log_access_    = false;
+   SecurityPolicy policy{lan};
+
+   REQUIRE(policy.OriginAllowed(MakeRequest(
+     Method::GET, "/", {{"Host", "example.com:8080"}, {"Origin", "http://example.com:8080"}}
+   )));
+   REQUIRE_FALSE(policy.OriginAllowed(MakeRequest(Method::GET, "/")));
+   REQUIRE_FALSE(policy.OriginAllowed(MakeRequest(Method::GET, "/", {{"Origin", ""}})));
+   REQUIRE_FALSE(policy.OriginAllowed(MakeRequest(
+     Method::GET, "/", {{"Host", "example.com:8080"}, {"Origin", "https://example.com:8080"}}
+   )));
+   REQUIRE_FALSE(policy.OriginAllowed(
+     MakeRequest(Method::GET, "/", {{"Host", "example.com"}, {"Origin", "http://example.com:8081"}})
+   ));
+   REQUIRE_FALSE(policy.OriginAllowed(
+     MakeRequest(Method::GET, "/", {{"Host", "other.example"}, {"Origin", "http://other.example"}})
+   ));
+
+   // Originless LAN upgrades are admitted from loopback only, while an explicit origin list still
+   // applies to remote peers when the same-origin shortcut is disabled.
+   REQUIRE(policy.Authorize(MakeRequest(Method::GET, "/"), "127.0.0.1", true).allowed_);
+   REQUIRE_FALSE(policy.Authorize(MakeRequest(Method::GET, "/"), "198.51.100.1", true).allowed_);
+   REQUIRE(
+     policy
+       .Authorize(
+         MakeRequest(Method::GET, "/", {{"Host", "example.com"}, {"Origin", "http://example.com"}}),
+         "198.51.100.1",
+         true
+       )
+       .allowed_
+   );
+   auto explicit_lan               = lan;
+   explicit_lan.allowed_origins_   = {"custom://allowed"};
+   explicit_lan.allow_lan_origins_ = false;
+   SecurityPolicy explicit_policy{explicit_lan};
+   REQUIRE(explicit_policy
+             .Authorize(
+               MakeRequest(Method::GET, "/", {{"Origin", "custom://allowed"}}), "198.51.100.1", true
+             )
+             .allowed_);
+   REQUIRE_FALSE(
+     explicit_policy
+       .Authorize(
+         MakeRequest(Method::GET, "/", {{"Host", "example.com"}, {"Origin", "http://example.com"}}),
+         "198.51.100.1",
+         true
+       )
+       .allowed_
+   );
+   REQUIRE_FALSE(explicit_policy
+                   .Authorize(
+                     MakeRequest(Method::GET, "/", {{"Origin", "http://127.0.0.1:9000"}}),
+                     "::ffff:127.0.0.1",
+                     true
+                   )
+                   .allowed_);
+   auto local_lan                       = lan;
+   local_lan.allow_lan_origins_         = false;
+   local_lan.allow_originless_upgrades_ = false;
+   SecurityPolicy local_lan_policy{local_lan};
+   REQUIRE_FALSE(local_lan_policy
+                   .Authorize(
+                     MakeRequest(Method::GET, "/", {{"Origin", "http://localhost:9000"}}),
+                     "::ffff:127.0.0.1",
+                     true
+                   )
+                   .allowed_);
+   auto loopback_lan               = lan;
+   loopback_lan.allow_lan_origins_ = true;
+   SecurityPolicy loopback_lan_policy{loopback_lan};
+   REQUIRE(loopback_lan_policy
+             .Authorize(
+               MakeRequest(Method::GET, "/", {{"Origin", "http://localhost:9000"}}),
+               "::ffff:127.0.0.1",
+               true
+             )
+             .allowed_);
+
+   // An empty Origin follows the configured originless-upgrade rule.
+   auto strict_originless                       = explicit_lan;
+   strict_originless.allow_originless_upgrades_ = false;
+   SecurityPolicy strict_originless_policy{strict_originless};
+   REQUIRE_FALSE(strict_originless_policy
+                   .Authorize(MakeRequest(Method::GET, "/", {{"Origin", ""}}), "::1", true)
+                   .allowed_);
+   REQUIRE_FALSE(
+     strict_originless_policy.Authorize(MakeRequest(Method::GET, "/"), "::1", true).allowed_
+   );
+   REQUIRE(explicit_policy.Authorize(MakeRequest(Method::GET, "/", {{"Origin", ""}}), "::1", true)
+             .allowed_);
+   REQUIRE_FALSE(policy.OriginAllowed(MakeRequest(Method::GET, "/", {{"Origin", ""}})));
+   REQUIRE(
+     policy.Authorize(MakeRequest(Method::GET, "/", {{"Origin", ""}}), "127.0.0.1", true).allowed_
+   );
+   REQUIRE_FALSE(
+     policy
+       .Authorize(
+         MakeRequest(Method::GET, "/", {{"Authorization", "Bearer wrong"}}), "127.0.0.1", true
+       )
+       .allowed_
+   );
+   REQUIRE_FALSE(
+     policy
+       .Authorize(
+         MakeRequest(Method::GET, "/", {{"Cookie", "jspronet_session=invalid"}}), "127.0.0.1", true
+       )
+       .allowed_
+   );
+}
+
 TEST_CASE("Default retained readiness lease reports unavailability", "[security][coverage]") {
    SocketReadiness::Retained lease{};
    REQUIRE(std::string{lease.BackendName()} == "none");
