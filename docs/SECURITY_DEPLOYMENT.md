@@ -553,6 +553,24 @@ first argument is the corpus directory: libFuzzer writes newly discovered inputs
 between runs (the CI caches it the same way). A crash writes `crash-*` into the corpus directory
 and the process exits non-zero; reproduce with `./build-fuzz/<target> <crash-file>`.
 
+### OSS-Fuzz integration
+
+The OSS-Fuzz project definition for upstream submission lives under `.github/oss-fuzz/jspronet/`
+(`project.yaml`, `Dockerfile`, `build.sh`). It builds the same four harnesses with the OSS-Fuzz
+toolchain and links them against `$LIB_FUZZING_ENGINE`; enable it from the library's CMake with
+`-DJSPRONET_BUILD_FUZZERS=ON -DJSPRONET_OSSFUZZ=ON`. The OSS-Fuzz `build.sh` also packages one
+`<target>_seed_corpus.zip` per harness.
+
+To reproduce the OSS-Fuzz build locally with the checked-in image and the working tree:
+
+```bash
+docker build -t jspronet-oss-fuzz .github/oss-fuzz/jspronet
+docker run --rm -e FUZZING_LANGUAGE=c++ \
+  -v "$PWD:/src/jspronet:ro" -v "$PWD/oss-fuzz-out:/out" jspronet-oss-fuzz
+docker run --rm -v "$PWD/oss-fuzz-out:/out:ro" --entrypoint bash jspronet-oss-fuzz \
+  -c '/out/FuzzHttpRequestParser -runs=100'
+```
+
 ## 10. Known limitations
 
 - mTLS is implemented in the OpenSSL engine (`client_ca_file_` / `require_client_cert_`); the

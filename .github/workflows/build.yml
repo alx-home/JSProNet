@@ -735,3 +735,48 @@ jobs:
           name: jspronet-release-windows-msvc-${{ github.ref_name }}
           if-no-files-found: error
           path: release-artifacts-msvc/
+
+  oss-fuzz-build:
+    name: OSS-Fuzz build smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build OSS-Fuzz project image
+        run: docker build -t jspronet-oss-fuzz .github/oss-fuzz/jspronet
+
+      - name: Build fuzz targets with the OSS-Fuzz toolchain
+        run: |
+          set -euo pipefail
+          mkdir -p oss-fuzz-out
+          docker run --rm -e FUZZING_LANGUAGE=c++ \
+            -v "$PWD:/src/jspronet:ro" \
+            -v "$PWD/oss-fuzz-out:/out" \
+            jspronet-oss-fuzz
+          test -x oss-fuzz-out/FuzzHttpRequestParser
+          test -x oss-fuzz-out/FuzzWebSocketHandshake
+          test -x oss-fuzz-out/FuzzWebSocketProtocol
+          test -x oss-fuzz-out/FuzzSecurityParsers
+          test -f oss-fuzz-out/FuzzHttpRequestParser_seed_corpus.zip
+          test -f oss-fuzz-out/FuzzWebSocketHandshake_seed_corpus.zip
+          test -f oss-fuzz-out/FuzzWebSocketProtocol_seed_corpus.zip
+          test -f oss-fuzz-out/FuzzSecurityParsers_seed_corpus.zip
+
+      - name: Smoke-run OSS-Fuzz targets
+        run: |
+          set -euo pipefail
+          for target in FuzzHttpRequestParser FuzzWebSocketHandshake FuzzWebSocketProtocol FuzzSecurityParsers; do
+            docker run --rm -v "$PWD/oss-fuzz-out:/out:ro" --entrypoint /bin/bash jspronet-oss-fuzz \
+              -c "/out/$target -runs=100"
+          done

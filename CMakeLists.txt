@@ -12,6 +12,30 @@ project(JSProNet VERSION 2.0.0 LANGUAGES C CXX)
 # `JSPRONET_CLANG_TIDY_STRICT=OFF` exists only as an escape hatch for local experiments.
 option(JSPRONET_CLANG_TIDY "Run clang-tidy on JSProNet targets as part of compilation" ON)
 option(JSPRONET_CLANG_TIDY_STRICT "Treat clang-tidy diagnostics as build errors" ON)
+option(JSPRONET_GCC_ANALYZER "Run GCC's static analyzer (-fanalyzer) on the selected JSProNet sources" OFF)
+set(
+    JSPRONET_GCC_ANALYZER_SOURCES
+    src/http/HttpRequestParser.cpp
+    src/http/HttpRequestReader.cpp
+    src/http/HttpResponseParser.cpp
+    src/http/HttpRequestSerializer.cpp
+    src/http/HttpResponse.cpp
+    src/http/Cookie.cpp
+    src/http/Query.cpp
+    src/http/Router.cpp
+    src/http/StaticFiles.cpp
+    src/http/Compression.cpp
+    src/websocket/WebSocketHandshake.cpp
+    src/websocket/WebSocketProtocol.cpp
+    src/server/Security.cpp
+    src/server/SecurityAuth.cpp
+    src/server/SecurityHosts.cpp
+    src/server/SecurityLog.cpp
+    src/server/SecurityRequest.cpp
+    src/server/SecuritySession.cpp
+    src/server/SecurityText.cpp
+    src/client/Url.cpp
+    CACHE STRING "Semicolon-separated JSProNet sources analyzed by JSPRONET_GCC_ANALYZER")
 # The helpers below are functions, so they can be called from subdirectories (examples/) or from a
 # parent project that adds JSProNet. Variables cached here are therefore visible everywhere.
 set(JSPRONET_CLANG_TIDY_COMMAND "" CACHE INTERNAL "clang-tidy command line applied by jspronet_enable_clang_tidy")
@@ -513,6 +537,27 @@ src/client/Url.cpp
 src/client/WebSocketClient.cpp
 )
 jspronet_enable_clang_tidy(JSProNet)
+if(JSPRONET_GCC_ANALYZER)
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        message(FATAL_ERROR "JSPRONET_GCC_ANALYZER requires the GNU C++ compiler")
+    endif()
+    if(NOT JSPRONET_GCC_ANALYZER_SOURCES)
+        message(FATAL_ERROR "JSPRONET_GCC_ANALYZER=ON but JSPRONET_GCC_ANALYZER_SOURCES is empty")
+    endif()
+    set(_jspronet_analyzed_sources "${JSPRONET_GCC_ANALYZER_SOURCES}")
+    foreach(source IN LISTS _jspronet_analyzed_sources)
+        if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${source}")
+            message(FATAL_ERROR "JSPRONET_GCC_ANALYZER_SOURCES lists a missing source: ${source}")
+        endif()
+        # Per-source rather than target-wide: -fanalyzer on the largest coroutine translation
+        # units takes minutes and can exhaust memory, while the protocol and security parsers
+        # complete in seconds. -Wno-error is placed after the target's -Werror so warnings are
+        # collected instead of stopping the reporting build at the first finding.
+        set_property(SOURCE "${source}" APPEND PROPERTY COMPILE_OPTIONS "-fanalyzer" "-Wno-error")
+    endforeach()
+    list(LENGTH _jspronet_analyzed_sources _jspronet_analyzed_count)
+    message(STATUS "JSProNet: GCC static analyzer enabled for ${_jspronet_analyzed_count} sources")
+endif()
 if(WIN32)
     target_compile_definitions(JSProNet PUBLIC JSPRONET_HAS_IOCP=1 JSPRONET_HAS_EPOLL=0)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -605,6 +650,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     option(JSPRONET_BUILD_TESTS "Build transport tests" ${BUILD_TESTING})
 endif()
 option(JSPRONET_BUILD_FUZZERS "Build libFuzzer targets" OFF)
+option(JSPRONET_OSSFUZZ "Build fuzz targets for OSS-Fuzz using LIB_FUZZING_ENGINE" OFF)
 option(JSPRONET_BUILD_EXAMPLES "Build the self-contained examples under examples/" OFF)
 
 # HTTP/2, over TLS (ALPN h2) and cleartext (h2c). Multiplexing is a protocol engine, not something
@@ -787,38 +833,55 @@ endif()
 # runtime resolves against the Visual Studio sanitizer libraries and fails to link, and a configure
 # that silently produced broken targets would be worse than one that says why it skipped them.
 if(JSPRONET_BUILD_FUZZERS)
-    include(CheckCXXSourceCompiles)
-    set(CMAKE_REQUIRED_FLAGS "-fsanitize=fuzzer")
-    # No `main` here on purpose: libFuzzer supplies one, so a probe that defines its own fails to
-    # link with a duplicate symbol and would report the runtime as missing on every toolchain.
-    check_cxx_source_compiles("
-        #include <cstddef>
-        #include <cstdint>
-        extern \"C\" int LLVMFuzzerTestOneInput(std::uint8_t const*, std::size_t) { return 0; }
-    " JSPRONET_HAS_LIBFUZZER)
-    unset(CMAKE_REQUIRED_FLAGS)
+    # A seed corpus turns the first second of fuzzing into something useful instead of noise.
+    # Each entry is a well-formed message so mutations start from a valid parse.
+    set(corpus "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus")
+    file(GLOB corpus_entries "${corpus}/*")
+    if(NOT corpus_entries)
+        message(STATUS "JSProNet: fuzzers enabled without a seed corpus (${corpus} is empty)")
+    endif()
 
-    if(JSPRONET_HAS_LIBFUZZER)
-        # One executable per harness. They are not registered with CTest: a fuzzer runs for as long
-        # as it is told to, which does not fit a test runner, and the CI job drives them directly.
+    if(JSPRONET_OSSFUZZ)
+        # OSS-Fuzz supplies the compiler, coverage/sanitizer flags and the fuzzing engine through
+        # its environment. Hard-coding any of them here would break the builds for other engines
+        # (AFL, Honggfuzz, Centipede) and for the coverage job.
+        if("$ENV{LIB_FUZZING_ENGINE}" STREQUAL "")
+            message(FATAL_ERROR
+                "JSPRONET_OSSFUZZ=ON requires LIB_FUZZING_ENGINE to be set in the environment")
+        endif()
+        separate_arguments(_jspronet_fuzz_engine UNIX_COMMAND "$ENV{LIB_FUZZING_ENGINE}")
         foreach(harness FuzzHttpRequestParser FuzzWebSocketHandshake FuzzWebSocketProtocol FuzzSecurityParsers)
             add_executable(${harness} fuzz/${harness}.cpp)
             target_link_libraries(${harness} PRIVATE JSProNet)
             jspronet_enable_clang_tidy(${harness})
-            target_compile_options(${harness} PRIVATE -fsanitize=fuzzer,address,undefined -g)
-            target_link_options(${harness} PRIVATE -fsanitize=fuzzer,address,undefined)
+            target_link_options(${harness} PRIVATE ${_jspronet_fuzz_engine})
         endforeach()
-
-        # A seed corpus turns the first second of fuzzing into something useful instead of noise.
-        # Each entry is a well-formed message so mutations start from a valid parse.
-        set(corpus "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus")
-        file(GLOB corpus_entries "${corpus}/*")
-        if(NOT corpus_entries)
-            message(STATUS "JSProNet: fuzzers enabled without a seed corpus (${corpus} is empty)")
-        endif()
     else()
-        message(STATUS
-            "JSProNet: JSPRONET_BUILD_FUZZERS=ON but -fsanitize=fuzzer does not link with this "
-            "toolchain; fuzz targets skipped. Use Clang on Linux or macOS.")
+        include(CheckCXXSourceCompiles)
+        set(CMAKE_REQUIRED_FLAGS "-fsanitize=fuzzer")
+        # No `main` here on purpose: libFuzzer supplies one, so a probe that defines its own fails to
+        # link with a duplicate symbol and would report the runtime as missing on every toolchain.
+        check_cxx_source_compiles("
+            #include <cstddef>
+            #include <cstdint>
+            extern \"C\" int LLVMFuzzerTestOneInput(std::uint8_t const*, std::size_t) { return 0; }
+        " JSPRONET_HAS_LIBFUZZER)
+        unset(CMAKE_REQUIRED_FLAGS)
+
+        if(JSPRONET_HAS_LIBFUZZER)
+            # One executable per harness. They are not registered with CTest: a fuzzer runs for as long
+            # as it is told to, which does not fit a test runner, and the CI job drives them directly.
+            foreach(harness FuzzHttpRequestParser FuzzWebSocketHandshake FuzzWebSocketProtocol FuzzSecurityParsers)
+                add_executable(${harness} fuzz/${harness}.cpp)
+                target_link_libraries(${harness} PRIVATE JSProNet)
+                jspronet_enable_clang_tidy(${harness})
+                target_compile_options(${harness} PRIVATE -fsanitize=fuzzer,address,undefined -g)
+                target_link_options(${harness} PRIVATE -fsanitize=fuzzer,address,undefined)
+            endforeach()
+        else()
+            message(STATUS
+                "JSProNet: JSPRONET_BUILD_FUZZERS=ON but -fsanitize=fuzzer does not link with this "
+                "toolchain; fuzz targets skipped. Use Clang on Linux or macOS.")
+        endif()
     endif()
 endif()

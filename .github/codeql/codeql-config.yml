@@ -1,0 +1,15 @@
+name: JSProNet CodeQL configuration
+
+# Keep analysis focused on library and harness code. Build products and generated dependencies
+# retrieved by FetchContent are excluded.
+paths:
+  - include
+  - src
+  - fuzz
+paths-ignore:
+  - build
+  - docs
+  - tests
+
+queries:
+  - uses: security-extended
