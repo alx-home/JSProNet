@@ -206,7 +206,7 @@ if(NOT TARGET alx-home::jsprocpp)
     # before starting the thread (otherwise ThreadSanitizer reports a race in every pool).
     FetchContent_Declare(jsprocpp
         GIT_REPOSITORY https://github.com/alx-home/JSProCpp.git
-        GIT_TAG 321c7056b57582c25fe6139998724dea49e68733)
+        GIT_TAG 7cd33229cd6d92da2cf66af49be2ab82be0b7ebb)
     FetchContent_MakeAvailable(jsprocpp)
 endif()
 
