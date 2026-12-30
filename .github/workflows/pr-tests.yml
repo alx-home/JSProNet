@@ -44,6 +44,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install build tools
@@ -117,6 +118,7 @@ jobs:
             --html=coverage/html/coverage.html \
             --html-details=coverage/html/coverage-details.html \
             --json coverage/coverage.json \
+            --sonarqube coverage/sonar-coverage.xml \
             | tee coverage/summary.txt
 
       - name: Upload coverage artifact
@@ -672,3 +674,76 @@ jobs:
         with:
           name: jspronet-release-windows-msvc
           path: release-artifacts-msvc/
+
+  sonarqube:
+    name: SonarQube PR analysis
+    # Secrets only exist on the canonical repository and are never sent to fork pull requests.
+    needs: jspronet-tests
+    if: >-
+      github.event_name == 'pull_request'
+      && github.repository == 'alx-home/JSProNet'
+      && github.event.pull_request.head.repo.fork == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      checks: read
+      pull-requests: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download coverage artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4
+        with:
+          name: jspronet-coverage
+          path: coverage
+
+      - name: Decode certificate
+        run: |
+          set -euo pipefail
+          printf '%s' "${SONAR_CERT}" | base64 -d > /tmp/certs.p12
+        env:
+          SONAR_CERT: ${{ secrets.SONAR_CERT }}
+
+      - name: Patch sonar-project.properties for act
+        run: |
+          set -euo pipefail
+          if [ "${ACT:-}" != "true" ]; then
+            exit 0
+          fi
+          sed -i '/^sonar\.clientcert/d' sonar-project.properties
+          sed -i '/^sonar\.scanner\.key/d' sonar-project.properties
+          echo "sonar.scm.disabled=true" >> sonar-project.properties
+
+      - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
+        with:
+          args: >
+            -Dsonar.pullrequest.key=${{ github.event.pull_request.number }}
+            -Dsonar.pullrequest.branch=${{ github.head_ref }}
+            -Dsonar.pullrequest.base=${{ github.base_ref }}
+            -Dsonar.scm.revision=${{ github.event.pull_request.head.sha }}
+            -Dsonar.qualitygate.wait=true
+            -Dsonar.qualitygate.timeout=600
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          SONAR_CERT_PWD: ${{ secrets.SONAR_CERT_PWD }}
+
+      - name: Publish SonarQube PR comment
+        if: ${{ always() && !cancelled() }}
+        uses: alx-home/build_tools/.github/actions/sonar-pr-comment@8ba65cf9c9db442f6fa41e478acba3b14cc5b43f
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          pr-number: ${{ github.event.pull_request.number }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+          sonar-host-url: ${{ secrets.SONAR_HOST_URL }}
+          sonar-token: ${{ secrets.SONAR_TOKEN }}
+          sonar-cert: ${{ secrets.SONAR_CERT }}
+          sonar-cert-pwd: ${{ secrets.SONAR_CERT_PWD }}
+          dashboard-mode: raw
