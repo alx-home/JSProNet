@@ -2,8 +2,9 @@ name: Static Analysis
 
 # CodeQL and GCC static analysis complement the compiler warnings, clang-tidy and SonarQube
 # checks already configured by the other workflows. CodeQL results are published to the
-# repository's Code Scanning alerts; GCC -fanalyzer output is kept as a build artifact and
-# summarized in the run.
+# repository's Code Scanning alerts. The GCC -fanalyzer build is a strict gate: any analyzer
+# diagnostic that is not a documented libstdc++/JSProCpp false positive fails the job; the
+# compiler log is kept as an artifact and summarized in the run.
 
 on:
   push:
@@ -120,7 +121,8 @@ jobs:
           mkdir -p static-analysis
           # JSPRONET_GCC_ANALYZER_SOURCES limits -fanalyzer to the protocol, security and URL
           # parsing translation units; the rest of the library still compiles with its normal
-          # warning-as-error flags.
+          # warning-as-error flags. The analyzer build keeps -Werror: every diagnostic that is
+          # not a muted libstdc++/JSProCpp false positive fails this step and the job.
           cmake --build build-analyzer --target JSProNet --parallel 2 2>&1 | tee static-analysis/gcc-analyzer.log
 
       - name: Summarize GCC analyzer findings
@@ -129,17 +131,18 @@ jobs:
           set -u
           log=static-analysis/gcc-analyzer.log
           if [ -f "$log" ]; then
-            findings="$(grep -E ':[0-9]+:[0-9]+: warning:' "$log" | wc -l | tr -d ' ' || true)"
+            diagnostics="$(grep -nE ':[0-9]+:[0-9]+: (warning|error):|^cc1plus: (warning|error):' "$log" | wc -l | tr -d ' ' || true)"
             {
               echo "### GCC -fanalyzer findings"
               echo
-              echo "- diagnostics: ${findings} (including headers and fetched dependencies)"
+              echo "- diagnostics: ${diagnostics} (including headers and fetched dependencies)"
               echo
               echo "The complete compiler log is attached as the \`jspronet-gcc-analyzer\` artifact."
-              echo "Findings are reported for review; the normal build remains warning-clean."
+              echo "The analyzer build is strict: any surviving diagnostic fails the job."
+              echo "Diagnostics suppressed as known libstdc++/JSProCpp false positives are listed in \`CMakeLists.txt\`."
               echo
               echo '```'
-              grep -nE ':[0-9]+:[0-9]+: warning:' "$log" | head -100 || true
+              grep -nE ':[0-9]+:[0-9]+: (warning|error):|^cc1plus: (warning|error):' "$log" | head -100 || true
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi

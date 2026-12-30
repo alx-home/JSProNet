@@ -12,6 +12,15 @@ project(JSProNet VERSION 2.0.0 LANGUAGES C CXX)
 # `JSPRONET_CLANG_TIDY_STRICT=OFF` exists only as an escape hatch for local experiments.
 option(JSPRONET_CLANG_TIDY "Run clang-tidy on JSProNet targets as part of compilation" ON)
 option(JSPRONET_CLANG_TIDY_STRICT "Treat clang-tidy diagnostics as build errors" ON)
+# `JSPRONET_GCC_ANALYZER` compiles the selected sources with GCC's `-fanalyzer` and the normal
+# `-Werror`; every analyzer diagnostic that is not a known GCC 14 false positive fails the build.
+# Those false positives come from libstdc++ 14 internals and the fetched JSProCpp promise headers:
+#   - `-Wanalyzer-use-of-uninitialized-value` fires with an `<unknown>` value inside libstdc++'s
+#     `std::string` move/SSO/allocator code and inside JSProCpp's `Resolver<T>::Create()`;
+#   - `-Wanalyzer-malloc-leak` fires inside libstdc++'s `std::unordered_map` bucket allocation.
+# Some are caused by the analyzer merging states across libstdc++ inlining; those translation units
+# disable state merging (`-fno-analyzer-state-merge`) instead of muting a checker. The remaining
+# affected units mute only the individual checker.
 option(JSPRONET_GCC_ANALYZER "Run GCC's static analyzer (-fanalyzer) on the selected JSProNet sources" OFF)
 set(
     JSPRONET_GCC_ANALYZER_SOURCES
@@ -197,7 +206,7 @@ if(NOT TARGET alx-home::jsprocpp)
     # before starting the thread (otherwise ThreadSanitizer reports a race in every pool).
     FetchContent_Declare(jsprocpp
         GIT_REPOSITORY https://github.com/alx-home/JSProCpp.git
-        GIT_TAG 0c4fb71735fc0dce70bfea74142e41a58933069f)
+        GIT_TAG aa55a77adfb917e20f34fa4738f47b9228242316)
     FetchContent_MakeAvailable(jsprocpp)
 endif()
 
@@ -538,6 +547,29 @@ src/client/WebSocketClient.cpp
 )
 jspronet_enable_clang_tidy(JSProNet)
 if(JSPRONET_GCC_ANALYZER)
+    # GCC 14 -fanalyzer false positives from libstdc++ 14 and the fetched JSProCpp headers. Each
+    # list names only the translation units whose warnings were traced to those headers; keeping
+    # the workarounds here (rather than globally) leaves every checker active elsewhere.
+    #   - no-state-merge: the diagnostic disappears when GCC merges states across libstdc++
+    #     inlining; disabling merging on that unit avoids muting any checker;
+    #   - uninitialized: libstdc++ `basic_string` move/SSO/allocator or JSProCpp `Resolver.inl`
+    #     warnings with an `<unknown>` value, not tied to a project uninitialized variable;
+    #   - malloc-leak: libstdc++ `_Hashtable_alloc::_M_allocate_buckets` bucket allocation.
+    set(_jspronet_analyzer_no_state_merge_sources
+        src/http/HttpRequestParser.cpp
+        src/http/HttpResponseParser.cpp
+        src/server/SecurityLog.cpp
+        src/server/SecurityRequest.cpp
+        src/websocket/WebSocketHandshake.cpp)
+    set(_jspronet_analyzer_uninitialized_fp_sources
+        src/http/HttpRequestReader.cpp
+        src/http/Router.cpp
+        src/client/Url.cpp)
+    set(_jspronet_analyzer_malloc_leak_fp_sources
+        src/server/SecurityAuth.cpp
+        src/server/SecurityRequest.cpp
+        src/server/SecuritySession.cpp)
+
     if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         message(FATAL_ERROR "JSPRONET_GCC_ANALYZER requires the GNU C++ compiler")
     endif()
@@ -551,9 +583,21 @@ if(JSPRONET_GCC_ANALYZER)
         endif()
         # Per-source rather than target-wide: -fanalyzer on the largest coroutine translation
         # units takes minutes and can exhaust memory, while the protocol and security parsers
-        # complete in seconds. -Wno-error is placed after the target's -Werror so warnings are
-        # collected instead of stopping the reporting build at the first finding.
-        set_property(SOURCE "${source}" APPEND PROPERTY COMPILE_OPTIONS "-fanalyzer" "-Wno-error")
+        # complete in seconds. The target's -Werror stays active: any surviving analyzer
+        # diagnostic fails the build.
+        set_property(SOURCE "${source}" APPEND PROPERTY COMPILE_OPTIONS "-fanalyzer")
+        if(source IN_LIST _jspronet_analyzer_no_state_merge_sources)
+            set_property(SOURCE "${source}" APPEND PROPERTY COMPILE_OPTIONS
+                "-fno-analyzer-state-merge")
+        endif()
+        if(source IN_LIST _jspronet_analyzer_uninitialized_fp_sources)
+            set_property(SOURCE "${source}" APPEND PROPERTY COMPILE_OPTIONS
+                "-Wno-analyzer-use-of-uninitialized-value")
+        endif()
+        if(source IN_LIST _jspronet_analyzer_malloc_leak_fp_sources)
+            set_property(SOURCE "${source}" APPEND PROPERTY COMPILE_OPTIONS
+                "-Wno-analyzer-malloc-leak")
+        endif()
     endforeach()
     list(LENGTH _jspronet_analyzed_sources _jspronet_analyzed_count)
     message(STATUS "JSProNet: GCC static analyzer enabled for ${_jspronet_analyzed_count} sources")

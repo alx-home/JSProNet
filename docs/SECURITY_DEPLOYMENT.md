@@ -492,6 +492,32 @@ shared-secret flow — those are covered by `security_probes_secure.py`, `securi
 the Catch2 suites. Treat scanner output as a checklist to review, not a pass/fail gate:
 `security-scan.sh` only fails on built-in probe failures, secret leaks or a dead server.
 
+### GCC static analyzer
+
+The `GCC static analyzer` job in `.github/workflows/static-analysis.yml` builds the 20 protocol,
+security and URL sources with GCC 14 `-fanalyzer` and `-Werror`. It is a strict gate: any analyzer
+diagnostic that is not a documented GCC 14 false positive fails the job and the pull request. The
+full compiler log is attached as the `jspronet-gcc-analyzer` artifact and summarized in the job
+summary.
+
+The known false positives and their narrow workarounds live in `CMakeLists.txt`
+(`JSPRONET_GCC_ANALYZER`): GCC 14's `-Wanalyzer-use-of-uninitialized-value` fires inside
+libstdc++ `std::string` move/SSO/allocator code and the fetched JSProCpp `Resolver<T>::Create()`
+headers; `-Wanalyzer-malloc-leak` fires inside libstdc++ `std::unordered_map` bucket allocation.
+The affected translation units either disable analyzer state merging
+(`-fno-analyzer-state-merge`) or mute only the specific checker, while every other checker stays
+fatal. A new warning anywhere else fails the build.
+
+To reproduce locally on Ubuntu 24.04 with GCC 14:
+
+```bash
+cmake -S . -B build-analyzer -G Ninja \
+  -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
+  -DCMAKE_BUILD_TYPE=Debug -DJSPRONET_BUILD_TESTS=OFF -DJSPRONET_BUILD_EXAMPLES=OFF \
+  -DJSPRONET_CLANG_TIDY=OFF -DJSPRONET_CLANGD=OFF -DJSPRONET_GCC_ANALYZER=ON
+cmake --build build-analyzer --target JSProNet --parallel 2
+```
+
 ### curl-based smuggling / header probes
 
 curl is fine for quick checks of how the parser answers malformed framing (use `--http1.1` and
