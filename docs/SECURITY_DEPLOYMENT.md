@@ -571,6 +571,43 @@ docker run --rm -v "$PWD/oss-fuzz-out:/out:ro" --entrypoint bash jspronet-oss-fu
   -c '/out/FuzzHttpRequestParser -runs=100'
 ```
 
+### ClusterFuzzLite integration
+
+Upstream OSS-Fuzz declined the initial project submission because JSProNet does not yet have the
+wide user base OSS-Fuzz targets; the maintainer suggested ClusterFuzzLite, the self-hosted CI
+version of the same fuzzing stack. The checked-in `.clusterfuzzlite/` directory (`project.yaml`,
+`Dockerfile`, `build.sh`) plus `.dockerignore` build the same four harnesses with the
+ClusterFuzzLite toolchain (AddressSanitizer, UndefinedBehaviorSanitizer and coverage builds), and
+`.github/workflows/cflite_*.yml` run them on GitHub Actions:
+
+- `cflite_pr.yml` fuzzes pull requests (code-change mode, 10 minutes per sanitizer, shared
+  between the targets). A reproducible crash introduced by the PR fails the job and its testcase
+  and stack trace are uploaded as a `crashes-<target>` artifact.
+- `cflite_batch.yml` fuzzes `master` daily in batch mode under AddressSanitizer (1 hour total,
+  shared between the four targets) and uploads each target's corpus as a
+  `cifuzz-corpus-<target>` artifact. UndefinedBehaviorSanitizer runs in PR fuzzing and in the
+  existing nightly Stress workflow, not in batch mode.
+- `cflite_build.yml` uploads the sanitized builds on every push to `master`, so PR fuzzing can
+  distinguish a newly introduced crash from a pre-existing one.
+- `cflite_cron.yml` prunes the corpus daily and publishes a coverage report weekly.
+
+The seed corpus lives in `.clusterfuzzlite/corpus/` instead of `fuzz/corpus/`: the latter is stored
+as Git LFS pointers and ClusterFuzzLite clones the repository without `git-lfs`. No repository
+secrets or storage repository are required; corpora, coverage, builds and crash artifacts use the
+repository's GitHub Actions artifacts, retained for the platform's default artifact lifetime. An
+optional external storage repository can be enabled later by setting `storage-repo` and
+`PERSONAL_ACCESS_TOKEN`.
+
+To reproduce the ClusterFuzzLite build locally:
+
+```bash
+docker build -f .clusterfuzzlite/Dockerfile -t jspronet-cfl .
+docker run --rm --entrypoint bash -e SANITIZER=address -e FUZZING_ENGINE=libfuzzer \
+  -e FUZZING_LANGUAGE=c++ -e CIFUZZ=True -v "$PWD/cfl-out:/out" jspronet-cfl -c compile
+docker run --rm -v "$PWD/cfl-out:/out:ro" --entrypoint bash jspronet-cfl \
+  -c 'mkdir -p /tmp/c && unzip -q /out/FuzzHttpRequestParser_seed_corpus.zip -d /tmp/c && /out/FuzzHttpRequestParser -runs=100 /tmp/c'
+```
+
 ## 10. Known limitations
 
 - mTLS is implemented in the OpenSSL engine (`client_ca_file_` / `require_client_cert_`); the

@@ -1,0 +1,42 @@
+name: ClusterFuzzLite continuous builds
+
+# Uploads the sanitized fuzz target builds for every push to master so PR code-change fuzzing can
+# tell a newly introduced crash from one that already exists on master.
+#
+# Artifact names are derived from the sanitizer and commit SHA (cifuzz-build-<sanitizer>-<sha>),
+# so each push stores its own build and the matrix sanitizers never overwrite each other.
+
+on:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  Build:
+    name: Build fuzzers (${{ matrix.sanitizer }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      group: cflite-build-${{ matrix.sanitizer }}-${{ github.ref }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer:
+          - address
+          - undefined
+
+    steps:
+      - name: Build fuzzers (${{ matrix.sanitizer }})
+        id: build
+        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: c++
+          github-token: ${{ github.token }}
+          sanitizer: ${{ matrix.sanitizer }}
+          upload-build: true

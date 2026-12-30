@@ -1,0 +1,46 @@
+name: ClusterFuzzLite batch fuzzing
+
+# Daily batch fuzzing of master. Every target runs for its share of the one-hour budget under
+# AddressSanitizer; the corpus discovered by each target is uploaded as a cifuzz-corpus-<target>
+# artifact and downloaded by the next run and by PR fuzzing.
+#
+# Only AddressSanitizer runs in batch mode: the corpus is sanitizer-independent, and the two
+# sanitizers cannot upload the same artifact name inside one workflow run. UndefinedBehaviorSanitizer
+# still runs on every pull request and in the existing nightly Stress workflow.
+
+on:
+  schedule:
+    - cron: "43 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  BatchFuzzing:
+    name: Batch fuzz (address)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - name: Build fuzzers (address)
+        id: build
+        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: c++
+          github-token: ${{ github.token }}
+          sanitizer: address
+
+      - name: Run fuzzers (address)
+        id: run
+        if: steps.build.outcome == 'success'
+        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: c++
+          github-token: ${{ github.token }}
+          sanitizer: address
+          fuzz-seconds: 3600
+          mode: batch

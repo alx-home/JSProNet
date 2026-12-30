@@ -1,0 +1,53 @@
+name: ClusterFuzzLite PR fuzzing
+
+# Code-change fuzzing for pull requests: build the four libFuzzer targets with the ClusterFuzzLite
+# toolchain and fuzz them for the PR ref. A reproducible crash introduced by the pull request fails
+# the job and is uploaded as an artifact.
+#
+# No repository secrets are used; github.token is read-only here and the actions only clone and
+# fuzz this repository. Fork pull requests are therefore fuzzed too.
+
+on:
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  PR:
+    name: Fuzz PR (${{ matrix.sanitizer }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      group: cflite-pr-${{ matrix.sanitizer }}-${{ github.ref }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer:
+          - address
+          - undefined
+
+    steps:
+      - name: Build fuzzers (${{ matrix.sanitizer }})
+        id: build
+        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: c++
+          github-token: ${{ github.token }}
+          sanitizer: ${{ matrix.sanitizer }}
+
+      - name: Run fuzzers (${{ matrix.sanitizer }})
+        id: run
+        if: steps.build.outcome == 'success'
+        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: c++
+          github-token: ${{ github.token }}
+          sanitizer: ${{ matrix.sanitizer }}
+          fuzz-seconds: 600
+          mode: code-change

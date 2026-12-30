@@ -1,0 +1,8 @@
+GET /path?token=secret HTTP/1.1
+203.0.113.7
+Host: fuzz.example
+Origin: https://fuzz.example
+Authorization: Bearer token
+X-JSProNet-Auth: token
+X-Forwarded-For: 127.0.0.1
+X-Request-Id: fuzz-req-1

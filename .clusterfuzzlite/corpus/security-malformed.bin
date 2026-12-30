@@ -1,0 +1,8 @@
+GET / HTTP/1.1
+::ffff:127.0.0.1
+Host: [::1]:8443
+Origin: null
+Authorization: Basic dXNlcjpwYXNz
+X-JSProNet-Auth:
+X-Forwarded-For: not-an-ip, , 127.0.0.1
+X-Request-Id: ../unsafe

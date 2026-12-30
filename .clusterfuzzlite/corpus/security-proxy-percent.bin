@@ -1,0 +1,7 @@
+GET /path?%74oken=secret&next=https%3A%2F%2Fexample.test HTTP/1.1
+2001:db8:0:0:0:0:0:1
+Host: fuzz.example:8443
+Origin: https://fuzz.example:8443
+Authorization: Bearer token
+X-Forwarded-For: 198.51.100.9, 203.0.113.7
+Cookie: jspronet_session=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef

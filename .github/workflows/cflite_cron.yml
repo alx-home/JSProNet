@@ -1,0 +1,75 @@
+name: ClusterFuzzLite cron tasks
+
+# Keeps the batch-fuzzing corpus small (daily pruning) and publishes a source-based coverage report
+# built from the corpus (weekly). Both jobs use the same ClusterFuzzLite actions as the other
+# workflows; artifacts are stored with the repository's GitHub Actions artifacts.
+
+on:
+  schedule:
+    # Daily corpus pruning, away from the batch fuzzing run at 02:43 UTC.
+    - cron: "23 1 * * *"
+    # Weekly coverage report, Sunday at 01:37 UTC.
+    - cron: "37 1 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  Pruning:
+    name: Corpus pruning
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '23 1 * * *'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - name: Build fuzzers
+        id: build
+        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: c++
+          github-token: ${{ github.token }}
+          sanitizer: address
+
+      - name: Run fuzzers
+        id: run
+        if: steps.build.outcome == 'success'
+        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: c++
+          github-token: ${{ github.token }}
+          sanitizer: address
+          fuzz-seconds: 600
+          mode: prune
+
+  Coverage:
+    name: Coverage report
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '37 1 * * 0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - name: Build fuzzers
+        id: build
+        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: c++
+          github-token: ${{ github.token }}
+          sanitizer: coverage
+
+      - name: Run fuzzers
+        id: run
+        if: steps.build.outcome == 'success'
+        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: c++
+          github-token: ${{ github.token }}
+          sanitizer: coverage
+          fuzz-seconds: 600
+          mode: coverage
